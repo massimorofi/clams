@@ -73,13 +73,22 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
                 repo_events.append_event(conn, "workflow", wf_id, "info",
                                          "reopened: dependents unblocked")
     dispatched: list[str] = []
+    # One task in flight per workflow (issue #175): a workflow is sequential —
+    # two runners executing tasks of the same workflow concurrently break the
+    # plan's dependency ladder and the integration-ref chain. A workflow with
+    # a dispatched/running/waiting_input task gets no further dispatch until
+    # that task reaches a terminal state.
+    inflight = repo_tasks.workflows_with_inflight(conn)
     for row in repo_tasks.by_status(conn, "ready"):
         task_id = row["task_id"]
+        if row["workflow_id"] in inflight:
+            continue
         with immediate(conn):
             claimed = repo_tasks.claim_for_dispatch(conn, task_id,
                                                     settings.lease_dispatch_s)
             if claimed is None:
                 continue
+            inflight.add(row["workflow_id"])
             brief = json.loads(claimed["brief_json"])
             # operator-edited executor prompt (if any) rides the dispatch so
             # the bus-only executor never reads the DB; absent -> built-in

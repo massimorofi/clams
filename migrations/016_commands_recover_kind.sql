@@ -6,7 +6,8 @@ CREATE TABLE commands_new (
   command_id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN
     ('pause','resume','cancel','replan','retry','answer','adhoc',
-     'config_patch','settings_patch','prompt_patch','apply_plan','recover')),
+     'config_patch','settings_patch','prompt_patch','apply_plan','recover',
+     'dispose_handoff','github_event')),
   target TEXT, payload TEXT NOT NULL, issued_by TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','applied','rejected')),
   result TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, applied_at TEXT

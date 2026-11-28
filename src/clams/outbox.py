@@ -18,6 +18,17 @@ from .db import repo_alerts, repo_events, repo_outbox
 log = logging.getLogger("clams.outbox")
 
 
+def _dispatch_task_id(body: str) -> str:
+    """task_id if this bus_publish body is a task.dispatch message, else ''."""
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return ""
+    if isinstance(data, dict) and data.get("type") == "task.dispatch":
+        return str(data.get("task_id") or "")
+    return ""
+
+
 def _make_gh_client():
     """Build a GitHub client on demand (never at import time).
 
@@ -83,8 +94,31 @@ class OutboxRelay:
             msg = payload.get("msg")
             if not stream or msg is None:
                 raise ValueError("bus_publish payload needs stream+msg")
-            self.bus.publish(stream, msg if isinstance(msg, str)
-                             else json.dumps(msg))
+            body = msg if isinstance(msg, str) else json.dumps(msg)
+            task_id = _dispatch_task_id(body)
+            # Guard: a task.dispatch enqueued before a cancel must never reach
+            # a runner — the cancel's purge only knows ids of messages that
+            # were actually published, so skipping here is what closes the
+            # enqueue-vs-cancel race (live finding 2026-11-28).
+            if task_id and conn is not None:
+                row = conn.execute(
+                    "SELECT status FROM tasks WHERE task_id=?",
+                    (task_id,)).fetchone()
+                if row is not None and row["status"] != "dispatched":
+                    log.info("skip dispatch publish: task %s is %s",
+                             task_id, row["status"])
+                    return
+            msg_id = self.bus.publish(stream, body)
+            # remember the stream id so a later cancel can XACK+XDEL this exact
+            # message out of the queue (migration 017)
+            if task_id and conn is not None and msg_id:
+                conn.execute(
+                    "UPDATE tasks SET dispatch_msg_id=? WHERE task_id=?",
+                    (msg_id, task_id))
+            return
+        if kind == "bus_purge":
+            self.bus.purge(payload["stream"], payload["group"],
+                           payload["msg_id"])
             return
         if kind.startswith("gh_"):
             if self.gh is None:

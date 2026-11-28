@@ -346,6 +346,16 @@ def list_tasks(conn: sqlite3.Connection, workflow_id: str) -> list[sqlite3.Row]:
         (workflow_id,)).fetchall()
 
 
+def workflows_with_inflight(conn: sqlite3.Connection) -> set[str]:
+    """workflow_ids that already have a task in flight (dispatched, running,
+    or waiting on a question). Dispatch uses this to keep a workflow
+    sequential: at most one task per workflow may be live at a time
+    (issue #175)."""
+    return {r["workflow_id"] for r in conn.execute(
+        "SELECT DISTINCT workflow_id FROM tasks "
+        "WHERE status IN ('dispatched','running','waiting_input')")}
+
+
 def by_status(conn: sqlite3.Connection, *statuses: str) -> list[sqlite3.Row]:
     marks = ",".join("?" * len(statuses))
     return conn.execute(

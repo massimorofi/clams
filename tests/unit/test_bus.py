@@ -86,3 +86,29 @@ def test_redis_bus_roundtrip():
     b.ack(stream, group, got[0].id)
     assert b.pending_count(stream, group) == 0
     b._r.delete(stream)
+
+
+def test_purge_removes_from_stream_and_pel():
+    """Queue purge (issue #175 / cancel fix): XACK+XDEL semantics — a purged
+    id is gone from the PEL and the stream, so no consumer can redeliver it."""
+    b = InMemoryBus()
+    b.ensure_group("s", "g")
+    mid = b.publish("s", "dispatch-me")
+    b.publish("s", "keep-me")
+    got = b.read("s", "g", "c1", count=10)
+    assert b.pending_count("s", "g") == 2
+    assert b.purge("s", "g", mid) == 1
+    assert b.xlen("s") == 1
+    assert b.pending_count("s", "g") == 1
+    # unknown id: no-op
+    assert b.purge("s", "g", "99-0") == 0
+    # a purged message can never be replayed or autoclaimed
+    assert [d.id for d in b.replay_pending("s", "g", "c1")] != [mid]
+
+
+def test_purge_unread_message():
+    b = InMemoryBus()
+    b.ensure_group("s", "g")
+    mid = b.publish("s", "queued")
+    assert b.purge("s", "g", mid) == 1
+    assert b.read("s", "g", "c1", count=10) == []

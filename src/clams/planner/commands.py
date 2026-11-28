@@ -6,8 +6,8 @@ import logging
 import re
 from typing import Any, Optional
 
-from ..db import (repo_commands, repo_events, repo_projects, repo_questions,
-                  repo_runtime, repo_tasks, repo_workflows)
+from ..db import (repo_commands, repo_events, repo_outbox, repo_projects,
+                  repo_questions, repo_runtime, repo_tasks, repo_workflows)
 from ..db import repo_handoffs, repo_progress
 from ..handoffs import Handoff, WorkerProgress
 from ..db.conn import immediate
@@ -444,6 +444,29 @@ def _stop_agent_run(claudio_e, session_ref: str) -> bool:
     return bool(run_id) and claudio_e.cancel(run_id)
 
 
+def _purge_queue(conn, task) -> None:
+    """Remove a cancelled task's queued dispatch message from clams:tasks.
+
+    The relay executes the XACK+XDEL through the outbox (invariant 3: the
+    outbox is the only path to Redis), so the purge is crash-safe and
+    idempotent. Without it a dispatch message outlives its task and a runner
+    later executes work for a cancelled workflow — the DB fence rejects the
+    result, but the session already burned LLM (live finding 2026-11-28:
+    workflow cancelled 19:07, its task picked up from the queue at 20:54).
+    """
+    if not task["dispatch_msg_id"]:
+        return
+    from ..config import get_settings
+    s = get_settings()
+    repo_outbox.enqueue(
+        conn, "bus_purge",
+        {"stream": s.stream_tasks, "group": s.group_executors,
+         "msg_id": task["dispatch_msg_id"]},
+        idempotency_key=f"purge:{task['task_id']}:{task['attempt']}")
+    conn.execute("UPDATE tasks SET dispatch_msg_id=NULL WHERE task_id=?",
+                 (task["task_id"],))
+
+
 def _cancel(conn, target: Optional[str], payload: dict, issuer: str,
             *, claudio_e=None) -> dict:
     if not target:
@@ -457,6 +480,7 @@ def _cancel(conn, target: Optional[str], payload: dict, issuer: str,
                               lease_token=None, lease_expires_at=None,
                               executor_id=None)
         repo_questions.cancel_open_for_task(conn, target)
+        _purge_queue(conn, task)
         repo_events.append_event(conn, "task", target, "info",
                                  f"cancelled by {issuer}")
         if was_running and _stop_agent_run(claudio_e, task["session_ref"]):
@@ -477,6 +501,7 @@ def _cancel(conn, target: Optional[str], payload: dict, issuer: str,
             repo_tasks.transition(conn, t["task_id"], "cancelled",
                                   lease_token=None, lease_expires_at=None,
                                   executor_id=None)
+            _purge_queue(conn, t)
             if was_running and _stop_agent_run(claudio_e, t["session_ref"]):
                 stopped += 1
     repo_workflows.set_status(conn, target, "cancelled")

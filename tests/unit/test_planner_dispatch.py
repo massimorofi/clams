@@ -91,3 +91,63 @@ def test_dispatch_reopens_workflow_when_dependents_unblock(db):
     got = dispatch_ready(db, bus, s)
     assert t2 in got
     assert repo_workflows.get_workflow(db, wf)["status"] == "running"
+
+
+def test_dispatch_one_inflight_per_workflow(db):
+    """Issue #175: a workflow is sequential. Even with two ready tasks, only
+    one may be in flight — a second runner must never work the same workflow
+    concurrently."""
+    s = Settings(_env_file=None)
+    bus = InMemoryBus()
+    pid = repo_projects.upsert_project(db, "o/r")
+    wf = repo_workflows.create_workflow(db, pid, "adhoc", "g")
+    brief = {"objective": "o", "acceptance": "a", "run": ["echo x"],
+             "writable": ["*.py"], "repo": "o/r", "base_ref": "main"}
+    # two independent tasks (no deps): both promote to ready at once
+    t1 = repo_tasks.create_task(db, wf, 1, "t1", "o", "a", brief,
+                                depends_on=[])
+    t2 = repo_tasks.create_task(db, wf, 2, "t2", "o", "a", brief,
+                                depends_on=[])
+    got = dispatch_ready(db, bus, s)
+    assert got == [t1]
+    assert repo_tasks.get_task(db, t1)["status"] == "dispatched"
+    assert repo_tasks.get_task(db, t2)["status"] == "ready"
+    # still gated while t1 is in flight
+    assert dispatch_ready(db, bus, s) == []
+    # t1 terminal -> t2 dispatches on the next pass
+    repo_tasks.transition(db, t1, "running")
+    repo_tasks.transition(db, t1, "success")
+    assert dispatch_ready(db, bus, s) == [t2]
+
+
+def test_dispatch_waiting_input_gates_workflow(db):
+    """A task waiting on an answer keeps its workflow's dispatch slot."""
+    s = Settings(_env_file=None)
+    bus = InMemoryBus()
+    pid = repo_projects.upsert_project(db, "o/r")
+    wf = repo_workflows.create_workflow(db, pid, "adhoc", "g")
+    brief = {"objective": "o", "acceptance": "a", "run": ["echo x"],
+             "writable": ["*.py"], "repo": "o/r", "base_ref": "main"}
+    t1 = repo_tasks.create_task(db, wf, 1, "t1", "o", "a", brief)
+    t2 = repo_tasks.create_task(db, wf, 2, "t2", "o", "a", brief,
+                                depends_on=[])
+    repo_tasks.transition(db, t1, "ready")
+    repo_tasks.transition(db, t1, "dispatched")
+    repo_tasks.transition(db, t1, "running")
+    repo_tasks.transition(db, t1, "waiting_input")
+    assert dispatch_ready(db, bus, s) == []
+    assert repo_tasks.get_task(db, t2)["status"] == "ready"
+
+
+def test_dispatch_parallel_workflows_not_gated(db):
+    """The gate is per workflow: two workflows each dispatch one task."""
+    s = Settings(_env_file=None)
+    bus = InMemoryBus()
+    pid = repo_projects.upsert_project(db, "o/r")
+    wf1 = repo_workflows.create_workflow(db, pid, "adhoc", "g1")
+    wf2 = repo_workflows.create_workflow(db, pid, "adhoc", "g2")
+    brief = {"objective": "o", "acceptance": "a", "run": ["echo x"],
+             "writable": ["*.py"], "repo": "o/r", "base_ref": "main"}
+    t1 = repo_tasks.create_task(db, wf1, 1, "t1", "o", "a", brief)
+    t2 = repo_tasks.create_task(db, wf2, 1, "t2", "o", "a", brief)
+    assert sorted(dispatch_ready(db, bus, s)) == sorted([t1, t2])
