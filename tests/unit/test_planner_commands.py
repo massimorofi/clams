@@ -338,3 +338,40 @@ def test_retry_unblocks_cascade_blocked_dependents(db):
         repo_tasks.transition(db, t2, st)
     repo_tasks.promote_ready(db)
     assert repo_tasks.get_task(db, t3)["status"] == "ready"
+
+
+def test_cancel_purges_queued_dispatch_from_queue(db):
+    """Live finding 2026-11-28: a cancelled task's dispatch message stayed in
+    clams:tasks and a runner executed it hours later. Cancel must enqueue a
+    bus_purge for the recorded stream id and clear the column."""
+    from clams.db import repo_outbox
+    from clams.planner.commands import drain_commands
+    wf, t = _wf_with_task(db)
+    db.execute("UPDATE tasks SET dispatch_msg_id='7-1' WHERE task_id=?", (t,))
+    repo_commands.insert_command(db, "cancel", {}, "op", target=wf)
+    assert drain_commands(db) == 1
+    assert repo_tasks.get_task(db, t)["status"] == "cancelled"
+    rows = [r for r in repo_outbox.claim_due(db) if r["kind"] == "bus_purge"]
+    assert len(rows) == 1
+    p = json.loads(rows[0]["payload"])
+    assert p == {"stream": "clams:tasks", "group": "executors",
+                 "msg_id": "7-1"}
+    assert repo_tasks.get_task(db, t)["dispatch_msg_id"] is None
+
+
+def test_cancel_task_purge_is_idempotent_on_redelivery(db):
+    """Re-running the cancel command must not enqueue a second purge."""
+    from clams.db import repo_outbox
+    from clams.planner.commands import drain_commands
+    wf, t = _wf_with_task(db)
+    db.execute("UPDATE tasks SET dispatch_msg_id='8-1' WHERE task_id=?", (t,))
+    repo_commands.insert_command(db, "cancel", {}, "op", target=t)
+    drain_commands(db)
+    # force the command to be re-applied (simulate replay): reset status
+    db.execute("UPDATE tasks SET status='running' WHERE task_id=?", (t,))
+    db.execute("UPDATE tasks SET dispatch_msg_id='8-1' WHERE task_id=?", (t,))
+    db.execute("UPDATE commands SET status='new'")
+    drain_commands(db)
+    purges = [r for r in db.execute(
+        "SELECT idempotency_key FROM outbox WHERE kind='bus_purge'").fetchall()]
+    assert len(purges) == 1  # deduped by idempotency key

@@ -39,6 +39,7 @@ class Bus:
     def read(self, stream: str, group: str, consumer: str, *, count: int = 10,
              block_ms: int = 0) -> list[Delivered]: ...
     def ack(self, stream: str, group: str, *ids: str) -> int: ...
+    def purge(self, stream: str, group: str, *ids: str) -> int: ...
     def autoclaim(self, stream: str, group: str, consumer: str,
                   min_idle_ms: int, count: int = 100) -> list[Delivered]: ...
     def replay_pending(self, stream: str, group: str, consumer: str,
@@ -88,6 +89,18 @@ class RedisBus(Bus):
 
     def ack(self, stream: str, group: str, *ids: str) -> int:
         return int(self._r.xack(stream, group, *ids)) if ids else 0
+
+    def purge(self, stream: str, group: str, *ids: str) -> int:
+        """XACK + XDEL: remove messages from the group PEL *and* the stream so
+        no consumer can (re)deliver them. Used to purge dispatch messages of
+        cancelled tasks. Missing ids are no-ops; returns ids deleted."""
+        if not ids:
+            return 0
+        try:
+            self._r.xack(stream, group, *ids)
+        except _redis.ResponseError:
+            pass  # stream/group gone: nothing pending, the XDEL below no-ops
+        return int(self._r.xdel(stream, *ids))
 
     def autoclaim(self, stream: str, group: str, consumer: str,
                   min_idle_ms: int, count: int = 100) -> list[Delivered]:
@@ -192,6 +205,22 @@ class InMemoryBus(Bus):
         n = 0
         for i in ids:
             if g.pending.pop(i, None) is not None:
+                n += 1
+        return n
+
+    def purge(self, stream: str, group: str, *ids: str) -> int:
+        g = self._groups.get((stream, group))
+        entries = self._streams.get(stream, [])
+        n = 0
+        for i in ids:
+            hit = False
+            if g and g.pending.pop(i, None) is not None:
+                hit = True
+            for e in list(entries):
+                if e.id == i:
+                    entries.remove(e)
+                    hit = True
+            if hit:
                 n += 1
         return n
 
