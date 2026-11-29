@@ -205,6 +205,7 @@ class PlannerLoop:
         import time
         from ..db.conn import get_runtime_state, set_runtime_state
         from ..db import repo_events as ev
+        from ..db import repo_executors as ex
         from ..db import repo_outbox as ob
         last = get_runtime_state(self.conn, "retention_last_prune")
         if last and time.time() - float(last) < 86400:
@@ -213,6 +214,12 @@ class PlannerLoop:
             ev.prune_events(self.conn, self.s.retention_events_days)
             ev.prune_processed(self.conn, self.s.retention_processed_days)
             ob.prune_sent(self.conn, self.s.retention_sent_outbox_days)
+            # decommissioned/renamed runner ids would otherwise sit in the
+            # registry forever (nothing else ever deletes rows here)
+            gone = ex.prune(self.conn,
+                            self.s.retention_executors_idle_days * 86400)
+            if gone:
+                log.info("retention: pruned %d stale executor(s)", gone)
             set_runtime_state(self.conn, "retention_last_prune",
                               str(int(time.time())))
 

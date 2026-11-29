@@ -145,6 +145,10 @@ class Settings(BaseSettings):
     retention_events_days: int = 14
     retention_processed_days: int = 7
     retention_sent_outbox_days: int = 14
+    # A configured runner heartbeats every heartbeat_interval_s (60s), so this
+    # window only ever removes registry rows for runners that are gone for
+    # good (decommissioned or renamed ids).
+    retention_executors_idle_days: int = 7
 
     # --- watchdog ----------------------------------------------------------------------
     watchdog_probe_interval_s: int = 30
