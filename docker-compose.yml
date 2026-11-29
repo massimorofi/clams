@@ -150,5 +150,33 @@ services:
     depends_on:
       planner: {condition: service_healthy}
 
+  # Gortex code-intelligence MCP (issue #54, Option B). The service name IS
+  # the DNS name the claudio-executor agent config uses
+  # (http://gortex:7411/mcp) — keep them in sync. The token must match the
+  # Authorization header in config/agents/executor/config.yaml. Internal
+  # only: no published port. Indexes the clams checkout at /workspace; the
+  # task worktrees under /work are git worktrees of the same repo and are
+  # mounted so the daemon can resolve them.
+  gortex:
+    image: claudio/gortex:latest
+    pull_policy: never
+    environment:
+      GORTEX_HTTP_PORT: "7411"
+      GORTEX_DAEMON_HTTP_TOKEN: claudio-gortex-internal-token
+      GORTEX_REPO: /workspace
+      GORTEX_EXTRA_REPOS: /work
+    volumes:
+      - .:/workspace
+      - worktrees:/work
+      - gortex-data:/home/gortex/.gortex
+    healthcheck:
+      test: ["CMD", "curl", "-s", "-o", "/dev/null", "http://127.0.0.1:7411/mcp"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
+    networks: [clams]
+    restart: unless-stopped
+
 networks: {clams: {}, ui-planner: {}}
-volumes: {clams-db: {}, redis-data: {}, claudio-sessions: {}, claudio-planner-data: {}, claudio-executor-data: {}, worktrees: {}}
+volumes: {clams-db: {}, redis-data: {}, claudio-sessions: {}, claudio-planner-data: {}, claudio-executor-data: {}, worktrees: {}, gortex-data: {}}

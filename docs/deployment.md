@@ -21,8 +21,8 @@
 
 ## 1. Topology
 
-Seven containers on two docker networks (`clams`, plus `ui-planner` for the
-Claudio web UI), six named volumes. The
+Eight containers on two docker networks (`clams`, plus `ui-planner` for the
+Claudio web UI), seven named volumes. The
 **planner is the only process that writes domain tables**; the API writes only
 the `commands` inbox; executors are stateless and DB-less.
 
@@ -36,6 +36,7 @@ flowchart TB
             PL["planner<br/>clams:local · clams planner"]
             EX["executor-runner<br/>clams:local · clams executor"]
             API["api<br/>clams:local · clams api"]
+            GX["gortex:7411<br/>claudio/gortex:latest<br/>code-intelligence MCP"]
         end
         subgraph NET2["docker network: ui-planner"]
             UI["claudio-ui:8080<br/>claudio/web:latest<br/>(alias claudio-agent → planner)"]
@@ -45,6 +46,8 @@ flowchart TB
         SS[("volume claudio-sessions<br/>/sessions")]
         RD[("volume redis-data<br/>/data")]
         CFG[("bind config/agents/planner +<br/>config/agents/executor<br/>over image config dir")]
+        WS[("bind clams checkout<br/>/workspace")]
+        GDX[("volume gortex-data<br/>/home/gortex/.gortex")]
         BR["Browser"]
     end
     GH["GitHub API<br/>(REST + GraphQL)"]
@@ -60,6 +63,10 @@ flowchart TB
     RD --- REDIS
     CFG --- CP
     CFG --- CE
+    WS --- GX
+    GDX --- GX
+    WT --- GX
+    CE -->|"MCP :7411"| GX
     PL <--> REDIS
     EX <--> REDIS
     PL <--> CP
@@ -92,13 +99,14 @@ Streams: `clams:tasks` (planner → executors, group `executors`),
 | `planner` | clams:local (built) | `clams healthcheck planner` (heartbeat < 60 s) | redis + claudio-planner healthy |
 | `executor-runner` | clams:local | `clams healthcheck executor` (redis ping + claudio-E health) | redis + claudio-executor healthy |
 | `api` | clams:local | — (compose `depends_on` planner healthy) | planner healthy |
+| `gortex` | `claudio/gortex:latest` | `curl :7411/mcp` | — |
 
 Volumes: `clams-db` (SQLite, planner-owned; API mounts rw for command and
 webhook intake), `worktrees` (shared between executor-runners and claudio-executor
 — this is how the agent sees the worktrees), `claudio-sessions` (agent session
 state), `redis-data` (AOF), `claudio-planner-data` / `claudio-executor-data`
 (session transcripts + agent state — without these a rebuild wipes every
-session). Bind mounts: the directories `config/agents/planner` and
+session), `gortex-data` (gortex index store). Bind mounts: the directories `config/agents/planner` and
 `config/agents/executor` over each container's image config dir (the YAML
 wins over `CLAUDIO__*` env vars; directory, not file, so UI config edits can
 `rename()` over `config.yaml` — a file bind mount fails EBUSY).

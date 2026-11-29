@@ -146,11 +146,10 @@ mcp:
     enabled: true
     headers: {}
   # Gortex code-intelligence MCP (issue #54, Option B) — ENABLED in this
-  # deployment: the daemon runs as the standalone `claudio-gortex` container
-  # (network alias `gortex`, port 7411) and indexes the same /workspace mount
-  # the agent uses. The Authorization token below must match the container's
-  # GORTEX_DAEMON_HTTP_TOKEN. NOTE: the container must be running and attached
-  # to the `clams_clams` network for this URL to resolve from the agent.
+  # deployment: the daemon is the `gortex` compose service (see
+  # docker-compose.yml), internal-only on the clams network at :7411,
+  # indexing the clams checkout. The Authorization token below must match
+  # GORTEX_DAEMON_HTTP_TOKEN in the compose service.
   - id: gortex
     transport: streamable_http
     command: []

@@ -40,7 +40,7 @@ success.
 
 ## 2. Deployment overview
 
-The normal Compose deployment has seven service containers:
+The normal Compose deployment has eight service containers:
 
 | Service | Image / command | Purpose |
 |---|---|---|
@@ -51,6 +51,7 @@ The normal Compose deployment has seven service containers:
 | `planner` | `clams:local`, `clams planner` | Singleton workflow coordinator and sole writer of Clams domain state. |
 | `executor-runner` | `clams:local`, `clams executor` | Python task runner, consumer identity `executor-1`. |
 | `api` | `clams:local`, `clams api` | Clams REST API, SSE event feed, and embedded Clams SPA. |
+| `gortex` | `claudio/gortex:latest` | Code-intelligence MCP daemon on `:7411` (internal only, no published port); indexes the clams checkout and the task worktrees for the executor agent. |
 
 `clams:local` is built from the repository's root `Dockerfile`. That
 multi-stage build compiles the frontend SPA and packages it into the Clams
@@ -79,6 +80,7 @@ flowchart TB
             REDIS[("redis<br/>Redis Streams :6379")]
             CP["claudio-planner<br/>agent API :8100"]
             CE["claudio-executor<br/>agent API :8100"]
+            GX["gortex<br/>code-intelligence MCP :7411"]
         end
 
         subgraph UI_NET["Docker network: ui-planner"]
@@ -91,6 +93,8 @@ flowchart TB
         PDATA[("claudio-planner-data")]
         EDATA[("claudio-executor-data")]
         RDATA[("redis-data<br/>AOF files")]
+        WS[("clams checkout bind<br/>/workspace")]
+        GDATA[("gortex-data<br/>index store")]
     end
 
     B -->|"HTTP :1075"| API
@@ -102,6 +106,7 @@ flowchart TB
     PL -->|"HTTP chat + health"| CP
     PL -->|"health, liveness, cancellation"| CE
     R1 -->|"HTTP chat"| CE
+    CE -->|"MCP :7411"| GX
     PL <-->|"task/event streams"| REDIS
     R1 <-->|"task/event streams"| REDIS
     PL -->|"intake and outbox calls"| GIT
@@ -112,6 +117,9 @@ flowchart TB
     DB --- API
     WT --- R1
     WT --- CE
+    WT --- GX
+    WS --- GX
+    GDATA --- GX
     SESS --- CP
     SESS --- CE
     SESS -. "mounted read-only" .- API

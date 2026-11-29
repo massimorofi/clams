@@ -144,9 +144,10 @@ For a local endpoint an empty/`local` key is fine.
 
 Checklist:
 
-- [ ] `docker compose -p clams ps` → 7 services up; the five that define a
+- [ ] `docker compose -p clams ps` → 8 services up; the six that define a
       healthcheck (`redis`, `claudio-planner`, `claudio-executor`, `planner`,
-      `executor-runner`) report healthy — `api` and `claudio-ui` have none
+      `executor-runner`, `gortex`) report healthy — `api` and `claudio-ui`
+      have none
 - [ ] `curl -s localhost:1075/readyz` → `{"status":"ready","db":true}`
 - [ ] UI at `http://localhost:1075` renders the Overview after the token is set
 - [ ] `clams status` shows `Planner alive` (heartbeat < 60 s)
