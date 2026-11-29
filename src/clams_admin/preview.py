@@ -11,12 +11,12 @@ Stdlib-only.
 """
 from __future__ import annotations
 
+import hashlib
 import re
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from . import adminconfig, compose_gen, render_agent_config, render_env, writer
+from . import adminconfig, compose_gen, render_agent_config, render_env, state, writer
 from .errors import AdminError
 from .model import Deployment
 from .secrets import MASK
@@ -108,12 +108,16 @@ def state_document(
     items: Sequence[writer.WriteItem],
     *,
     now: Optional[str] = None,
+    compose_text: str = "",
 ) -> str:
-    """The JSON payload written to ``<root>/.clams-admin/state.json``."""
-    import hashlib
-    import json
+    """The JSON payload written to ``<root>/.clams-admin/state.json``.
 
-    stamp = now or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    Beyond the per-file digests it records the three hashes
+    :mod:`clams_admin.state` needs to detect drift on the next apply: the
+    preserved base, the effective Compose this run generated, and the config
+    that produced it.
+    """
+    root = Path(root)
     files: dict[str, Any] = {}
     for item in items:
         rel = _rel(item.path, root)
@@ -122,16 +126,17 @@ def state_document(
             "bytes": len(item.text.encode("utf-8")),
             "secret": bool(item.secret),
         }
-    document = {
-        "schema_version": 1,
-        "applied_at": stamp,
-        "deployment": deployment.name or "clams",
-        "executor_count": render_env.executor_count(deployment),
-        "root": str(root),
-        "files": files,
-        "next_commands": ["./clamsctl rebuild", "./clamsctl status"],
-    }
-    return json.dumps(document, indent=2, sort_keys=False) + "\n"
+    base_text = state.read_base(root)
+    return state.build_document(
+        root=root,
+        deployment=deployment,
+        files=files,
+        base_sha256="" if base_text is None else state.sha256_text(base_text),
+        generated_sha256=state.sha256_text(compose_text) if compose_text else "",
+        config_sha=state.config_sha256(deployment),
+        executor_count=render_env.executor_count(deployment),
+        now=now,
+    )
 
 
 def _rel(path: Path | str, root: Path) -> str:
@@ -173,7 +178,9 @@ def build_plan(
         items.append(item)
     items.extend(agent_plan.items)
 
-    compose_text = compose_gen.render(deployment)
+    # Always regenerated from the preserved default topology plus the current
+    # config - never by editing whatever docker-compose.yml is on disk.
+    compose_text = state.render_effective(deployment, state.read_base(root))
     items.append(
         writer.WriteItem(
             path=root / COMPOSE_RELPATH, text=compose_text, secret=False, label="compose"
@@ -182,7 +189,7 @@ def build_plan(
     items.append(
         writer.WriteItem(
             path=root / STATE_RELPATH,
-            text=state_document(deployment, root, items, now=now),
+            text=state_document(deployment, root, items, now=now, compose_text=compose_text),
             secret=False,
             label="state",
         )
