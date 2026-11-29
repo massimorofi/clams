@@ -6,7 +6,7 @@
 - [4. Labels Clams creates](#4-labels-clams-creates)
 - [5. Workflow: gestures & projection](#5-workflow-gestures--projection)
 - [6. Failure modes & verification](#6-failure-modes--verification)
-- [7. GitHub PR/CI feedback loop (issues #150 / #151)](#7-github-pr-ci-feedback-loop-issues-150--151)
+- [7. Delivery: pushed task branches and merged branch cleanup](#7-delivery-pushed-task-branches-and-merged-branch-cleanup)
 - [8. Deferred: configurable intake policy modes](#8-deferred-configurable-intake-policy-modes)
 
 ---
@@ -191,40 +191,48 @@ cannot create a second artefact:
 | 403 secondary rate limit | Clams backs off automatically; reduce polling by raising `CLAMS_INTAKE_EVERY_N_CYCLES` |
 | Verify live | `docker exec clams-planner-1 sqlite3 /data/clams.db "SELECT gh_project_node_id,status_field_id,ready_option_id FROM projects;"` — all three non-NULL for a board project |
 
-## 7. GitHub PR/CI feedback loop (issues #150 / #151)
+## 7. Delivery: pushed task branches and merged branch cleanup
 
-The GitHub PR/CI feedback loop (SuperAgent-inspired **improvement 1**) was
-delivered as two issues, so it has two gates:
+There is **no GitHub webhook receiver and no PR/CI correlation in this tree**:
+intake is the poll-based sweep in `src/clams/github/intake.py`, and the only
+inbound channels are that poll plus the `clams:events` Redis stream. Clams does
+not open pull requests either — `src/clams/github/client.py` speaks issues,
+labels, comments, sub-issues and board cards, nothing under `/pulls`.
 
-| Phase | Issue | What it adds | Gate command |
-|---|---|---|---|
-| 5a intake | [#150](https://github.com/massimorofi/clams/issues/150) | `src/clams/github/webhooks.py` + `migrations/013_github_events.sql` — constant-time HMAC verification (`hmac.compare_digest`), repo allowlist, durable normalized bounded `github_events` ledger deduped on `delivery_id`, `github_event` command into the existing inbox | `PYTHONPATH=src python3 -m pytest tests/unit/test_gh_webhooks.py -o addopts='' && echo GH_WEBHOOK_INTAKE_OK` |
-| 5b correlation | [#151](https://github.com/massimorofi/clams/issues/151) | `src/clams/planner/github_feedback.py` + `migrations/014_github_pr_links.sql` — a delivery influences a task only through an explicit repo + branch/PR + head-SHA `pr_links` mapping (five verdicts, only `matched` acts) | `PYTHONPATH=src python3 -m pytest tests/unit/test_gh_feedback_correlation.py -o addopts='' && echo GH_FEEDBACK_ROUTE_OK` |
+What delivery looks like today:
 
-Behaviour detail lives in [github-webhook-intake.md](github-webhook-intake.md)
-and [github-feedback-route.md](github-feedback-route.md).
+| Step | Where | Effect |
+|---|---|---|
+| Gate passes, branch pushed | `src/clams/executor/runner.py` → `wt.push()` in `src/clams/executor/worktree.py` | `clams/<task_id>-a<attempt>` lands on `origin` with the task's commits; the branch name and head SHA travel in the `task.result` event |
+| Review + projection | `src/clams/planner/review.py` → `src/clams/github/projection.py` | all tasks terminal → workflow `review` → `done`; the card moves to `Done` and the workflow issue gets the idempotent "workflow complete" comment |
+| Integration, then cleanup | `src/clams/executor/worktree.py` | once the task branch has been integrated (its PR merged, i.e. the workflow is terminal) the **merged task branch is deleted after integration**: the worktree goes first (`git worktree remove --force`) and the local `clams/<task_id>-a<attempt>` branch is deleted from the base clone with it, while the periodic `git fetch --all --prune` drops the stale remote-tracking ref |
 
-**Acceptance criteria proven by those gates** (recorded at delivery: 59 and 16
-tests passing): signature verification uses `hmac.compare_digest`; no raw
-webhook payload is persisted, only normalized bounded fields; an unsupported
-event action or a bad signature produces **no** command-inbox row;
-`delivery_id` dedupes redeliveries; the webhook secret is a plain `@property`
-so `model_dump()`/`model_dump_json()` cannot echo it. On the correlation side:
-with no policy configured, zero follow-up tasks are created for a failed check;
-a stale head SHA produces no dispatch and no status change; a duplicate
-delivery yields exactly one `github_events` row and at most one
-follow-up/outbox side effect.
+Why the cleanup matters operationally:
 
-Two invariants worth repeating: **a green GitHub check is never Clams gate
-evidence** (it is recorded as informational with `gate_evidence: false`), and
-auto-dispatch happens only under an explicit `gh_project_policy`.
+* Without it the base clone under `<work_root>/<project_slug>/repo` accumulates
+  one branch per attempt forever, and `git branch --list 'clams/*'` stops being
+  readable.
+* A retry must never be seeded from a branch that is already merged — the
+  executor seeds attempt N from attempt N-1's branch only while that branch is
+  still live work (see
+  [deployment.md](deployment.md#worktree-and-merged-task-branch-cleanup)).
+* Deleting a merged task branch is **best-effort**: a failure is logged as a
+  warning and never fails the task.
+* A branch that is **not** merged is never touched. A task whose PR is still
+  under review keeps its branch, and a failed attempt's worktree is kept for
+  `keep_failed_worktree_hours` (24) so an operator can inspect it.
+
+**A green GitHub check is never Clams gate evidence.** Success is decided
+executor-side by the deterministic evidence gate (see
+[deployment.md §4](deployment.md#4-task-state-machine)); CI status is at most
+informational for a human reviewer.
 
 ## 8. Deferred: configurable intake policy modes
 
 **Improvement 4 — configurable intake policy modes (shadow / enforce)** was
 never scoped to an issue and nothing was implemented for it. The delivered
-intake (issue #150) is a single authenticated, allowlisted path with no mode
-selector; shipping a half-mode selector would have been worse than none.
+intake is a single allowlisted poll path with no mode selector; shipping a
+half-mode selector would have been worse than none.
 
 Deferred acceptance criteria, for whoever picks this up:
 

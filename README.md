@@ -21,13 +21,8 @@ documents): [docs/index.md](docs/index.md).
 | [Documentation index](docs/index.md) | Every document in `docs/`, what it covers and the code package or migration it documents |
 | [Quickstart](docs/quickstart.md) | Install, `.env` configuration, ports & addresses, **token setup incl. the UI**, first run |
 | [clamsctl reference](docs/clamsctl.md) | Every operator command and its parameters, the in-container `clams` CLI, control commands via the API |
-| [Deployment & state machines](docs/deployment.md) | Docker topology, services, volumes, healthchecks, scaling, **workflow & task state machines**, leases, watchdog, operations |
-| [GitHub setup](docs/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules, PR/CI feedback loop |
-| [GitHub webhook intake](docs/github-webhook-intake.md) | `POST /webhooks/github` security contract: signature/size/allowlist checks, what is ledgered, configuration |
-| [GitHub feedback route](docs/github-feedback-route.md) | How the planner consumes a delivery: `pr_links` correlation, classify, route to handoff / follow-up / timeline |
-| [Worker progress & handoffs](docs/worker-progress-handoffs.md) | Append-only progress lines and operator handoffs: lease fencing, `seq`, bounded text, disposition ladder, read-only API |
-| [Post-mortem job](docs/postmortem.md) | Read-only, bounded evidence capture for terminal workflows and the versioned report contract (`clams postmortem`) |
-| [Skill lifecycle](docs/skill-lifecycle.md) | The content-hash-keyed skill ladder, manifest rejections, actor capabilities, evaluation gate and rollback (`clams skills`) |
+| [Deployment & state machines](docs/deployment.md) | Docker topology, services, volumes, healthchecks, scaling, **workflow & task state machines**, leases, watchdog, worktree + merged task branch cleanup, operations |
+| [GitHub setup](docs/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules, pushed task branches and merged task branch deletion |
 
 ## Architecture at a glance
 
@@ -85,8 +80,9 @@ Full walkthrough with token generation and verification: [docs/quickstart.md](do
 ## Tests
 
 ```bash
-make test                    # unit + contract + integration + chaos (offline)
-make test-redis              # + the two redis-marked tests (needs local Redis)
+make test                    # unit + contract + integration + chaos (no network)
+make test-redis              # same, with CLAMS_REDIS_URL at a local Redis — the
+                             # two `redis`-marked tests need it (and the `redis` pkg)
 make test-live               # contract tests against a live claudio/agent on :1072
 cd frontend && npm run build # SPA typecheck + bundle
 cd frontend && CLAMS_API_TOKEN=… npx playwright test   # live SPA smoke suite
@@ -98,19 +94,20 @@ cd frontend && CLAMS_API_TOKEN=… npx playwright test   # live SPA smoke suite
 clamsctl · docker-compose.yml · Dockerfile · pyproject.toml · .env.example
 config/
   clams.yaml               projects, limits, agent wiring
-  claudio-planner.yaml     Claudio-P config (bind-mounted into its container)
-  claudio-executor.yaml    Claudio-E config (approval_mode off, /work root)
-migrations/                schema SQL (001_init, 002_tasks_started_at)
+  agents/planner/          Claudio-P config dir (bind-mounted over its image config)
+  agents/executor/         Claudio-E config dir (approval_mode off, /work root)
+  clams-gitconfig          git config (credential helper) for task-branch pushes
+migrations/                schema SQL 001_init … 008_apply_plan_command
 src/clams/
-  config.py contracts.py bus.py outbox.py claudio_client.py cli.py
+  config.py contracts.py bus.py outbox.py claudio_client.py prompts.py cli.py
   db/        conn + repositories (single-writer SQLite)
   github/    client · intake · projection
   planner/   loop · plan · dispatch · review · reaper · commands · watchdog
   executor/  runner · worktree · evidence · scope
   api/       app · sse · auth
 frontend/    Vite + React + TS + Tailwind + TanStack Query · e2e/ Playwright
+scripts/     gen_env_example.py (.env.example parity)
+docker/      claudio-exec/Dockerfile (executor agent image with pytest)
 tests/       unit · contract · integration · chaos
-docs/        index · quickstart · clamsctl · deployment · github ·
-             github-webhook-intake · github-feedback-route ·
-             worker-progress-handoffs · postmortem · skill-lifecycle
+docs/        index · quickstart · clamsctl · deployment · github
 ```
