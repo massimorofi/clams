@@ -229,3 +229,27 @@ is never auto-cleared.
   `docker exec clams-redis-1 redis-cli XRANGE clams:dlq - +`.
 - **Retention**: events + sent outbox pruned after 14 days, `processed_events`
   after 7 (daily, automatic).
+
+## 9. clams-admin (generated deployment files)
+
+The topology above is **generated**, not hand-maintained, when you use
+`clams-admin`. It renders `.env`, one `.env.claudio-*` file per agent, the
+per-role `config/agents/generated/*/config.yaml`, and the effective
+`docker-compose.yml` from one deployment document
+(`<root>/.clams-admin/config.json`), and it refuses to overwrite a Compose file
+that somebody edited by hand.
+
+```bash
+clams-admin configure            # wizard; --non-interactive --yes to run unattended
+clams-admin validate            # check only; writes nothing
+clams-admin preview             # redacted settings + planned files + compose diff
+clams-admin apply --yes         # write everything; never runs docker
+```
+
+See **[clams-admin.md](clams-admin.md)** for entry points, the wizard sections,
+every generated file and its Git-ignore status, the single-UI backend registry
+(default Planner alias and how to point the UI at an Executor), the port
+allocation scheme, security notes, the base-drift / `--rebase-base` /
+`--reset-to-default` recovery workflow, and `clamsctl` compatibility. Scaling to
+N executors is a config change plus `clams-admin apply --yes`, not a compose
+edit: set `admin.executor_count` and let the generator emit the pairs.
