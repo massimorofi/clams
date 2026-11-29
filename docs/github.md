@@ -7,6 +7,8 @@
 - [5. Workflow: gestures & projection](#5-workflow-gestures--projection)
 - [6. Failure modes & verification](#6-failure-modes--verification)
 - [7. Replan and sub-issue idempotency](#7-replan-and-sub-issue-idempotency)
+- [8. Delivery: pushed task branches and merged branch cleanup](#8-delivery-pushed-task-branches-and-merged-branch-cleanup)
+- [9. Deferred: configurable intake policy modes](#9-deferred-configurable-intake-policy-modes)
 
 ---
 
@@ -105,6 +107,15 @@ A project **without** a board (`gh_project_number: 0`) is label-driven:
 `status:Cancelled`, and `clams:task` (marks Clams' own sub-issues — they are
 **never** re-decomposed).
 
+A board **Status option** and a repo **label** are separate objects. The board's
+`In review` option has no automatic label counterpart: on a repo whose labels are
+only `status:Blocked`, `status:Done`, `status:In Progress`, `status:Ready`, an
+operator who wants the label to mirror the column must create it once, e.g.
+`gh label create 'status:In review' --color 1d76db --repo <owner>/<repo>`.
+Moving a Projects V2 card is also **not** done by the label — it needs
+`gh project item-edit` with the board's Status field id and the `In review`
+option id (`clamsctl`/`config_patch` resolve those ids at registration time).
+
 ## 5. Workflow: gestures & projection
 
 Only **two inbound gestures** are honoured (label is truth for machine state);
@@ -145,6 +156,34 @@ Projection details:
 - **Rate limits**: the client honours `Retry-After` / secondary-limit headers.
 - **Budget**: intake polls every 12 planner cycles (60 s); at most 3 planning
   LLM calls per cycle.
+
+### Replan and sub-issue idempotency
+
+**Replan.** When any task of a plan fails review the planner discards the
+remaining plan and emits a **fresh plan that replaces the old tasks**
+(`review → planning` in the diagram above, guarded by
+`replans < CLAMS_MAX_REPLANS`). The budget is enforced in Clams, not
+in GitHub. Exhausting it — or an operator invoking the replan command explicitly
+after a `blocked` workflow — re-enters planning; a workflow that has already
+exhausted its replans moves to `blocked`, raises an alert and its card goes to
+`In review` (the board has no `Blocked` column). Replanning never reuses a task
+id, so the sub-issue idempotency key below always identifies exactly one task.
+
+**Sub-issue idempotency.** Every projection is keyed so a replayed command
+cannot create a second artefact:
+
+- task sub-issues are created with `idempotency-key: clams-task-<task-id>`; a
+  duplicate response is resolved by searching
+  `repo:owner/repo in:comments clams-task-<task-id>` and reading the issue
+  number out of the result URL;
+- the workflow issue uses `idempotency-key: clams-workflow-<workflow-id>`;
+- a board card is looked up before `gh project item-add`, so a re-run does not
+  add a second card;
+- comments carry a `<!-- gh:…:idempotency-key -->` marker;
+- task sub-issues are labelled `clams:task` and are **never** re-decomposed —
+  `clams:task` is excluded from intake polling;
+- all of it runs through the idempotent outbox relay, so a redelivered command
+  is a no-op rather than a duplicate comment, label or card.
 
 ## 6. Failure modes & verification
 
@@ -212,3 +251,56 @@ replan through `reconcile` in a single idempotent transaction, and the workflow
 moves to `planning`. Runbook:
 **[Workflow recovery runbook](workflow-recovery.md)**.
 See `reports/replan_duplicate_issues_fix.md`.
+
+## 8. Delivery: pushed task branches and merged branch cleanup
+
+Delivery is branch-based. Intake is the poll-based sweep in
+`src/clams/github/intake.py`; the other inbound channels are the
+`clams:events` Redis stream and signed webhook deliveries, which the API
+authenticates and enqueues as commands (`POST /webhooks/github`,
+`src/clams/github/webhooks.py`) and the planner correlates to tasks only
+through explicit `pr_links` rows (`src/clams/planner/github_feedback.py`) —
+a delivery never decides a merge by itself. Clams does not open pull requests
+either — `src/clams/github/client.py` writes issues, labels, comments,
+sub-issues and board cards; its only `/pulls` call is a read.
+
+What delivery looks like today:
+
+| Step | Where | Effect |
+|---|---|---|
+| Gate passes, branch pushed | `src/clams/executor/runner.py` → `wt.push()` in `src/clams/executor/worktree.py` | `clams/<task_id>-a<attempt>` lands on `origin` with the task's commits; the branch name and head SHA travel in the `task.result` event |
+| Review + projection | `src/clams/planner/review.py` → `src/clams/github/projection.py` | all tasks terminal → workflow `review` → `done`; the card moves to `Done` and the workflow issue gets the idempotent "workflow complete" comment |
+| Integration, then cleanup | `src/clams/executor/worktree.py` | once the task branch has been integrated (its PR merged, i.e. the workflow is terminal) the **merged task branch is deleted after integration**: the worktree goes first (`git worktree remove --force`) and the local `clams/<task_id>-a<attempt>` branch is deleted from the base clone with it, while the periodic `git fetch --all --prune` drops the stale remote-tracking ref |
+
+Why the cleanup matters operationally:
+
+* Without it the base clone under `<work_root>/<project_slug>/repo` accumulates
+  one branch per attempt forever, and `git branch --list 'clams/*'` stops being
+  readable.
+* A retry must never be seeded from a branch that is already merged — the
+  executor seeds attempt N from attempt N-1's branch only while that branch is
+  still live work (see
+  [deployment.md](deployment.md#worktree-and-merged-task-branch-cleanup)).
+* Deleting a merged task branch is **best-effort**: a failure is logged as a
+  warning and never fails the task.
+* A branch that is **not** merged is never touched. A task whose PR is still
+  under review keeps its branch, and a failed attempt's worktree is kept for
+  `keep_failed_worktree_hours` (24) so an operator can inspect it.
+
+**A green GitHub check is never Clams gate evidence.** Success is decided
+executor-side by the deterministic evidence gate (see
+[deployment.md §4](deployment.md#4-task-state-machine)); CI status is at most
+informational for a human reviewer.
+
+## 9. Deferred: configurable intake policy modes
+
+**Improvement 4 — configurable intake policy modes (shadow / enforce)** was
+never scoped to an issue and nothing was implemented for it. The delivered
+intake is a single allowlisted poll path with no mode selector; shipping a
+half-mode selector would have been worse than none.
+
+Deferred acceptance criteria, for whoever picks this up:
+
+* one mode selector with exactly three allowed values;
+* `shadow` mode records would-be actions **without** dispatching them;
+* `enforce` mode blocks out-of-scope writes.

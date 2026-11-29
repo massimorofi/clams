@@ -17,7 +17,7 @@ runtime-editable fields go through the audited `settings_patch` command
 (API-first, direct-DB fallback), env-only fields are written into `.env` in
 place with an offered `docker compose up -d`. Secrets are always masked and
 dead `.env` keys are surfaced in a drift panel. Needs the `tui` extra
-(`pip install -e '.[tui]'`). Spec: `doc/admin-tui-spec.md`.
+(`pip install -e '.[tui]'`). Spec: `admin-tui-spec.md`.
 
 The generator subcommands below are for greenfield provisioning from a
 deployment document; they do **not** inspect a running stack.

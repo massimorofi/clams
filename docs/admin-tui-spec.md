@@ -5,7 +5,7 @@ Textual; keep the generator; API-first with DB fallback; offered restart.
 
 ## 1. What was wrong with the old admin
 
-`clams-admin` (`src/clams_admin/`, doc `doc/clams-admin.md`) is a
+`clams-admin` (`src/clams_admin/`, doc `docs/clams-admin.md`) is a
 **deployment-document generator**, not a configuration admin:
 
 1. **It reads a document that does not exist here.** `resolve_target()` looks

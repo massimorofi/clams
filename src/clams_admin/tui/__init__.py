@@ -1,7 +1,7 @@
 """``clams-admin`` terminal UI: see, change and apply the *live* config.
 
 Entry points: ``python -m clams_admin.tui`` or ``./clams-admin`` with no
-arguments (repo wrapper). See doc/admin-tui-spec.md.
+arguments (repo wrapper). See docs/admin-tui-spec.md.
 """
 from __future__ import annotations
 

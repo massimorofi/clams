@@ -1,4 +1,4 @@
-"""Textual app for the admin TUI (doc/admin-tui-spec.md).
+"""Textual app for the admin TUI (docs/admin-tui-spec.md).
 
 Browse the live configuration (default < .env < runtime override), edit
 fields, stage changes, then apply: runtime-editable fields go through the

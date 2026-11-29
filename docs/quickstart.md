@@ -17,7 +17,7 @@ and set up the tokens — including the UI token.
 | Requirement | Why |
 |---|---|
 | Docker + Compose v2 | the full stack (`./clamsctl`) |
-| Python ≥ 3.12 + venv | native dev mode and the test suite |
+| Python ≥ 3.11 + venv | native dev mode and the test suite (`requires-python` in `pyproject.toml`) |
 | Node ≥ 20 | frontend build / Playwright |
 | A **Claudio agent image** (`claudio/agent:latest`) | the two agent containers; build it from the [claudio repo](https://github.com/massimorofi/claudio) (`docker compose build agent`) or set `CLAUDIO_IMAGE` |
 | An **OpenAI-compatible LLM endpoint** | both Claudio instances need a model (local or hosted) |
@@ -90,7 +90,7 @@ Inside the `clams` docker network, services address each other by name
 (`http://claudio-planner:8100`, `redis://redis:6379/0`) — this is wired in the
 compose `environment:` block, which overrides `.env` inside containers.
 
-The Clams API endpoints: `GET /api/v1/overview|workflows|tasks/{id}|questions|events(SSE)`,
+The Clams API endpoints: `GET /api/v1/overview|workflows|workflows/{id}|tasks/{id}|tasks/{id}/transcript|questions|projects|config|prompts|commands/{id}|events(SSE)`,
 `POST /api/v1/commands`, `GET /healthz|/readyz`.
 
 ## 4. Tokens
@@ -130,7 +130,8 @@ Clams move board cards). Full walkthrough, verification and failure modes:
 
 ### 4.4 LLM credentials
 
-Set in `config/claudio-{planner,executor}.yaml` under `llm:`
+Set in `config/agents/planner/config.yaml` / `config/agents/executor/config.yaml`
+under `llm:`
 (`base_url`, `api_key`, `model`) — these win over `.env.claudio-*`.
 For a local endpoint an empty/`local` key is fine.
 
@@ -143,7 +144,9 @@ For a local endpoint an empty/`local` key is fine.
 
 Checklist:
 
-- [ ] `docker compose -p clams ps` → 8 services running; services with configured healthchecks report healthy
+- [ ] `docker compose -p clams ps` → 7 services up; the five that define a
+      healthcheck (`redis`, `claudio-planner`, `claudio-executor`, `planner`,
+      `executor-runner`) report healthy — `api` and `claudio-ui` have none
 - [ ] `curl -s localhost:1075/readyz` → `{"status":"ready","db":true}`
 - [ ] UI at `http://localhost:1075` renders the Overview after the token is set
 - [ ] `clams status` shows `Planner alive` (heartbeat < 60 s)

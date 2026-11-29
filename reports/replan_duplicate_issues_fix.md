@@ -2,7 +2,7 @@
 
 **Status:** fixed (reconcile-by-`plan_key`), regression-tested by
 `tests/unit/test_replan_no_duplicate_issues.py`.
-**Docs:** `doc/github.md` §7 "Replan and sub-issue idempotency".
+**Docs:** `docs/github.md` §7 "Replan and sub-issue idempotency".
 
 ## Symptom
 

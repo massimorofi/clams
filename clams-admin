@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Run the clams-admin tooling from this checkout — no install step.
 # No arguments: open the terminal UI on the live configuration
-#   (see/change/apply — doc/admin-tui-spec.md; needs the `tui` extra).
+#   (see/change/apply — docs/admin-tui-spec.md; needs the `tui` extra).
 # With arguments: the generator CLI, PYTHONPATH=src python -m clams_admin "$@"
-#   (subcommands configure | validate | preview | apply — doc/clams-admin.md).
+#   (subcommands configure | validate | preview | apply — docs/clams-admin.md).
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 # clams_admin is stdlib-only; prefer the repo venv for a pinned interpreter,

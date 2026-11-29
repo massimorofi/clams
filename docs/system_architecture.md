@@ -15,8 +15,8 @@ for the current Compose topology.
 
 “Executor” refers to two separate components:
 
-- **Clams Python executor-runner** (`executor-runner` and
-  `executor-runner-2`) is the queue consumer and task orchestrator. It reads a
+- **Clams Python executor-runner** (`executor-runner`) is the queue consumer
+  and task orchestrator. It reads a
   task message, checks and prepares its Git worktree, calls Claudio-E over
   HTTP, supervises the task lifecycle, runs deterministic verification, and
   reports a result. It is deliberately stateless and has no database
@@ -40,7 +40,7 @@ success.
 
 ## 2. Deployment overview
 
-The normal Compose deployment has eight service containers:
+The normal Compose deployment has seven service containers:
 
 | Service | Image / command | Purpose |
 |---|---|---|
@@ -50,7 +50,6 @@ The normal Compose deployment has eight service containers:
 | `claudio-ui` | `${CLAUDIO_WEB_IMAGE}` (default `claudio/web:latest`) | Separate Claudio web UI on port 1076; its default backend is the planner agent. |
 | `planner` | `clams:local`, `clams planner` | Singleton workflow coordinator and sole writer of Clams domain state. |
 | `executor-runner` | `clams:local`, `clams executor` | Python task runner, consumer identity `executor-1`. |
-| `executor-runner-2` | `clams:local`, `clams executor` | Second Python task runner, consumer identity `executor-2`. |
 | `api` | `clams:local`, `clams api` | Clams REST API, SSE event feed, and embedded Clams SPA. |
 
 `clams:local` is built from the repository's root `Dockerfile`. That
@@ -77,7 +76,6 @@ flowchart TB
             API["api<br/>Clams REST + SSE + SPA<br/>container :8200"]
             PL["planner<br/>Python coordinator"]
             R1["executor-runner<br/>Python consumer: executor-1"]
-            R2["executor-runner-2<br/>Python consumer: executor-2"]
             REDIS[("redis<br/>Redis Streams :6379")]
             CP["claudio-planner<br/>agent API :8100"]
             CE["claudio-executor<br/>agent API :8100"]
@@ -104,10 +102,8 @@ flowchart TB
     PL -->|"HTTP chat + health"| CP
     PL -->|"health, liveness, cancellation"| CE
     R1 -->|"HTTP chat"| CE
-    R2 -->|"HTTP chat"| CE
     PL <-->|"task/event streams"| REDIS
     R1 <-->|"task/event streams"| REDIS
-    R2 <-->|"task/event streams"| REDIS
     PL -->|"intake and outbox calls"| GIT
     CP --> MODEL
     CE --> MODEL
@@ -115,7 +111,6 @@ flowchart TB
     DB --- PL
     DB --- API
     WT --- R1
-    WT --- R2
     WT --- CE
     SESS --- CP
     SESS --- CE
@@ -287,13 +282,13 @@ This boundary also means that:
 |---|---|---|
 | `clams-db` at `/data` | `planner`, `api` | SQLite database and WAL. Planner owns domain writes. API has read access plus writes for command/webhook intake. |
 | `redis-data` at Redis `/data` | `redis` | Redis append-only persistence for Streams. |
-| `worktrees` at `/work` | both executor-runners and `claudio-executor` | Shared clones, task worktrees, Git refs, and agent-visible files. This shared mount is how agent edits are visible to the Python evidence gate. |
+| `worktrees` at `/work` | the executor-runner and `claudio-executor` | Shared clones, task worktrees, Git refs, and agent-visible files. This shared mount is how agent edits are visible to the Python evidence gate. |
 | `claudio-sessions` at `/sessions` | both Claudio backends; read-only in `api` | Shared agent session storage mount. |
 | `claudio-planner-data` | `claudio-planner` backend data directory | Planner agent's transcripts and backend data. |
 | `claudio-executor-data` | `claudio-executor` backend data directory | Executor agent's transcripts and backend data. |
 | `config/agents/planner` bind mount | `claudio-planner` config directory | Planner agent config, model endpoint, auth, tools, and workspace policy. |
 | `config/agents/executor` bind mount | `claudio-executor` config directory | Executor agent config, model endpoint, auth, tools, and allowed workspaces. |
-| `config/clams-gitconfig` read-only bind mount | both executor-runners | Git credential-helper configuration for task-branch pushes. |
+| `config/clams-gitconfig` read-only bind mount | the executor-runner | Git credential-helper configuration for task-branch pushes. |
 
 The Python API's transcript endpoint uses Claudio's session HTTP API. The
 read-only `/sessions` mount is present in Compose but does not make the API a
@@ -329,7 +324,7 @@ container URLs are different from host-published ports used by a browser.
 - The planner remains a singleton because it is the SQLite domain-state
   writer.
 - Each executor-runner handles work sequentially. The current deployment has
-  two runners, each with a distinct executor ID, sharing Redis, `/work`, and
+  one runner (consumer identity `executor-1`) sharing Redis, `/work`, and
   Claudio-E. `executor_capacity` controls how many messages are prefetched; it
   does not make one runner execute tasks concurrently.
 - More independent capacity requires additional runner consumers and enough
