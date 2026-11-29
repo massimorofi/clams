@@ -172,7 +172,7 @@ mcp:
       # requires a bearer token for its non-localhost /mcp bind). Change it.
       headers:
         Authorization: Bearer claudio-gortex-internal-token
-      enabled: false
+      enabled: true
 
 monitoring:
   log_level: INFO

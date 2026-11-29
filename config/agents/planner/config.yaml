@@ -142,7 +142,7 @@ mcp:
     transport: streamable_http
     command: []
     url: http://gortex:7411/mcp
-    enabled: false
+    enabled: true
     headers:
       Authorization: Bearer claudio-gortex-internal-token
 monitoring:
