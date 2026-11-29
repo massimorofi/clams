@@ -8,6 +8,7 @@
 - [6. Leases, fencing and bounds](#6-leases-fencing-and-bounds)
 - [7. Watchdog](#7-watchdog)
 - [8. Operational procedures](#8-operational-procedures)
+- [9. Verification gates](#9-verification-gates)
 
 ---
 
@@ -151,6 +152,32 @@ files ⊆ writable globs and ∉ forbidden (a catch-all `*` in forbidden yields 
 explicit writable globs); `git status --porcelain` clean. Any missing or
 unparseable check ⇒ FAIL.
 
+### Attempt history and cumulative retry context (issue #147)
+
+Retries are **additive**, never destructive: `migrations/011_task_attempts.sql`
+adds append-only `task_attempts` with `UNIQUE(task_id, attempt_no)` and
+UPDATE/DELETE rejection triggers, and `src/clams/db/repo_attempts.py`
+(stdlib `sqlite3`/`json` only — no `pydantic`/`fastapi` import) exposes
+`record_attempt()`, `get_attempts()`, `get_attempt()`, `latest_attempt_no()`
+and `cumulative_retry_summary(task_id, max_chars)`.
+
+* `repo_tasks.on_result` and `planner/dispatch.py` append one **idempotent**
+  row per attempt; a replayed result neither duplicates nor overwrites rows.
+* The retry brief's `prior_failure` block carries the **bounded cumulative
+  summary** instead of only the latest result, so attempt N sees every earlier
+  failure — attempt-1 evidence is still readable at attempt 3.
+* The task contract is unchanged across retries, and `executor/runner.py` seeds
+  attempt N from attempt N-1's branch.
+* Gate:
+  `PYTHONPATH=src python3 -m pytest tests/unit/test_attempt_history.py -o addopts='' && echo ATTEMPT_HISTORY_OK`
+  (7 tests; the `#2` improvement number is referenced in the migration header).
+
+The read-only post-mortem job (**issue #148**, `src/clams/postmortem/` +
+`clams postmortem`) is documented in [postmortem.md](postmortem.md). It never
+writes: there are zero `INSERT`/`UPDATE` statements under
+`src/clams/postmortem/`, so `src/clams/db` and `src/clams/planner` are untouched
+by the analysis. Its gate is listed in [section 9](#9-verification-gates).
+
 ## 5. Workflow state machine
 
 ```mermaid
@@ -229,3 +256,41 @@ is never auto-cleared.
   `docker exec clams-redis-1 redis-cli XRANGE clams:dlq - +`.
 - **Retention**: events + sent outbox pruned after 14 days, `processed_events`
   after 7 (daily, automatic).
+
+## 9. Verification gates
+
+Each SuperAgent-inspired improvement is tracked by a GitHub issue under the
+parent plan
+[massimorofi/clams#138](https://github.com/massimorofi/clams/issues/138) and is
+proved by one deterministic gate command. Run them from the repo root (the
+`-o addopts=''` keeps the container's default pytest options from interfering).
+
+| Improvement | Issue | Gate command | Recorded result |
+|---|---|---|---|
+| 2 — append-only task attempt history + cumulative retry context | [#147](https://github.com/massimorofi/clams/issues/147) | `PYTHONPATH=src python3 -m pytest tests/unit/test_attempt_history.py -o addopts='' && echo ATTEMPT_HISTORY_OK` | 7 passed |
+| 7 — read-only workflow post-mortem analysis job | [#148](https://github.com/massimorofi/clams/issues/148) | `PYTHONPATH=src python3 -m pytest tests/unit/test_postmortem.py -o addopts='' && echo POSTMORTEM_OK` | 31 passed |
+| 3 — structured worker progress + Planner/operator handoffs | [#149](https://github.com/massimorofi/clams/issues/149) | `PYTHONPATH=src python3 -m pytest tests/unit/test_worker_progress.py tests/unit/test_handoffs.py -o addopts='' && echo HANDOFFS_OK` | 20 + 30 passed |
+| 1 — GitHub PR/CI feedback loop, Phase 5a intake | [#150](https://github.com/massimorofi/clams/issues/150) | `PYTHONPATH=src python3 -m pytest tests/unit/test_gh_webhooks.py -o addopts='' && echo GH_WEBHOOK_INTAKE_OK` | 59 passed |
+| 1 — GitHub PR/CI feedback loop, Phase 5b correlation | [#151](https://github.com/massimorofi/clams/issues/151) | `PYTHONPATH=src python3 -m pytest tests/unit/test_gh_feedback_correlation.py -o addopts='' && echo GH_FEEDBACK_ROUTE_OK` | 16 passed |
+| 5 — governed Claudio skill lifecycle | [#152](https://github.com/massimorofi/clams/issues/152) | `PYTHONPATH=src python3 -m pytest tests/unit/test_skill_lifecycle.py -o addopts='' && echo SKILL_LIFECYCLE_OK` | 55 passed |
+| 4 — configurable intake policy modes (shadow / enforce) | no issue opened — not in scope | n/a | n/a |
+| 6 — controlled subagent delegation with scoped capabilities | no issue opened — not in scope | n/a | n/a |
+
+**Cross-feature regression gate.** All seven suites in a **single** pytest
+invocation, to prove the features coexist without regressions — no shared
+fixture, migration or module import collides when the suites run in one process:
+
+```bash
+PYTHONPATH=src python3 -m pytest tests/unit/test_attempt_history.py tests/unit/test_postmortem.py \
+  tests/unit/test_worker_progress.py tests/unit/test_handoffs.py tests/unit/test_gh_webhooks.py \
+  tests/unit/test_gh_feedback_correlation.py tests/unit/test_skill_lifecycle.py -o addopts=''
+```
+
+Recorded result: **218 passed, 0 failed** (~3-6 s). Improvement 1 was delivered
+as two issues (Phase 5a and 5b), which is why five improvements are covered by
+seven test files.
+
+Deferred criteria that no gate covers yet are recorded where they belong:
+intake policy modes in [github.md section 8](github.md#8-deferred-configurable-intake-policy-modes)
+and subagent delegation in
+[skill-lifecycle.md](skill-lifecycle.md).

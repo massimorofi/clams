@@ -124,3 +124,29 @@ write to `tasks`.
   `tests/unit/test_cli.py` tests hardcode `schema_version == 8`; they already
   failed at `11` before this change and now report `12`.
 * `tests/unit/test_bus.py::test_redis_bus_roundtrip` needs a live Redis.
+
+## Issue and gate
+
+This feature is **improvement 3** of the SuperAgent-inspired plan
+([massimorofi/clams#138](https://github.com/massimorofi/clams/issues/138)),
+tracked by [#149](https://github.com/massimorofi/clams/issues/149) and proved by:
+
+```bash
+PYTHONPATH=src python3 -m pytest tests/unit/test_worker_progress.py tests/unit/test_handoffs.py -o addopts='' && echo HANDOFFS_OK
+```
+
+Recorded result at delivery: **20 + 30 passed**. The criteria that gate covers:
+
+* `migrations/012_worker_progress_handoffs.sql` exists (bundling `worker_progress`,
+  `handoffs`, `handoff_events` and the `dispose_handoff` command kind);
+* a progress message with a stale `lease_token`/`attempt_no` or a non-monotonic
+  `seq` is rejected and leaves `worker_progress` unchanged;
+* handoff rows remain readable after the DB is closed and reopened;
+* no new code path writes the task brief columns — a `scope_change` handoff
+  stores the ask in `requested_action` only.
+
+Nothing was deferred for #149. The companion read-only post-mortem job
+([#148](https://github.com/massimorofi/clams/issues/148)) and the append-only
+attempt history ([#147](https://github.com/massimorofi/clams/issues/147),
+[deployment.md section 4](deployment.md#4-task-state-machine)) supply the
+evidence these handoffs and progress lines point at.

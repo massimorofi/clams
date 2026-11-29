@@ -96,3 +96,39 @@ best-effort: a database that predates migration 015 still dispatches.
   writable scope) so `phase='result'` rows are written automatically.
 * `SkillStore(allowed_approvers=[...])` is not yet fed from config; today any named human
   may approve (self-approval and automated identities are still refused).
+
+## Issue and gate
+
+This lifecycle is **improvement 5** of the SuperAgent-inspired plan
+([massimorofi/clams#138](https://github.com/massimorofi/clams/issues/138)),
+tracked by [#152](https://github.com/massimorofi/clams/issues/152) and proved by:
+
+```bash
+PYTHONPATH=src python3 -m pytest tests/unit/test_skill_lifecycle.py -o addopts='' && echo SKILL_LIFECYCLE_OK
+```
+
+Recorded result at delivery: **55 passed**. The criteria that gate covers:
+
+* `migrations/015_skill_lifecycle.sql` and all four modules
+  (`manifest`, `lifecycle`, `evaluate`, `store`) exist; approvals and deployments
+  are append-only ledgers;
+* a post-mortem-derived proposal cannot reach `active` without an approval row
+  whose `content_hash` equals the evaluated artifact hash;
+* editing content after evaluation drops the version back to `draft` and
+  invalidates the approval by hash mismatch;
+* rollback restores the previous approved version and is recorded
+  (`rolled_back_at`) without rewriting history;
+* dispatch stamps live skill versions inside the claim transaction.
+
+## Deferred: controlled subagent delegation
+
+**Improvement 6 — controlled subagent delegation with scoped capabilities** was
+never scoped to an issue and nothing was implemented for it. Skill capability is
+modelled here as an **actor capability set** (see "Authorship does not confer
+authority" above), not as a delegation grant.
+
+Deferred acceptance criteria, for whoever picks this up:
+
+* explicit, bounded delegation grants;
+* subagents cannot widen their own scope, contract or writable paths;
+* delegation decisions recorded and auditable.

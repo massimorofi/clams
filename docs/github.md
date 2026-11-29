@@ -6,6 +6,8 @@
 - [4. Labels Clams creates](#4-labels-clams-creates)
 - [5. Workflow: gestures & projection](#5-workflow-gestures--projection)
 - [6. Failure modes & verification](#6-failure-modes--verification)
+- [7. GitHub PR/CI feedback loop (issues #150 / #151)](#7-github-pr-ci-feedback-loop-issues-150--151)
+- [8. Deferred: configurable intake policy modes](#8-deferred-configurable-intake-policy-modes)
 
 ---
 
@@ -104,6 +106,15 @@ A project **without** a board (`gh_project_number: 0`) is label-driven:
 `status:Cancelled`, and `clams:task` (marks Clams' own sub-issues — they are
 **never** re-decomposed).
 
+A board **Status option** and a repo **label** are separate objects. The board's
+`In review` option has no automatic label counterpart: on a repo whose labels are
+only `status:Blocked`, `status:Done`, `status:In Progress`, `status:Ready`, an
+operator who wants the label to mirror the column must create it once, e.g.
+`gh label create 'status:In review' --color 1d76db --repo <owner>/<repo>`.
+Moving a Projects V2 card is also **not** done by the label — it needs
+`gh project item-edit` with the board's Status field id and the `In review`
+option id (`clamsctl`/`config_patch` resolve those ids at registration time).
+
 ## 5. Workflow: gestures & projection
 
 Only **two inbound gestures** are honoured (label is truth for machine state);
@@ -142,6 +153,34 @@ Projection details:
 - **Budget**: intake polls every 12 planner cycles (60 s); at most 3 planning
   LLM calls per cycle.
 
+### Replan and sub-issue idempotency
+
+**Replan.** When any task of a plan fails review the planner discards the
+remaining plan and emits a **fresh plan that replaces the old tasks**
+(`review → planning` in the diagram above, guarded by
+`replans < CLAMS_MAX_REPLANS`). The budget is enforced in Clams, not
+in GitHub. Exhausting it — or an operator invoking the replan command explicitly
+after a `blocked` workflow — re-enters planning; a workflow that has already
+exhausted its replans moves to `blocked`, raises an alert and its card goes to
+`In review` (the board has no `Blocked` column). Replanning never reuses a task
+id, so the sub-issue idempotency key below always identifies exactly one task.
+
+**Sub-issue idempotency.** Every projection is keyed so a replayed command
+cannot create a second artefact:
+
+- task sub-issues are created with `idempotency-key: clams-task-<task-id>`; a
+  duplicate response is resolved by searching
+  `repo:owner/repo in:comments clams-task-<task-id>` and reading the issue
+  number out of the result URL;
+- the workflow issue uses `idempotency-key: clams-workflow-<workflow-id>`;
+- a board card is looked up before `gh project item-add`, so a re-run does not
+  add a second card;
+- comments carry a `<!-- gh:…:idempotency-key -->` marker;
+- task sub-issues are labelled `clams:task` and are **never** re-decomposed —
+  `clams:task` is excluded from intake polling;
+- all of it runs through the idempotent outbox relay, so a redelivered command
+  is a no-op rather than a duplicate comment, label or card.
+
 ## 6. Failure modes & verification
 
 | Symptom | Cause / fix |
@@ -151,3 +190,44 @@ Projection details:
 | Sub-issues missing on old workflows | fixed in `372db6a`/`a991ac4` — rebuild the planner |
 | 403 secondary rate limit | Clams backs off automatically; reduce polling by raising `CLAMS_INTAKE_EVERY_N_CYCLES` |
 | Verify live | `docker exec clams-planner-1 sqlite3 /data/clams.db "SELECT gh_project_node_id,status_field_id,ready_option_id FROM projects;"` — all three non-NULL for a board project |
+
+## 7. GitHub PR/CI feedback loop (issues #150 / #151)
+
+The GitHub PR/CI feedback loop (SuperAgent-inspired **improvement 1**) was
+delivered as two issues, so it has two gates:
+
+| Phase | Issue | What it adds | Gate command |
+|---|---|---|---|
+| 5a intake | [#150](https://github.com/massimorofi/clams/issues/150) | `src/clams/github/webhooks.py` + `migrations/013_github_events.sql` — constant-time HMAC verification (`hmac.compare_digest`), repo allowlist, durable normalized bounded `github_events` ledger deduped on `delivery_id`, `github_event` command into the existing inbox | `PYTHONPATH=src python3 -m pytest tests/unit/test_gh_webhooks.py -o addopts='' && echo GH_WEBHOOK_INTAKE_OK` |
+| 5b correlation | [#151](https://github.com/massimorofi/clams/issues/151) | `src/clams/planner/github_feedback.py` + `migrations/014_github_pr_links.sql` — a delivery influences a task only through an explicit repo + branch/PR + head-SHA `pr_links` mapping (five verdicts, only `matched` acts) | `PYTHONPATH=src python3 -m pytest tests/unit/test_gh_feedback_correlation.py -o addopts='' && echo GH_FEEDBACK_ROUTE_OK` |
+
+Behaviour detail lives in [github-webhook-intake.md](github-webhook-intake.md)
+and [github-feedback-route.md](github-feedback-route.md).
+
+**Acceptance criteria proven by those gates** (recorded at delivery: 59 and 16
+tests passing): signature verification uses `hmac.compare_digest`; no raw
+webhook payload is persisted, only normalized bounded fields; an unsupported
+event action or a bad signature produces **no** command-inbox row;
+`delivery_id` dedupes redeliveries; the webhook secret is a plain `@property`
+so `model_dump()`/`model_dump_json()` cannot echo it. On the correlation side:
+with no policy configured, zero follow-up tasks are created for a failed check;
+a stale head SHA produces no dispatch and no status change; a duplicate
+delivery yields exactly one `github_events` row and at most one
+follow-up/outbox side effect.
+
+Two invariants worth repeating: **a green GitHub check is never Clams gate
+evidence** (it is recorded as informational with `gate_evidence: false`), and
+auto-dispatch happens only under an explicit `gh_project_policy`.
+
+## 8. Deferred: configurable intake policy modes
+
+**Improvement 4 — configurable intake policy modes (shadow / enforce)** was
+never scoped to an issue and nothing was implemented for it. The delivered
+intake (issue #150) is a single authenticated, allowlisted path with no mode
+selector; shipping a half-mode selector would have been worse than none.
+
+Deferred acceptance criteria, for whoever picks this up:
+
+* one mode selector with exactly three allowed values;
+* `shadow` mode records would-be actions **without** dispatching them;
+* `enforce` mode blocks out-of-scope writes.
