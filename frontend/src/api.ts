@@ -83,6 +83,62 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+/* ------------------------------------------------------- server clock helpers
+ * Every timestamp the API returns is written by SQLite `CURRENT_TIMESTAMP` /
+ * `utcnow_s()`, i.e. UTC formatted as "YYYY-MM-DD HH:MM:SS" with NO offset
+ * marker. `new Date(str)` would read that as *local* time and shift every
+ * clock on the page, so server stamps are parsed as UTC explicitly here and
+ * always labelled as such where they are shown.
+ */
+
+/** Epoch milliseconds for a server timestamp read as UTC, or null if unusable. */
+export function parseServerTime(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const s = String(iso).trim();
+  // "YYYY-MM-DD HH:MM:SS" (SQLite/utcnow_s) -> force the UTC interpretation.
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/.exec(s);
+  if (m) {
+    const explicitUtc = /[zZ]|[+-]\d{2}:?\d{2}$/.test(s);
+    const [, y, mo, d, h, mi, sec] = m;
+    if (explicitUtc) {
+      const t = Date.parse(s);
+      return Number.isNaN(t) ? null : t;
+    }
+    return Date.UTC(+y, +mo - 1, +d, +h, +mi, sec ? +sec : 0);
+  }
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? null : t;
+}
+
+/** "2026-11-29 14:03:22 UTC" — the raw server clock, unconverted, clearly tagged. */
+export function fmtServerUtc(iso: string | null | undefined): string {
+  const ms = parseServerTime(iso);
+  if (ms === null) return iso ? String(iso) : '—';
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ` +
+    `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} UTC`
+  );
+}
+
+/** Relative age ("3m ago") computed against the UTC-interpreted stamp. */
+export function serverAge(iso: string | null | undefined): string {
+  const ms = parseServerTime(iso);
+  if (ms === null) return '—';
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
+/** True when the stamp is recent enough to count as live activity. */
+export function withinSeconds(iso: string | null | undefined, seconds: number): boolean {
+  const ms = parseServerTime(iso);
+  return ms !== null && Date.now() - ms < seconds * 1000;
+}
+
 export const api = {
   overview: () => request<Overview>('/overview'),
 

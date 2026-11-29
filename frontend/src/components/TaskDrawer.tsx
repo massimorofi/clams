@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { api } from '../api';
+import { api, fmtServerUtc } from '../api';
 import type { EvidenceCheck, TaskDetail } from '../types';
 import { useCommand } from '../commands';
 
@@ -250,6 +250,14 @@ export function TaskDrawer({ taskId, onClose }: { taskId: string; onClose: () =>
                 </div>
                 <MetaRow label="commit" value={data.commit_sha} mono />
                 <MetaRow label="branch" value={data.branch} mono />
+                {/* Real clock only: the backend leaves these NULL until they
+                    apply, so a queued task shows no start and a running task
+                    shows no finish. Nothing is inferred here. */}
+                <MetaRow label="started" value={data.started_at ? fmtServerUtc(data.started_at) : null} />
+                <MetaRow label="finished" value={data.finished_at ? fmtServerUtc(data.finished_at) : null} />
+                {data.duration_s !== null && data.duration_s !== undefined ? (
+                  <MetaRow label="duration" value={`${data.duration_s}s`} />
+                ) : null}
               </Card>
 
               {data.brief ? (

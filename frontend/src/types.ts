@@ -62,8 +62,21 @@ export interface Workflow {
   goal: string;
   status: string;
   replans: number;
+  /** Server clock, UTC "YYYY-MM-DD HH:MM:SS". When the workflow was created. */
   created_at: string | null;
+  /**
+   * Server clock, UTC. Last time ANY part of the row changed — it is a
+   * last-updated marker only and must never be presented as a finish time.
+   */
   updated_at: string | null;
+  /** `owner/name` from `projects.repo`; null when the project row is gone. */
+  repository?: string | null;
+  /**
+   * Derived by the API for terminal workflows only (latest task finish time,
+   * falling back to `updated_at` by the server's own backfill rule). Null while
+   * the workflow is not terminal — never invent one client-side.
+   */
+  finished_at?: string | null;
 }
 
 export interface TaskSummary {
@@ -76,6 +89,10 @@ export interface TaskSummary {
   commit_sha: string | null;
   branch: string | null;
   gh_issue_number: number | null;
+  /** Stamped on dispatched->running. Null = queued: it has not started. */
+  started_at?: string | null;
+  /** Stamped on a terminal transition. Null = still running / never finished. */
+  finished_at?: string | null;
 }
 
 export interface WorkflowDetail extends Workflow {
@@ -123,17 +140,24 @@ export interface TaskDetail extends TaskSummary {
   executor_id?: string | null;
   session_ref?: string | null;
   error_log?: string | null;
+  /** Server-computed whole seconds between started_at and finished_at. */
+  duration_s?: number | null;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface Question {
   question_id: number | string;
   task_id: string;
+  workflow_id?: string | null;
   attempt: number;
   question: string;
   options: string | null;
   status: string;
   answer: string | null;
+  /** When the question was created (server clock, UTC). */
   asked_at: string | null;
+  answered_at?: string | null;
   expires_at: string | null;
 }
 
@@ -164,8 +188,15 @@ export interface CommandAck {
 
 export interface Project {
   project_id?: number | string;
+  /** `owner/name`. Doubles as the repository key used by workflows. */
   repo?: string;
+  /** Optional operator-supplied friendly name (config_patch payload). */
+  display_name?: string | null;
+  name?: string | null;
+  gh_board_url?: string | null;
   gh_project_node_id?: string | null;
+  status_field_id?: string | null;
+  ready_option_id?: string | null;
   enabled?: boolean | number;
   created_at?: string | null;
   [key: string]: unknown;

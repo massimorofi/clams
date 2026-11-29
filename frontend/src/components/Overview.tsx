@@ -1,6 +1,19 @@
+import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { api } from '../api';
-import { Badge, Card, Empty, ErrorNote, Loading, SectionTitle, timeAgo } from './ui';
+import { api, fmtServerUtc, parseServerTime, serverAge, withinSeconds } from '../api';
+import type { Alert, Workflow } from '../types';
+import { Badge, Card, Empty, ErrorNote, Loading, SectionTitle } from './ui';
+
+/**
+ * Workflow statuses that still occupy the pipeline. Anything else (done,
+ * failed, cancelled) is terminal and no longer counts as "active".
+ */
+const TERMINAL_WF = new Set(['done', 'failed', 'cancelled']);
+/** Task statuses that mean an agent is actually burning cycles right now. */
+const RUNNING_TASK = new Set(['running']);
+
+/** Workflows without a resolvable `projects.repo` land under this bucket. */
+const UNATTRIBUTED = 'unattributed';
 
 function CountChips({ counts }: { counts: Record<string, number> }) {
   const entries = Object.entries(counts ?? {}).sort((a, b) => b[1] - a[1]);
@@ -19,28 +32,141 @@ function CountChips({ counts }: { counts: Record<string, number> }) {
   );
 }
 
+function Kpi({
+  label,
+  value,
+  tone,
+  hint,
+}: {
+  label: string;
+  value: string | number;
+  tone: string;
+  hint: string;
+}) {
+  return (
+    <Card className="p-4">
+      <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+        {label}
+      </div>
+      <div className={`text-3xl font-bold ${tone}`}>{value}</div>
+      <div className="mt-1 text-xs text-slate-400">{hint}</div>
+    </Card>
+  );
+}
+
 function rateColor(rate: number): string {
   if (rate >= 0.9) return 'text-emerald-600 dark:text-emerald-400';
   if (rate >= 0.6) return 'text-amber-600 dark:text-amber-400';
   return 'text-rose-600 dark:text-rose-400';
 }
 
-export function OverviewView() {
+/** `owner/repository` bucket key for a workflow row. */
+function repoKey(w: Workflow): string {
+  const repo = (w.repository ?? '').trim();
+  return repo || UNATTRIBUTED;
+}
+
+/** Newest activity first: last-updated wins, created breaks the tie. */
+function activityMs(w: Workflow): number {
+  return Math.max(parseServerTime(w.updated_at) ?? 0, parseServerTime(w.created_at) ?? 0);
+}
+
+function WorkflowRow({ w }: { w: Workflow }) {
+  const finished = w.finished_at && TERMINAL_WF.has(w.status) ? w.finished_at : null;
+  return (
+    <li className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 px-4 py-2.5">
+      <div className="min-w-0 flex-1">
+        {/* FULL workflow id — never truncated on the overview, it is the
+            operator's only handle for grepping logs and issuing commands. */}
+        <div className="break-all font-mono text-xs text-slate-800 dark:text-slate-100">
+          {w.workflow_id}
+        </div>
+        <div className="mt-0.5 line-clamp-2 text-sm text-slate-600 dark:text-slate-300">
+          {w.goal}
+        </div>
+        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-slate-400">
+          <span title={fmtServerUtc(w.created_at)}>Created {fmtServerUtc(w.created_at)}</span>
+          <span title={fmtServerUtc(w.updated_at)}>Last updated {fmtServerUtc(w.updated_at)}</span>
+          {finished ? (
+            <span title={fmtServerUtc(finished)}>Finished {fmtServerUtc(finished)}</span>
+          ) : (
+            <span>No finish time yet</span>
+          )}
+        </div>
+      </div>
+      <div className="flex shrink-0 flex-col items-end gap-1">
+        <Badge status={w.status} />
+        <span className="text-xs text-slate-400">
+          {w.source}
+          {w.gh_issue_number ? ` · #${w.gh_issue_number}` : ''}
+        </span>
+      </div>
+    </li>
+  );
+}
+
+export function OverviewView({
+  onNavigate,
+}: {
+  /** Optional in-app navigation to the Outbox view; falls back to a hash link. */
+  onNavigate?: (view: string) => void;
+} = {}) {
   const { data, error, isLoading } = useQuery({
     queryKey: ['overview'],
     queryFn: api.overview,
     refetchInterval: 30000,
   });
+  const { data: workflows } = useQuery({
+    queryKey: ['workflows', ''],
+    queryFn: () => api.workflows(),
+    refetchInterval: 30000,
+  });
+
+  const recent = useMemo(() => {
+    const all = [...(workflows ?? [])].sort((a, b) => activityMs(b) - activityMs(a));
+    const groups = new Map<string, Workflow[]>();
+    for (const w of all.slice(0, 40)) {
+      const key = repoKey(w);
+      const bucket = groups.get(key) ?? [];
+      bucket.push(w);
+      groups.set(key, bucket);
+    }
+    return [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  }, [workflows]);
 
   if (isLoading) return <Loading label="Loading overview…" />;
   if (error) return <ErrorNote error={error} />;
   if (!data) return null;
 
-  const totalWorkflows = Object.values(data.workflows ?? {}).reduce((a, b) => a + b, 0);
-  const totalTasks = Object.values(data.tasks ?? {}).reduce((a, b) => a + b, 0);
+  const all = workflows ?? [];
+  const activeWorkflows = all.filter((w) => !TERMINAL_WF.has(w.status)).length;
+  const runningTasks = Object.entries(data.tasks ?? {})
+    .filter(([status]) => RUNNING_TASK.has(status))
+    .reduce((sum, [, n]) => sum + n, 0);
   const rate =
     data.success_rate > 1 ? data.success_rate : Math.round(data.success_rate * 1000) / 10;
   const openAlerts = (data.alerts ?? []).filter((a) => a.status === 'open');
+  const outboxEntries = Object.entries(data.outbox ?? {}).sort((a, b) => b[1] - a[1]);
+  const outboxTotal = outboxEntries.reduce((sum, [, n]) => sum + n, 0);
+  const outboxPending = outboxEntries
+    .filter(([status]) => status !== 'sent' && status !== 'dead')
+    .reduce((sum, [, n]) => sum + n, 0);
+  const outboxDead = data.outbox?.['dead'] ?? 0;
+
+  const outboxLink = (
+    <a
+      href="#activity"
+      onClick={(e) => {
+        if (onNavigate) {
+          e.preventDefault();
+          onNavigate('activity');
+        }
+      }}
+      className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-300"
+    >
+      Open the Outbox view →
+    </a>
+  );
 
   return (
     <div className="space-y-4">
@@ -52,38 +178,80 @@ export function OverviewView() {
         </div>
       )}
 
+      {/* ----------------------------------------------------------- KPIs */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Card className="p-4">
-          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-            Workflows <span className="normal-case">({totalWorkflows})</span>
-          </div>
-          <CountChips counts={data.workflows} />
-        </Card>
-        <Card className="p-4">
-          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-            Tasks <span className="normal-case">({totalTasks})</span>
-          </div>
-          <CountChips counts={data.tasks} />
-        </Card>
-        <Card className="p-4">
-          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-            Success rate
-          </div>
-          <div className={`text-3xl font-bold ${rateColor(data.success_rate)}`}>
-            {Number.isFinite(rate) ? rate : '—'}%
-          </div>
-        </Card>
-        <Card className="p-4">
-          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-            Outbox
-          </div>
-          <CountChips counts={data.outbox} />
-        </Card>
+        <Kpi
+          label="Active workflows"
+          value={activeWorkflows}
+          tone="text-sky-600 dark:text-sky-400"
+          hint={`of ${all.length} total · excludes done / failed / cancelled`}
+        />
+        <Kpi
+          label="Running tasks"
+          value={runningTasks}
+          tone="text-indigo-600 dark:text-indigo-400"
+          hint="tasks with status running right now"
+        />
+        <Kpi
+          label="Gated success rate"
+          value={Number.isFinite(rate) ? `${rate}%` : '—'}
+          tone={rateColor(data.success_rate)}
+          hint="finished tasks only · counted after the evidence gate"
+        />
+        <Kpi
+          label="Open alerts"
+          value={openAlerts.length}
+          tone={
+            openAlerts.length > 0
+              ? 'text-amber-600 dark:text-amber-400'
+              : 'text-emerald-600 dark:text-emerald-400'
+          }
+          hint={`${(data.alerts ?? []).length} alerts returned by the probe loop`}
+        />
       </div>
 
+      {/* ------------------------------------------------- recent workflows */}
+      <Card>
+        <SectionTitle
+          right={
+            <span className="text-xs text-slate-400">
+              grouped by owner/repository · newest activity first
+            </span>
+          }
+        >
+          Recent workflows
+        </SectionTitle>
+        {recent.length === 0 ? (
+          <Empty>No workflows yet.</Empty>
+        ) : (
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            {recent.map(([repo, items]) => (
+              <section key={repo}>
+                <div className="flex items-center gap-2 bg-slate-50 px-4 py-2 dark:bg-slate-900/60">
+                  <span className="font-mono text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    {repo}
+                  </span>
+                  <span className="text-xs text-slate-400">{items.length}</span>
+                </div>
+                <ul className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                  {items.map((w) => (
+                    <WorkflowRow key={w.workflow_id} w={w} />
+                  ))}
+                </ul>
+              </section>
+            ))}
+          </div>
+        )}
+      </Card>
+
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {/* ----------------------------------------------------- executors */}
         <Card>
-          <SectionTitle right={<span className="text-xs text-slate-400">heartbeat &lt; 60s = live</span>}>
+          <SectionTitle
+            right={
+              <span className="text-xs text-slate-400">heartbeat &lt; 60s = live</span>
+            }
+          >
             Executors ({(data.executors ?? []).length})
           </SectionTitle>
           {(data.executors ?? []).length === 0 ? (
@@ -92,7 +260,8 @@ export function OverviewView() {
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-400 dark:border-slate-800">
-                  <th className="px-4 py-2 font-medium">Executor</th>
+                  <th className="px-4 py-2 font-medium">Executor id</th>
+                  <th className="px-4 py-2 font-medium">Agent label</th>
                   <th className="px-4 py-2 font-medium">Version</th>
                   <th className="px-4 py-2 font-medium">Capacity</th>
                   <th className="px-4 py-2 font-medium">Last seen</th>
@@ -104,11 +273,18 @@ export function OverviewView() {
                     key={ex.executor_id}
                     className="border-b border-slate-100 last:border-0 dark:border-slate-800/60"
                   >
-                    <td className="px-4 py-2 font-mono text-xs">{ex.executor_id}</td>
+                    <td className="break-all px-4 py-2 font-mono text-xs text-slate-800 dark:text-slate-100">
+                      {ex.executor_id}
+                    </td>
+                    <td className="px-4 py-2 text-slate-700 dark:text-slate-200">
+                      {ex.agent_label ?? '—'}
+                    </td>
                     <td className="px-4 py-2">{ex.version ?? '—'}</td>
                     <td className="px-4 py-2">{ex.capacity ?? '—'}</td>
                     <td className="px-4 py-2 text-slate-500 dark:text-slate-400">
-                      {timeAgo(ex.last_seen)}
+                      <span className={withinSeconds(ex.last_seen, 60) ? 'text-emerald-600 dark:text-emerald-400' : ''}>
+                        {serverAge(ex.last_seen)}
+                      </span>
                     </td>
                   </tr>
                 ))}
@@ -117,6 +293,7 @@ export function OverviewView() {
           )}
         </Card>
 
+        {/* -------------------------------------------------------- alerts */}
         <Card>
           <SectionTitle
             right={
@@ -125,30 +302,52 @@ export function OverviewView() {
               </span>
             }
           >
-            Alerts
+            Latest alerts
           </SectionTitle>
           {(data.alerts ?? []).length === 0 ? (
             <Empty>No alerts. All quiet.</Empty>
           ) : (
             <ul className="divide-y divide-slate-100 dark:divide-slate-800/60">
-              {(data.alerts ?? []).slice(0, 20).map((a) => (
-                <li key={String(a.alert_id)} className="flex items-start gap-3 px-4 py-2.5">
-                  <Badge status={a.severity} />
-                  <div className="min-w-0 flex-1">
-                    <div className="break-words text-sm text-slate-700 dark:text-slate-200">
-                      {a.message}
+              {(data.alerts as Alert[])
+                .slice()
+                .sort((a, b) => (parseServerTime(b.created_at) ?? 0) - (parseServerTime(a.created_at) ?? 0))
+                .slice(0, 20)
+                .map((a) => (
+                  <li key={String(a.alert_id)} className="flex items-start gap-3 px-4 py-2.5">
+                    <Badge status={a.severity} />
+                    <div className="min-w-0 flex-1">
+                      <div className="break-words text-sm text-slate-700 dark:text-slate-200">
+                        {a.message}
+                      </div>
+                      <div className="text-xs text-slate-400">
+                        {a.probe ? `${a.probe} · ` : ''}
+                        {a.status} · created {fmtServerUtc(a.created_at)} ·{' '}
+                        {serverAge(a.created_at)}
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-400">
-                      {a.probe ? `${a.probe} · ` : ''}
-                      {a.status} · {timeAgo(a.created_at)}
-                    </div>
-                  </div>
-                </li>
-              ))}
+                  </li>
+                ))}
             </ul>
           )}
         </Card>
       </div>
+
+      {/* --------------------------------------------------------- outbox */}
+      <Card>
+        <SectionTitle right={outboxLink}>Outbox</SectionTitle>
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3">
+          <div>
+            <span className="text-2xl font-bold text-slate-800 dark:text-slate-100">
+              {outboxTotal}
+            </span>
+            <span className="ml-2 text-xs text-slate-400">
+              messages queued / delivered · {outboxPending} awaiting delivery
+              {outboxDead > 0 ? ` · ${outboxDead} dead` : ''}
+            </span>
+          </div>
+          <CountChips counts={data.outbox ?? {}} />
+        </div>
+      </Card>
     </div>
   );
 }
