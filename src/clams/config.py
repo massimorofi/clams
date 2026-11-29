@@ -264,6 +264,58 @@ EDITABLE_SETTINGS: dict[str, dict] = {
 }
 
 
+#: UI grouping for every Settings field (admin TUI, and anything else that
+#: needs to render the whole configuration). name -> group label. Must cover
+#: every field; enforced by tests/unit/test_config_groups.py.
+SETTINGS_GROUPS: dict[str, str] = {
+    "data_dir": "paths", "db_path": "paths", "work_root": "paths",
+    "config_file": "paths",
+    "redis_url": "bus / redis", "stream_tasks": "bus / redis",
+    "stream_events": "bus / redis", "stream_dlq": "bus / redis",
+    "group_executors": "bus / redis", "group_planner": "bus / redis",
+    "msg_max_bytes": "bus / redis", "dlq_max_deliveries": "bus / redis",
+    "claudio_planner_url": "claudio agents",
+    "claudio_planner_token": "claudio agents",
+    "claudio_executor_url": "claudio agents",
+    "claudio_executor_token": "claudio agents",
+    "claudio_workspace_root": "claudio agents",
+    "worktree_uid": "claudio agents", "worktree_gid": "claudio agents",
+    "github_token": "github", "github_api_base": "github",
+    "github_graphql_base": "github",
+    "api_host": "api", "api_port": "api", "api_token": "api",
+    "spa_dir": "api", "claudio_ui_url": "api",
+    "executor_id": "executor", "executor_capacity": "executor",
+    "heartbeat_interval_s": "executor",
+    "executor_alive_interval_s": "executor",
+    "keep_failed_worktree_hours": "executor",
+    "merge_to_base_on_done": "executor",
+    "cleanup_merged_branches": "executor",
+    "planner_cycle_s": "planner loop", "intake_every_n_cycles": "planner loop",
+    "planner_heartbeat_max_age_s": "planner loop", "events_batch": "planner loop",
+    "events_block_ms": "planner loop", "stall_alert_minutes": "planner loop",
+    "stall_escalate_minutes": "planner loop",
+    "max_attempts": "limits", "max_turns": "limits", "max_replans": "limits",
+    "max_plan_tasks": "limits",
+    "planning_llm_budget_per_cycle": "limits", "lease_dispatch_s": "limits",
+    "lease_running_extend_s": "limits", "question_expiry_h": "limits",
+    "outbox_max_attempts": "limits", "outbox_backoff_base_s": "limits",
+    "retention_events_days": "retention", "retention_processed_days": "retention",
+    "retention_sent_outbox_days": "retention",
+    "retention_executors_idle_days": "retention",
+    "watchdog_probe_interval_s": "watchdog",
+    "watchdog_healthy_probes_to_resume": "watchdog",
+    "oldest_ready_alert_s": "watchdog", "min_free_disk_mb": "watchdog",
+    "model_server_url": "watchdog", "max_db_size_mb": "watchdog",
+    "evidence_tail_limit": "watchdog", "orphan_silence_s": "watchdog",
+    "role": "misc",
+}
+
+
+def is_secret_field(name: str) -> bool:
+    """True for settings whose value must never be echoed to a screen/log."""
+    return any(part in name for part in ("token", "secret", "password"))
+
+
 def coerce_setting(name: str, value):
     """Validate + coerce one editable setting. Raises ValueError."""
     spec = EDITABLE_SETTINGS.get(name)

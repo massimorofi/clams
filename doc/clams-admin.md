@@ -8,6 +8,20 @@ effective `docker-compose.yml`. It never runs `docker`.
 Source: `src/clams_admin/` · Tests: `tests_admin/` (notably
 `tests_admin/test_end_to_end.py`, which drives the real CLI as a subprocess).
 
+## 0. Terminal UI — the usual way to inspect a running stack
+
+`./clams-admin` with **no arguments** opens the Textual terminal UI over the
+*live* configuration (code default < root `.env` < runtime overrides):
+browse every setting with its source, edit and stage changes, then apply —
+runtime-editable fields go through the audited `settings_patch` command
+(API-first, direct-DB fallback), env-only fields are written into `.env` in
+place with an offered `docker compose up -d`. Secrets are always masked and
+dead `.env` keys are surfaced in a drift panel. Needs the `tui` extra
+(`pip install -e '.[tui]'`). Spec: `doc/admin-tui-spec.md`.
+
+The generator subcommands below are for greenfield provisioning from a
+deployment document; they do **not** inspect a running stack.
+
 ---
 
 ## 1. Entry points
