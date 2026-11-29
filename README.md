@@ -13,12 +13,21 @@ The authoritative design spec lives in
 
 ## Documentation
 
+Full catalogue (one row per document, with the package or migration it
+documents): [docs/index.md](docs/index.md).
+
 | Doc | Contents |
 |---|---|
+| [Documentation index](docs/index.md) | Every document in `docs/`, what it covers and the code package or migration it documents |
 | [Quickstart](docs/quickstart.md) | Install, `.env` configuration, ports & addresses, **token setup incl. the UI**, first run |
-| [clamsctl reference](docs/clamsctl.md) | Every operator command and its parameters |
+| [clamsctl reference](docs/clamsctl.md) | Every operator command and its parameters, the in-container `clams` CLI, control commands via the API |
 | [Deployment & state machines](docs/deployment.md) | Docker topology, services, volumes, healthchecks, scaling, **workflow & task state machines**, leases, watchdog, operations |
-| [GitHub setup](docs/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules |
+| [GitHub setup](docs/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules, PR/CI feedback loop |
+| [GitHub webhook intake](docs/github-webhook-intake.md) | `POST /webhooks/github` security contract: signature/size/allowlist checks, what is ledgered, configuration |
+| [GitHub feedback route](docs/github-feedback-route.md) | How the planner consumes a delivery: `pr_links` correlation, classify, route to handoff / follow-up / timeline |
+| [Worker progress & handoffs](docs/worker-progress-handoffs.md) | Append-only progress lines and operator handoffs: lease fencing, `seq`, bounded text, disposition ladder, read-only API |
+| [Post-mortem job](docs/postmortem.md) | Read-only, bounded evidence capture for terminal workflows and the versioned report contract (`clams postmortem`) |
+| [Skill lifecycle](docs/skill-lifecycle.md) | The content-hash-keyed skill ladder, manifest rejections, actor capabilities, evaluation gate and rollback (`clams skills`) |
 
 ## Architecture at a glance
 
@@ -101,5 +110,7 @@ src/clams/
   api/       app · sse · auth
 frontend/    Vite + React + TS + Tailwind + TanStack Query · e2e/ Playwright
 tests/       unit · contract · integration · chaos
-docs/        quickstart · clamsctl · deployment · github
+docs/        index · quickstart · clamsctl · deployment · github ·
+             github-webhook-intake · github-feedback-route ·
+             worker-progress-handoffs · postmortem · skill-lifecycle
 ```
