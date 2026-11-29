@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 
+from .. import ops_runner
 from ..claudio_client import (ClaudioClient, ClaudioUnavailable,
                               SessionNotFound)
 from ..db import (repo_alerts, repo_commands, repo_events, repo_executors,
@@ -61,6 +62,18 @@ class CommandBody(BaseModel):
     target: Optional[str] = None
     payload: dict = Field(default_factory=dict)
     issued_by: str = "api"
+
+
+class OpsRunBody(BaseModel):
+    """Body for ``POST /api/v1/ops/run``: an allowlisted id + optional target.
+
+    There is deliberately no field that could carry a command, argv, script or
+    path: the operation id and (for ``logs``/``healthcheck``) a target name
+    taken from a closed set are the only inputs. See ``clams.ops_runner``.
+    """
+
+    operation_id: str
+    target: Optional[str] = None
 
 
 def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
@@ -307,6 +320,28 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
         d["payload"] = json.loads(d["payload"]) if d["payload"] else {}
         d["result"] = json.loads(d["result"]) if d["result"] else None
         return d
+
+    # ------------------------------------------------------------ ops panel
+    # Read-only operator actions, executed from a hard-coded allowlist in
+    # ``clams.ops_runner``: each id maps to a fixed argv list, targets come
+    # from a closed set, nothing is ever passed through a shell, output is
+    # byte-capped and secret-redacted, and the run has a bounded timeout.
+    # Auth is enforced by the ``auth_gate`` middleware above (every
+    # ``API_PREFIX`` path requires the bearer token).
+    @app.get(f"{API_PREFIX}/ops")
+    def list_ops():
+        """The approved operator operations and their closed target sets."""
+        return {"operations": ops_runner.catalog(),
+                "max_output_bytes": ops_runner.MAX_OUTPUT_BYTES,
+                "timeout_seconds": ops_runner.DEFAULT_TIMEOUT_SECONDS}
+
+    @app.post(f"{API_PREFIX}/ops/run")
+    def post_ops_run(body: OpsRunBody):
+        """Run one allowlisted operation and return its bounded output."""
+        try:
+            return ops_runner.run_operation(body.operation_id, body.target)
+        except ops_runner.OperationNotAllowed as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
 
     # --------------------------------------------------------------- SSE
     @app.get(f"{API_PREFIX}/events")
