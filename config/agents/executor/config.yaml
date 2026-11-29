@@ -56,9 +56,9 @@ llm:
 #
 # This example mirrors the current deployment: the worker and fast roles both
 # point at the halogen model. Because the fast profile is the same model and
-# endpoint as the primary, automatic routing short-circuits to primary (see
-# doc/model-routing.md). To route simple requests to a genuinely different
-# fast model, give `fast` a distinct profile and keep auto_routing_enabled true.
+# endpoint as the primary, automatic routing short-circuits to primary.
+# To route simple requests to a genuinely different fast model, give `fast`
+# a distinct profile and keep auto_routing_enabled true.
 model_profiles:
   worker-halogen:
     label: "Worker (halogen)"
@@ -181,7 +181,7 @@ mcp:
     # on: set CLAUDIO_GORTEX_ENABLED=true in .env (or `docker compose --profile
     # gortex up -d`), flip `enabled: true`, then restart the agent. The daemon
     # indexes the same /workspace mount the agent uses so returned paths match.
-    # See doc/docker.md §9.
+    # See docs/deployment.md §2 for the compose services and shared mounts.
     - id: gortex
       transport: streamable_http
       command: []
