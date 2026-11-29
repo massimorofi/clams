@@ -34,13 +34,73 @@ export interface OpsRunResult {
   error: string | null;
 }
 
+/**
+ * One alert row, exactly the columns `GET /api/v1/overview` returns from
+ * `repo_alerts.list_open` (table `alerts`, migration 001):
+ * `alert_id, probe, severity, message, status, created_at, cleared_at`.
+ *
+ * `probe` doubles as the alert **type** (watchdog probe name, e.g. `planner`,
+ * `workflow`, `dead_letter`) and as the **affected entity** the operator has
+ * to act on: the schema has no separate entity column, so the UI shows
+ * `probe` for both and says so rather than inventing a field.
+ *
+ * There is deliberately NO acknowledgement field: `alerts` has no ack column
+ * and the API exposes no acknowledge operation, so the UI cannot persist one.
+ */
 export interface Alert {
   alert_id: number | string;
   probe: string | null;
   severity: string;
   message: string;
   status: string;
+  /** Server clock, UTC "YYYY-MM-DD HH:MM:SS". When the alert fired. */
   created_at: string | null;
+  /** Server clock, UTC. Set when the alert auto-cleared; null while open. */
+  cleared_at?: string | null;
+}
+
+/** One row of `GET /api/v1/outbox` — a preview, never the payload. */
+export interface OutboxItem {
+  outbox_id: number;
+  kind: string;
+  status: string;
+  sender: string | null;
+  recipient: string | null;
+  attempts: number;
+  /** Server clock, UTC. When the message was queued. */
+  created_at: string | null;
+  next_attempt_at?: string | null;
+  /** Server clock, UTC. Stamped on delivery; null until sent. */
+  sent_at?: string | null;
+  is_pending?: boolean;
+  is_inflight?: boolean;
+  is_sent?: boolean;
+  is_dead?: boolean;
+  last_error?: string | null;
+  error?: string | null;
+  has_error?: boolean;
+  preview: string;
+  payload_chars?: number;
+  payload_truncated?: boolean;
+}
+
+/** Envelope of `GET /api/v1/outbox`. */
+export interface OutboxList {
+  items: OutboxItem[];
+  count: number;
+  limit: number;
+  max_limit: number;
+  order: string;
+  status_filter: string | null;
+  totals: Record<string, number>;
+}
+
+/** `GET /api/v1/outbox/{id}` — one row plus the redacted full payload. */
+export interface OutboxDetail extends OutboxItem {
+  payload: unknown;
+  payload_text: string;
+  payload_valid?: boolean;
+  redacted_values?: number;
 }
 
 export interface Overview {

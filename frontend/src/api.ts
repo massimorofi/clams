@@ -3,6 +3,10 @@ import type {
   Command,
   CommandAck,
   CommandRequest,
+  OpsCatalog,
+  OpsRunResult,
+  OutboxDetail,
+  OutboxList,
   Overview,
   Project,
   PromptsCatalog,
@@ -172,4 +176,32 @@ export const api = {
 
   sendCommand: (body: CommandRequest) =>
     request<CommandAck>('/commands', { method: 'POST', body: JSON.stringify(body) }),
+
+  /* ------------------------------------------------------- UI v2: outbox
+   * Both endpoints are read-only. The list is newest-first and the server
+   * clamps `limit` to its own MAX_LIST_ROWS (20), so the panel never asks
+   * for more than the backend is willing to return.
+   */
+  outbox: (limit = 20, status?: string) =>
+    request<OutboxList>(
+      `/outbox?limit=${encodeURIComponent(String(limit))}` +
+        (status ? `&status=${encodeURIComponent(status)}` : ''),
+    ),
+
+  outboxItem: (id: number | string) =>
+    request<OutboxDetail>(`/outbox/${encodeURIComponent(String(id))}`),
+
+  /* --------------------------------------------------------- UI v2: ops
+   * `/ops` is the allowlist catalog; `/ops/run` executes one entry. The
+   * request body is always `{operation_id, target}` where `target` is a
+   * member of that operation's closed `allowed_targets` set — the UI never
+   * composes a command, argv or path.
+   */
+  ops: () => request<OpsCatalog>('/ops'),
+
+  runOperation: (operationId: string, target?: string | null) =>
+    request<OpsRunResult>('/ops/run', {
+      method: 'POST',
+      body: JSON.stringify({ operation_id: operationId, target: target || null }),
+    }),
 };
