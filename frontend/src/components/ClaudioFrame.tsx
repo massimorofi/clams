@@ -30,8 +30,13 @@ type FrameState = 'loading' | 'ready' | 'unavailable' | 'blocked';
 /** Origin-only URL: scheme + host + path, query and hash removed. This is what
  *  guarantees no credential is smuggled into the frame src. */
 function sanitize(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
   try {
-    const u = new URL(raw, window.location.origin);
+    // No base URL on purpose: resolving an empty or relative value against
+    // window.location.origin would silently turn it into the Clams origin and
+    // embed Clams inside its own frame instead of showing "not configured".
+    const u = new URL(trimmed);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
     u.search = '';
     u.hash = '';
