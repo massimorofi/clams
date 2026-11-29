@@ -191,4 +191,110 @@ test.describe('Clams v2 SPA smoke', () => {
     expect(ids.length).toBeGreaterThan(0);
     expect(Math.min(...ids)).toBeGreaterThan(1);
   });
+
+  /* ------------------------------------------------------- UI v2 (task 7) */
+
+  test('outbox API: newest-first, bounded to 20, previews only', async () => {
+    const body = await (await api('/outbox?limit=50')).json();
+    expect(body.order).toBe('newest_first');
+    expect(body.items.length).toBeLessThanOrEqual(body.max_limit);
+    expect(body.max_limit).toBe(20);
+    for (const item of body.items) {
+      expect(item).not.toHaveProperty('payload'); // list rows carry `preview`
+      expect(typeof item.preview).toBe('string');
+    }
+    const ids = body.items.map((i: { outbox_id: number }) => i.outbox_id);
+    expect(ids).toEqual([...ids].sort((a, b) => b - a));
+  });
+
+  test('outbox detail API: full payload, redacted', async () => {
+    const list = await (await api('/outbox')).json();
+    test.skip(list.items.length === 0, 'no outbox rows to inspect');
+    const d = await (await api(`/outbox/${list.items[0].outbox_id}`)).json();
+    expect(d).toHaveProperty('payload_text');
+    expect(d).toHaveProperty('attempts');
+    expect(JSON.stringify(d)).not.toContain('clams_api_token');
+  });
+
+  test('ops API: allowlist catalog only', async () => {
+    const body = await (await api('/ops')).json();
+    expect(Array.isArray(body.operations)).toBeTruthy();
+    for (const op of body.operations) {
+      expect(typeof op.operation_id).toBe('string');
+      expect(Array.isArray(op.allowed_targets)).toBeTruthy();
+      expect(op).not.toHaveProperty('argv'); // only the display label is public
+    }
+    // a free-form command is refused before any process starts
+    const bad = await api('/ops/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      data: JSON.stringify({ operation_id: 'rm -rf /' }),
+    });
+    expect(bad.status()).toBe(422);
+  });
+
+  test('activity page: alert filters and outbox dialog', async ({ page }) => {
+    await authedPage(page);
+    await page.getByRole('button', { name: 'Activity & alerts' }).click();
+
+    // Alerts tab is the default and exposes the status + severity filters
+    await expect(page.getByRole('tab', { name: 'Alerts' })).toBeVisible();
+    await expect(page.getByRole('radio', { name: 'Acknowledged' })).toBeVisible();
+    await expect(page.getByLabel('Severity')).toBeVisible();
+    await expect(page.getByText(/Informational/)).toBeVisible();
+
+    // Outbox tab: bounded newest-first table with a Queued column
+    await page.getByRole('tab', { name: 'Outbox messages' }).click();
+    await expect(page.getByRole('columnheader', { name: 'Queued' })).toBeVisible();
+    await expect(page.getByRole('columnheader', { name: 'Delivery status' })).toBeVisible();
+
+    const rows = page.getByRole('table').last().getByRole('row');
+    expect(await rows.count()).toBeLessThanOrEqual(21); // header + <=20 rows
+    if (await page.getByRole('button', { name: /Open outbox message/ }).count()) {
+      await page.getByRole('button', { name: /Open outbox message/ }).first().click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByText('Full payload')).toBeVisible();
+      await expect(dialog.getByText(/Status \/ error/)).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+    }
+  });
+
+  test('claudio frame page: reload + open separately, no token in src', async ({ page }) => {
+    await authedPage(page);
+    await page.getByRole('button', { name: 'Claudio UI' }).click();
+    await expect(page.getByRole('button', { name: 'Reload Claudio UI frame' })).toBeVisible();
+    const link = page.getByRole('link', { name: 'Open separately' });
+    if (await link.count()) {
+      const href = await link.first().getAttribute('href');
+      expect(href ?? '').not.toContain('token');
+    }
+    const frame = page.getByTitle('Claudio UI');
+    if (await frame.count()) {
+      expect(await frame.first().getAttribute('src')).not.toContain('token');
+    }
+  });
+
+  test('cli runner: selection only, no free-text command', async ({ page }) => {
+    await authedPage(page);
+    await page.getByRole('button', { name: 'CLI runner' }).click();
+    const opSelect = page.getByLabel('Operation', { exact: true });
+    await expect(opSelect).toBeVisible();
+    // the page offers no text field at all: commands cannot be typed
+    expect(await page.locator('main input[type="text"], main textarea').count()).toBe(0);
+    const options = await opSelect.locator('option').allTextContents();
+    expect(options.length).toBeGreaterThan(1);
+    await opSelect.selectOption({ index: 1 });
+    await expect(page.getByRole('button', { name: /^Run/ })).toBeEnabled();
+  });
+
+  test('agents page: service health separated from executor registry', async ({ page }) => {
+    await authedPage(page);
+    await page.getByRole('button', { name: 'Agents & health' }).click();
+    await expect(page.getByText('Deployment service health')).toBeVisible();
+    await expect(page.getByText('Executor registry')).toBeVisible();
+    await expect(page.getByText('Unknown / not exposed').first()).toBeVisible();
+    await expect(page.getByText(/shared Claudio Executor backend/i)).toBeVisible();
+  });
 });

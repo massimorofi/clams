@@ -25,6 +25,19 @@ TASK_STATUSES = ('pending', 'ready', 'dispatched', 'running', 'waiting_input',
 
 TERMINAL = {"success", "failed", "cancelled"}
 
+#: `blocked` is terminal for the workflow (nothing can run) but NOT for the
+#: task: a retry or a repaired dependency can move it back to 'ready'.
+#:
+#: `finished_at` (migration 018) is stamped on entry to ANY of these — the
+#: task's clock stopped and a human or a retry has to restart it — and cleared
+#: again the moment the task leaves one. 'expired' is not a task status here: a
+#: waiting_input timeout lands on 'blocked' (see ``expire_waiting_input``).
+FINISHED = TERMINAL | {"blocked"}
+
+#: Statuses where the task is queued and has not started: `started_at` must be
+#: NULL there (and `finished_at`, since none of them is in FINISHED).
+QUEUED = {"pending", "ready", "dispatched"}
+
 #: allowed transitions (source -> set of targets)
 TRANSITIONS: dict[str, set[str]] = {
     "pending": {"ready", "blocked", "cancelled"},
@@ -130,8 +143,17 @@ def transition(conn: sqlite3.Connection, task_id: str, dst: str,
                             (task_id,)).fetchone()
     if not can_transition(src, dst):
         raise IllegalTransition(f"task {task_id}: {src} -> {dst} not allowed")
+    ts = utcnow_s()
+    # One clock read for the whole transition: `finished_at` must be the instant
+    # the task entered its terminal state, not a later read, and it must not be
+    # a mirror of updated_at (a later heartbeat moves updated_at alone). A
+    # caller may pass an explicit finished_at in `extra` to override.
+    extra.setdefault("finished_at", ts if dst in FINISHED else None)
+    if dst in QUEUED:
+        # requeue / retry / re-dispatch: the dead attempt's start time is gone
+        extra.setdefault("started_at", None)
     sets = ["status=?", "updated_at=?"]
-    vals: list[Any] = [dst, utcnow_s()]
+    vals: list[Any] = [dst, ts]
     for k, v in extra.items():
         sets.append(f"{k}=?")
         vals.append(v)
@@ -169,9 +191,10 @@ def block_dependents(conn: sqlite3.Connection, workflow_id: str) -> list[str]:
                 f"AND sequence_index IN ({marks})",
                 (workflow_id, *deps)).fetchone()["n"]
             if n:
+                now = utcnow_s()
                 conn.execute(
-                    "UPDATE tasks SET status='blocked', updated_at=? "
-                    "WHERE task_id=?", (utcnow_s(), r["task_id"]))
+                    "UPDATE tasks SET status='blocked', updated_at=?, "
+                    "finished_at=? WHERE task_id=?", (now, now, r["task_id"]))
                 blocked.append(r["task_id"])
                 progressed = True
         if not progressed:
@@ -207,8 +230,9 @@ def unblock_stranded(conn: sqlite3.Connection, workflow_id: str) -> list[str]:
                 if n != len(deps):
                     continue
             conn.execute(
-                "UPDATE tasks SET status='pending', updated_at=? "
-                "WHERE task_id=?", (utcnow_s(), r["task_id"]))
+                "UPDATE tasks SET status='pending', updated_at=?, "
+                "started_at=NULL, finished_at=NULL WHERE task_id=?",
+                (utcnow_s(), r["task_id"]))
             unblocked.append(r["task_id"])
             progressed = True
         if not progressed:
@@ -493,6 +517,7 @@ def claim_for_dispatch(conn: sqlite3.Connection, task_id: str,
     token = str(uuid.uuid4())
     with conn.execute(
         "UPDATE tasks SET status='dispatched', attempt=attempt+1, "
+        "started_at=NULL, finished_at=NULL, "
         "lease_token=?, lease_expires_at=?, updated_at=? "
         "WHERE task_id=? AND status='ready' "
         "RETURNING *",
@@ -535,7 +560,7 @@ def on_started(conn: sqlite3.Connection, task_id: str, attempt: int,
         return None
     with conn.execute(
         "UPDATE tasks SET status='running', executor_id=?, session_ref=?, "
-        "started_at=?, lease_expires_at=?, updated_at=? "
+        "started_at=?, finished_at=NULL, lease_expires_at=?, updated_at=? "
         "WHERE task_id=? AND attempt=? AND lease_token=? "
         "AND status IN ('dispatched','running') "
         "RETURNING *",

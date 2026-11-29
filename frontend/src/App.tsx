@@ -8,107 +8,149 @@ import { WorkflowsView } from './components/Workflows';
 import { WorkflowDetailView } from './components/WorkflowDetail';
 import { QuestionsView } from './components/Questions';
 import { ConfigView } from './components/Config';
+import { ActivityView } from './components/Activity';
+import { ClaudioFrameView } from './components/ClaudioFrame';
+import { CliRunnerView } from './components/CliRunner';
+import { AgentsView } from './components/Agents';
 import { TaskDrawer } from './components/TaskDrawer';
 import { AdhocModal } from './components/AdhocModal';
-import { Spinner } from './components/ui';
-
-type View = 'overview' | 'workflows' | 'questions' | 'config';
-
-const NAV: { id: View; label: string }[] = [
-  { id: 'overview', label: 'Overview' },
-  { id: 'workflows', label: 'Workflows' },
-  { id: 'questions', label: 'Questions' },
-  { id: 'config', label: 'Config' },
-];
+import { Header } from './components/Header';
+import { NAV_ITEMS, Sidebar, type ViewId } from './components/Sidebar';
+import {
+  Card,
+  Empty,
+  ErrorNote,
+  Loading,
+  SectionTitle,
+  fmtDateTime,
+  statusClass,
+} from './components/ui';
+import type { Project } from './types';
 
 const THEME_KEY = 'clams_theme';
+const RAIL_KEY = 'clams_rail_collapsed';
+const VIEW_KEY = 'clams_view';
 
-function initialTheme(): 'light' | 'dark' {
+function readStored(key: string): string | null {
   try {
-    const stored = localStorage.getItem(THEME_KEY);
-    if (stored === 'light' || stored === 'dark') return stored;
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
   } catch {
     /* storage unavailable */
   }
+}
+
+function initialTheme(): 'light' | 'dark' {
+  const stored = readStored(THEME_KEY);
+  if (stored === 'light' || stored === 'dark') return stored;
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
-function SettingsPopover({
-  token,
-  onSaved,
-  onClose,
-}: {
-  token: string;
-  onSaved: (t: string) => void;
-  onClose: () => void;
-}) {
-  const [draft, setDraft] = useState(token);
+function initialView(): ViewId {
+  const stored = readStored(VIEW_KEY) as ViewId | null;
+  return stored && NAV_ITEMS.some((n) => n.id === stored) ? stored : 'overview';
+}
+
+/* ------------------------------------------------------------- Projects */
+function ProjectsView() {
+  const { data, error, isLoading } = useQuery({
+    queryKey: ['projects'],
+    queryFn: api.projects,
+    refetchInterval: 60000,
+  });
+
+  if (isLoading) return <Loading label="Loading projects…" />;
+  if (error) return <ErrorNote error={error} />;
+
+  const projects = (data ?? []) as Project[];
   return (
-    <>
-      <div className="fixed inset-0 z-40" onClick={onClose} aria-hidden="true" />
-      <div className="absolute right-0 top-full z-50 mt-2 w-80 rounded-lg border border-slate-200 bg-white p-4 shadow-xl dark:border-slate-700 dark:bg-slate-900">
-        <h3 className="mb-1 text-sm font-semibold text-slate-800 dark:text-slate-100">
-          API bearer token
-        </h3>
-        <p className="mb-3 text-xs text-slate-500 dark:text-slate-400">
-          Stored in localStorage under <code>clams_api_token</code> and sent as{' '}
-          <code>Authorization: Bearer …</code> on every request.
-        </p>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            setToken(draft.trim());
-            onSaved(draft.trim());
-            onClose();
-          }}
-          className="space-y-2"
-        >
-          <input
-            type="password"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            placeholder="paste token…"
-            autoFocus
-            className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-          />
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-600 dark:border-slate-700 dark:text-slate-300"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="rounded-md bg-sky-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-sky-700"
-            >
-              Save
-            </button>
-          </div>
-        </form>
-      </div>
-    </>
+    <Card>
+      <SectionTitle right={<span className="text-xs text-slate-400">{projects.length} total</span>}>
+        Projects
+      </SectionTitle>
+      {projects.length === 0 ? (
+        <Empty>No projects registered yet.</Empty>
+      ) : (
+        <table className="w-full text-left text-sm">
+          <thead>
+            <tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-400 dark:border-slate-800">
+              <th className="px-4 py-2 font-medium">Repository</th>
+              <th className="px-4 py-2 font-medium">ID</th>
+              <th className="px-4 py-2 font-medium">GitHub project</th>
+              <th className="px-4 py-2 font-medium">Enabled</th>
+              <th className="px-4 py-2 font-medium">Created</th>
+            </tr>
+          </thead>
+          <tbody>
+            {projects.map((p, i) => {
+              const enabled = Number(p.enabled ?? 0) === 1;
+              return (
+                <tr
+                  key={String(p.project_id ?? `${p.repo}-${i}`)}
+                  className="border-b border-slate-100 last:border-0 dark:border-slate-800/60"
+                >
+                  <td className="px-4 py-2 font-mono text-xs text-slate-800 dark:text-slate-100">
+                    {String(p.repo ?? '—')}
+                  </td>
+                  <td className="px-4 py-2 text-slate-500 dark:text-slate-400">
+                    {String(p.project_id ?? '—')}
+                  </td>
+                  <td className="px-4 py-2 font-mono text-xs text-slate-500 dark:text-slate-400">
+                    {p.gh_project_node_id ? String(p.gh_project_node_id).slice(0, 12) + '…' : '—'}
+                  </td>
+                  <td className="px-4 py-2">
+                    <span
+                      className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${statusClass(
+                        enabled ? 'done' : 'cancelled',
+                      )}`}
+                    >
+                      {enabled ? 'enabled' : 'disabled'}
+                    </span>
+                  </td>
+                  <td className="px-4 py-2 text-slate-500 dark:text-slate-400">
+                    {fmtDateTime(p.created_at as string | null | undefined)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+    </Card>
   );
 }
 
+/* ------------------------------------------------------------------ App */
 export default function App() {
   const qc = useQueryClient();
   const { submit, pendingCount } = useCommand();
 
-  const [view, setView] = useState<View>('overview');
+  const [view, setView] = useState<ViewId>(initialView);
   const [workflowId, setWorkflowId] = useState<string | null>(null);
   const [taskId, setTaskId] = useState<string | null>(null);
   const [adhocOpen, setAdhocOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [token, setTokenState] = useState(getToken());
   const [theme, setTheme] = useState<'light' | 'dark'>(initialTheme);
+  const [railCollapsed, setRailCollapsed] = useState(() => readStored(RAIL_KEY) === '1');
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
   const connected = useEventStream(token);
   const { data: overview } = useQuery({
     queryKey: ['overview'],
     queryFn: api.overview,
     refetchInterval: 30000,
+  });
+  const { data: openQuestions } = useQuery({
+    queryKey: ['questions', 'open'],
+    queryFn: () => api.questions('open'),
+    refetchInterval: 60000,
   });
 
   useEffect(() => {
@@ -117,172 +159,104 @@ export default function App() {
 
   // Follow the OS preference until the user picks one explicitly.
   useEffect(() => {
-    let stored: string | null = null;
-    try {
-      stored = localStorage.getItem(THEME_KEY);
-    } catch {
-      /* ignore */
-    }
-    if (stored) return;
+    if (readStored(THEME_KEY)) return;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const onChange = (e: MediaQueryListEvent) => setTheme(e.matches ? 'dark' : 'light');
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
+  useEffect(() => {
+    writeStored(VIEW_KEY, view);
+  }, [view]);
+
   function toggleTheme() {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
-    try {
-      localStorage.setItem(THEME_KEY, next);
-    } catch {
-      /* ignore */
-    }
+    writeStored(THEME_KEY, next);
+  }
+
+  function toggleRail() {
+    setRailCollapsed((c) => {
+      writeStored(RAIL_KEY, c ? '0' : '1');
+      return !c;
+    });
+  }
+
+  function navigate(next: ViewId) {
+    setView(next);
+    setWorkflowId(null);
+    setDrawerOpen(false);
   }
 
   const paused = overview?.paused ?? false;
-
-  const iconBtn =
-    'rounded-md border border-slate-300 p-2 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800';
+  const openAlerts = (overview?.alerts ?? []).filter((a) => a.status === 'open').length;
+  const active = NAV_ITEMS.find((n) => n.id === view) ?? NAV_ITEMS[0];
 
   return (
-    <div className="min-h-screen bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-900/90">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-2 px-4 py-2.5">
-          <div className="mr-2 flex items-center gap-2 font-bold tracking-tight">
-            <span className="grid h-7 w-7 place-items-center rounded-lg bg-emerald-600 text-sm text-white">
-              ◈
-            </span>
-            Clams <span className="text-xs font-normal text-slate-400">v2</span>
-          </div>
+    <div className="flex min-h-screen bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <Sidebar
+        view={view}
+        onNavigate={navigate}
+        collapsed={railCollapsed}
+        onToggleCollapsed={toggleRail}
+        drawerOpen={drawerOpen}
+        onCloseDrawer={() => setDrawerOpen(false)}
+        badges={{ questions: openQuestions?.length ?? 0, activity: openAlerts }}
+      />
 
-          <nav className="flex items-center gap-1">
-            {NAV.map((n) => (
-              <button
-                key={n.id}
-                onClick={() => {
-                  setView(n.id);
-                  setWorkflowId(null);
-                }}
-                className={`rounded-md px-3 py-1.5 text-sm font-medium ${
-                  view === n.id
-                    ? 'bg-slate-200 text-slate-900 dark:bg-slate-800 dark:text-slate-100'
-                    : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/60'
-                }`}
-              >
-                {n.label}
-              </button>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <Header
+          section={active.label}
+          description={active.hint}
+          connected={connected}
+          pendingCount={pendingCount}
+          paused={paused}
+          pausedBy={overview?.paused_by ?? null}
+          onTogglePause={() =>
+            void submit(paused ? 'resume' : 'pause', { label: paused ? 'Resume' : 'Pause' })
+          }
+          onNewWorkflow={() => setAdhocOpen(true)}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          token={token}
+          onTokenSaved={(t) => {
+            setToken(t);
+            setTokenState(t);
+            qc.invalidateQueries();
+          }}
+          onOpenDrawer={() => setDrawerOpen(true)}
+        />
+
+        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-5">
+          {view === 'overview' && <OverviewView />}
+          {view === 'projects' && <ProjectsView />}
+          {view === 'workflows' &&
+            (workflowId ? (
+              <WorkflowDetailView
+                id={workflowId}
+                onBack={() => setWorkflowId(null)}
+                onOpenTask={setTaskId}
+              />
+            ) : (
+              <WorkflowsView onOpen={setWorkflowId} />
             ))}
-          </nav>
-
-          <div className="ml-auto flex items-center gap-2">
-            <span
-              title={connected ? 'Live event stream connected' : 'Live event stream offline'}
-              className={`h-2.5 w-2.5 rounded-full ${connected ? 'bg-emerald-500' : 'bg-slate-400'}`}
-            />
-            {pendingCount > 0 ? (
-              <span className="flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
-                <Spinner /> {pendingCount} pending
-              </span>
-            ) : null}
-
-            <button
-              onClick={() => setAdhocOpen(true)}
-              className="rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-700"
-            >
-              + Ad-hoc
-            </button>
-
-            <button
-              onClick={() =>
-                void submit(paused ? 'resume' : 'pause', { label: paused ? 'Resume' : 'Pause' })
-              }
-              title={paused && overview?.paused_by ? `Paused by ${overview.paused_by}` : undefined}
-              className={`rounded-md px-3 py-1.5 text-sm font-medium ${
-                paused
-                  ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                  : 'border border-amber-400 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200'
-              }`}
-            >
-              {paused ? 'Resume' : 'Pause'}
-            </button>
-
-            <button onClick={toggleTheme} aria-label="Toggle dark mode" className={iconBtn}>
-              {theme === 'dark' ? (
-                <svg
-                  className="h-4 w-4"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  aria-hidden="true"
-                >
-                  <circle cx="12" cy="12" r="4" />
-                  <path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
-                </svg>
-              ) : (
-                <svg
-                  className="h-4 w-4"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
-                </svg>
-              )}
-            </button>
-
-            <div className="relative">
-              <button onClick={() => setSettingsOpen((v) => !v)} aria-label="Settings" className={iconBtn}>
-                <svg
-                  className="h-4 w-4"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <circle cx="12" cy="12" r="3" />
-                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                </svg>
-              </button>
-              {settingsOpen ? (
-                <SettingsPopover
-                  token={token}
-                  onClose={() => setSettingsOpen(false)}
-                  onSaved={(t) => {
-                    setTokenState(t);
-                    qc.invalidateQueries();
-                  }}
-                />
-              ) : null}
-            </div>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-6xl px-4 py-5">
-        {view === 'overview' && <OverviewView />}
-        {view === 'workflows' &&
-          (workflowId ? (
-            <WorkflowDetailView
-              id={workflowId}
-              onBack={() => setWorkflowId(null)}
+          {view === 'questions' && <QuestionsView onOpenTask={setTaskId} />}
+          {view === 'activity' && (
+            <ActivityView
+              onOpenWorkflow={(id) => {
+                setView('workflows');
+                setWorkflowId(id);
+              }}
               onOpenTask={setTaskId}
             />
-          ) : (
-            <WorkflowsView onOpen={setWorkflowId} />
-          ))}
-        {view === 'questions' && <QuestionsView onOpenTask={setTaskId} />}
-        {view === 'config' && <ConfigView />}
-      </main>
+          )}
+          {view === 'claudio-ui' && <ClaudioFrameView />}
+          {view === 'cli-runner' && <CliRunnerView />}
+          {view === 'config' && <ConfigView />}
+          {view === 'agents' && <AgentsView />}
+        </main>
+      </div>
 
       {taskId ? <TaskDrawer taskId={taskId} onClose={() => setTaskId(null)} /> : null}
       {adhocOpen ? <AdhocModal onClose={() => setAdhocOpen(false)} /> : null}

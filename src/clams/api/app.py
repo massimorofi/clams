@@ -6,7 +6,9 @@ connection; the only write is INSERT into ``commands`` via its own connection.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -15,13 +17,14 @@ from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 
+from .. import ops_runner
 from ..claudio_client import (ClaudioClient, ClaudioUnavailable,
                               SessionNotFound)
 from ..db import (repo_alerts, repo_commands, repo_events, repo_executors,
                   repo_github_events, repo_outbox, repo_projects,
                   repo_questions, repo_runtime, repo_tasks, repo_workflows,
                   connect)
-from ..db import repo_handoffs, repo_progress
+from ..db import outbox_view, repo_handoffs, repo_progress
 from ..db.conn import db_integrity_ok
 from ..github.webhooks import (DEFAULT_MAX_BODY_BYTES, WebhookError,
                                process_webhook_body)
@@ -29,6 +32,32 @@ from .auth import check_auth
 from .sse import event_stream
 
 API_PREFIX = "/api/v1"
+
+#: Workflow statuses that mean "this workflow is finished". ``workflows`` has
+#: no ``finished_at`` column (and ``migrations/**`` is out of scope here), so
+#: the API *derives* it for these states, mirroring the rule migration 018
+#: used to backfill tasks: the last time the row changed is the best available
+#: proxy for when it stopped. Non-terminal workflows report ``finished_at``
+#: as None rather than a guess.
+TERMINAL_WORKFLOW_STATUSES = ("done", "failed", "blocked", "cancelled")
+
+#: Non-secret display names for the agents behind the ``executors`` registry.
+#: Joined from server-side configuration only (``Settings`` + ``config/clams.yaml``
+#: ``agents:``); the URLs and tokens sitting next to those labels in the same
+#: config are never returned by the API.
+DEFAULT_AGENT_LABELS = {"planner": "Claudio-P (planner)",
+                        "executor": "Claudio-E (executor)"}
+
+#: Text-level secret scrubber for anything that is returned as *raw payload
+#: text* (the list ``preview``, and ``payload_text`` of a non-JSON payload).
+#: ``outbox_view`` redacts the parsed object; these patterns are the second
+#: line of defence so an opaque payload can never carry a credential out of
+#: the API. Key vocabulary is reused from ``outbox_view.SECRET_KEY_RE``.
+_SECRET_PAIR_RE = re.compile(
+    r'("(?:' + outbox_view.SECRET_KEY_RE.pattern + r')"\s*:\s*")([^"]*)(")',
+    re.IGNORECASE)
+_BEARER_RE = re.compile(r'((?:authorization\s*[:=]\s*)?bearer\s+)(\S{6,})',
+                        re.IGNORECASE)
 
 
 class CommandBody(BaseModel):
@@ -46,6 +75,18 @@ class HandoffDispositionBody(BaseModel):
     disposition: str = ""
     note: str = ""
     issued_by: str = "operator"
+
+
+class OpsRunBody(BaseModel):
+    """Body for ``POST /api/v1/ops/run``: an allowlisted id + optional target.
+
+    There is deliberately no field that could carry a command, argv, script or
+    path: the operation id and (for ``logs``/``healthcheck``) a target name
+    taken from a closed set are the only inputs. See ``clams.ops_runner``.
+    """
+
+    operation_id: str
+    target: Optional[str] = None
 
 
 def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
@@ -106,7 +147,7 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
             "workflows": repo_workflows.counts_by_status(ro),
             "tasks": repo_tasks.counts_by_status(ro),
             "success_rate": _success_rate(ro),
-            "executors": [dict(r) for r in repo_executors.list_executors(ro)],
+            "executors": _executor_entries(ro, settings),
             "alerts": [dict(r) for r in repo_alerts.list_open(ro)],
             "paused": repo_runtime.is_paused(ro),
             "paused_by": repo_runtime.paused_by(ro),
@@ -116,9 +157,11 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
     @app.get(f"{API_PREFIX}/workflows")
     def workflows(status: Optional[str] = None,
                   ro: sqlite3.Connection = Depends(ro_dep)):
-        rows = (repo_workflows.list_by_status(ro, status) if status
-                else repo_workflows.list_by_status(ro))
-        return [dict(r) for r in rows]
+        if status:
+            rows = _workflow_rows(ro, "w.status=?", (status,))
+        else:
+            rows = _workflow_rows(ro, "", ())
+        return rows
 
     @app.get(f"{API_PREFIX}/workflows/{{workflow_id}}")
     def workflow_detail(workflow_id: str,
@@ -127,7 +170,9 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
         if wf is None:
             return JSONResponse({"error": "not found"}, status_code=404)
         tasks = repo_tasks.list_tasks(ro, workflow_id)
-        return {**dict(wf), "tasks": [_task_summary(t) for t in tasks]}
+        detail = _workflow_row(dict(wf), ro)
+        detail["tasks"] = [_task_summary(t) for t in tasks]
+        return detail
 
     @app.get(f"{API_PREFIX}/tasks/{{task_id}}")
     def task_detail(task_id: str, ro: sqlite3.Connection = Depends(ro_dep)):
@@ -138,6 +183,13 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
         d["brief"] = json.loads(t["brief_json"])
         d["depends_on"] = json.loads(t["depends_on"])
         d["result"] = json.loads(t["result_json"]) if t["result_json"] else None
+        # explicit clock fields: started_at (migration 002, stamped on
+        # dispatched->running) and finished_at (migration 018, stamped on a
+        # terminal transition). None = "not yet", never a guess.
+        d["started_at"] = _col(t, "started_at")
+        d["finished_at"] = _col(t, "finished_at")
+        d["duration_s"] = _span_s(d["started_at"], d["finished_at"])
+        d.pop("lease_token", None)      # never surface a lease credential
         return d
 
     @app.get(f"{API_PREFIX}/tasks/{{task_id}}/transcript")
@@ -244,6 +296,56 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
             return JSONResponse({"error": str(exc)}, status_code=422)
         return {"command_id": cid, "status": "new", "handoff_id": handoff_id}
 
+    # -------------------------------------------------------------- outbox
+    # Read-only views of the delivery outbox, built on the helpers in
+    # ``clams.db.outbox_view`` (previews + redaction live there, so the API
+    # cannot accidentally return an un-redacted payload).
+    @app.get(f"{API_PREFIX}/outbox")
+    def outbox(limit: int = outbox_view.MAX_LIST_ROWS,
+               status: Optional[str] = None,
+               ro: sqlite3.Connection = Depends(ro_dep)):
+        """GET /api/v1/outbox - newest-first outbox previews.
+
+        ``limit`` defaults to 20 and is hard-capped at
+        ``outbox_view.MAX_LIST_ROWS``; rows carry a short ``preview`` and never
+        the payload itself. Read-only: nothing here can mutate the outbox.
+        """
+        effective = _clamp_outbox_limit(limit)
+        rows = outbox_view.list_recent(ro, effective)
+        # defence in depth: a preview is raw payload text, so scrub any
+        # credential that happens to sit inside the visible window
+        for r in rows:
+            r["preview"] = _scrub_secret_text(r.get("preview"))
+        if status:
+            rows = [r for r in rows if r["status"] == status]
+        return {
+            "items": rows,
+            "count": len(rows),
+            "limit": effective,
+            "max_limit": outbox_view.MAX_LIST_ROWS,
+            "order": "newest_first",
+            "status_filter": status,
+            "totals": repo_outbox.counts(ro),
+        }
+
+    @app.get(f"{API_PREFIX}/outbox/{{outbox_id}}")
+    def outbox_item(outbox_id: int,
+                    ro: sqlite3.Connection = Depends(ro_dep)):
+        """GET /api/v1/outbox/{outbox_id} - one row, full payload, redacted.
+
+        Secret-looking payload values (token/secret/password/api_key, ...) are
+        replaced with ``outbox_view.REDACTED`` and the text is capped at
+        ``outbox_view.MAX_PAYLOAD_CHARS`` before it leaves this process.
+        """
+        row = outbox_view.detail(ro, outbox_id)
+        if row is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        # ``payload_text`` is the raw column when the payload is not valid JSON
+        # (so outbox_view could not redact it structurally): scrub it here.
+        row["payload_text"] = _scrub_secret_text(row.get("payload_text"))
+        row["payload"] = _scrub_payload(row.get("payload"))
+        return row
+
     # ---------------------------------------------------------- config
     @app.get(f"{API_PREFIX}/config")
     def config(ro: sqlite3.Connection = Depends(ro_dep)):
@@ -258,7 +360,15 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
         for k, v in overrides.items():
             effective[k] = v          # planner-applied overrides win
         return {"editable": EDITABLE_SETTINGS, "effective": effective,
-                "overrides": overrides}
+                "overrides": overrides,
+                # UI integration: where the SPA is publicly served, so links
+                # built outside it (GitHub comments, alerts) can point back.
+                # Deliberately NOT in ``editable`` - a URL change needs a
+                # restart - and never paired with any token.
+                "claudio_ui_url": settings.claudio_ui_url,
+                "ui": {"claudio_ui_url": settings.claudio_ui_url,
+                       "outbox_max_rows": outbox_view.MAX_LIST_ROWS,
+                       "outbox_preview_chars": outbox_view.PREVIEW_CHARS}}
 
     @app.get(f"{API_PREFIX}/prompts")
     def prompts_catalog(ro: sqlite3.Connection = Depends(ro_dep)):
@@ -347,6 +457,28 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
                 "events": [dict(r) for r in
                            repo_github_events.list_events(ro, state, limit)]}
 
+    # ------------------------------------------------------------ ops panel
+    # Read-only operator actions, executed from a hard-coded allowlist in
+    # ``clams.ops_runner``: each id maps to a fixed argv list, targets come
+    # from a closed set, nothing is ever passed through a shell, output is
+    # byte-capped and secret-redacted, and the run has a bounded timeout.
+    # Auth is enforced by the ``auth_gate`` middleware above (every
+    # ``API_PREFIX`` path requires the bearer token).
+    @app.get(f"{API_PREFIX}/ops")
+    def list_ops():
+        """The approved operator operations and their closed target sets."""
+        return {"operations": ops_runner.catalog(),
+                "max_output_bytes": ops_runner.MAX_OUTPUT_BYTES,
+                "timeout_seconds": ops_runner.DEFAULT_TIMEOUT_SECONDS}
+
+    @app.post(f"{API_PREFIX}/ops/run")
+    def post_ops_run(body: OpsRunBody):
+        """Run one allowlisted operation and return its bounded output."""
+        try:
+            return ops_runner.run_operation(body.operation_id, body.target)
+        except ops_runner.OperationNotAllowed as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+
     # --------------------------------------------------------------- SSE
     @app.get(f"{API_PREFIX}/events")
     def events(request: Request, max_events: int = 0):
@@ -399,4 +531,152 @@ def _task_summary(t) -> dict:
         "depends_on": json.loads(t["depends_on"]),
         "commit_sha": t["commit_sha"], "branch": t["branch"],
         "gh_issue_number": t["gh_issue_number"],
+        # clock: started_at (migration 002, set on dispatched->running) and
+        # finished_at (migration 018, set on a terminal transition).
+        # None = not started / not finished.
+        "started_at": _col(t, "started_at"),
+        "finished_at": _col(t, "finished_at"),
     }
+
+
+# ------------------------------------------------------------------ helpers
+def _col(row, key: str, default=None):
+    """Value of ``key`` from a sqlite3.Row, ``default`` if the column is absent.
+
+    Older databases (pre-002/018) may not have started_at/finished_at; the API
+    reports None instead of 500ing.
+    """
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return default
+
+
+def _span_s(start, end):
+    """Whole seconds between two UTC ISO timestamps, or None if either is unset."""
+    if not start or not end:
+        return None
+    try:
+        a = datetime.strptime(str(start)[:19], "%Y-%m-%d %H:%M:%S")
+        b = datetime.strptime(str(end)[:19], "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+    return max(0, int((b - a).total_seconds()))
+
+
+def _scrub_secret_text(text):
+    """Mask credential *values* inside raw payload text before it is returned.
+
+    ``outbox_view`` redacts the parsed payload object; this covers the paths
+    that hand back text (a list ``preview``, ``payload_text`` for a payload
+    that is not valid JSON). Never raises: an unparseable value is returned
+    unchanged rather than dropping the row.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    try:
+        out = _SECRET_PAIR_RE.sub(
+            lambda m: m.group(1) + outbox_view.REDACTED + m.group(3), text)
+        out = _BEARER_RE.sub(
+            lambda m: m.group(1) + outbox_view.REDACTED, out)
+        return out
+    except re.error:  # pragma: no cover - defensive
+        return text
+
+
+def _scrub_payload(value):
+    """Apply :func:`_scrub_secret_text` to every string in a payload object."""
+    if isinstance(value, str):
+        return _scrub_secret_text(value)
+    if isinstance(value, dict):
+        return {k: _scrub_payload(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_payload(v) for v in value]
+    return value
+
+
+def _clamp_outbox_limit(limit) -> int:
+    """Same clamp ``outbox_view.list_recent`` applies, echoed back to the client."""
+    try:
+        wanted = int(limit)
+    except (TypeError, ValueError):
+        wanted = outbox_view.MAX_LIST_ROWS
+    return max(1, min(wanted, outbox_view.MAX_LIST_ROWS))
+
+
+def _agent_labels(settings) -> dict:
+    """executor_id -> non-secret agent label, joined from server-side config.
+
+    Sources are ``Settings.executor_id`` and the ``agents:`` block of
+    ``config/clams.yaml`` (an optional ``label:`` per role). Only labels are
+    read: the ``url:``/token values that live next to them in the same config
+    are never exposed through the API.
+    """
+    labels = dict(DEFAULT_AGENT_LABELS)
+    try:
+        agents = (settings.load_projects_yaml() or {}).get("agents") or {}
+    except Exception:  # noqa: BLE001 - unreadable config file must not break reads
+        agents = {}
+    if isinstance(agents, dict):
+        for role, cfg in agents.items():
+            label = cfg.get("label") if isinstance(cfg, dict) else None
+            if isinstance(label, str) and label.strip():
+                labels[str(role)] = label.strip()
+    out = {"planner": labels["planner"], "executor": labels["executor"]}
+    executor_id = str(getattr(settings, "executor_id", "") or "")
+    if executor_id:
+        out[executor_id] = labels["executor"]
+    return out
+
+
+def _executor_entries(ro: sqlite3.Connection, settings) -> list[dict]:
+    """``executors`` rows + a non-secret ``agent_label`` (config-joined)."""
+    labels = _agent_labels(settings)
+    entries = []
+    for r in repo_executors.list_executors(ro):
+        d = dict(r)
+        d["agent_label"] = labels.get(str(d.get("executor_id")),
+                                      labels["executor"])
+        entries.append(d)
+    return entries
+
+
+#: Workflow projection: the row plus the owning repository (``projects.repo``)
+#: and a derived ``finished_at``. ``workflows`` has no finished_at column; for a
+#: terminal workflow it is the latest task finish time, falling back to
+#: ``updated_at`` (migration 018's backfill rule). Non-terminal -> None.
+_WORKFLOW_SQL = """
+SELECT w.*, p.repo AS repository,
+       CASE WHEN w.status IN ({marks})
+            THEN COALESCE((SELECT MAX(t.finished_at) FROM tasks t
+                           WHERE t.workflow_id = w.workflow_id), w.updated_at)
+       END AS finished_at
+  FROM workflows w
+  LEFT JOIN projects p ON p.project_id = w.project_id
+"""
+
+
+def _workflow_rows(ro: sqlite3.Connection, where: str,
+                   params: tuple) -> list[dict]:
+    marks = ",".join("?" * len(TERMINAL_WORKFLOW_STATUSES))
+    sql = _WORKFLOW_SQL.format(marks=marks)
+    if where:
+        sql += " WHERE " + where
+    sql += " ORDER BY w.created_at"
+    rows = ro.execute(sql, tuple(TERMINAL_WORKFLOW_STATUSES) + params).fetchall()
+    return [_workflow_row(r, ro) for r in rows]
+
+
+def _workflow_row(row, ro: sqlite3.Connection) -> dict:
+    """One workflow as a dict, guaranteed to carry ``repository``/``finished_at``."""
+    d = dict(row)
+    d.setdefault("repository", None)
+    d.setdefault("finished_at", None)
+    if d.get("repository") is None and d.get("project_id") is not None:
+        # detail path reads workflows directly (no join), so join here
+        proj = ro.execute("SELECT repo FROM projects WHERE project_id=?",
+                          (d["project_id"],)).fetchone()
+        d["repository"] = proj["repo"] if proj else None
+    if d.get("finished_at") is None and d.get("status") in TERMINAL_WORKFLOW_STATUSES:
+        d["finished_at"] = _col(row, "updated_at")
+    return d

@@ -85,7 +85,8 @@ def gh_close_db(db):
         "  status TEXT NOT NULL DEFAULT 'pending',"
         "  attempts INTEGER NOT NULL DEFAULT 0,"
         "  next_attempt_at TEXT DEFAULT CURRENT_TIMESTAMP,"
-        "  last_error TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        "  last_error TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+        "  sender TEXT, recipient TEXT, sent_at TEXT)")
     return db
 
 

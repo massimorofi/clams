@@ -3,15 +3,104 @@ export interface Executor {
   version: string | null;
   capacity: number | null;
   last_seen: string | null;
+  /** Non-secret display label joined from config by the API. */
+  agent_label?: string | null;
 }
 
+/** One allowlisted operator operation as advertised by GET /api/v1/ops. */
+export interface OpsOperation {
+  operation_id: string;
+  argv_label: string;
+  description: string;
+  requires_target: boolean;
+  allowed_targets: string[];
+  timeout_seconds?: number;
+  max_output_bytes?: number;
+}
+
+export interface OpsCatalog {
+  operations: OpsOperation[];
+  max_output_bytes?: number;
+  timeout_seconds?: number;
+}
+
+/** Result of POST /api/v1/ops/run — output is bounded and secret-redacted. */
+export interface OpsRunResult {
+  operation_id: string;
+  argv_label: string;
+  exit_code: number | null;
+  output: string;
+  truncated: boolean;
+  error: string | null;
+}
+
+/**
+ * One alert row, exactly the columns `GET /api/v1/overview` returns from
+ * `repo_alerts.list_open` (table `alerts`, migration 001):
+ * `alert_id, probe, severity, message, status, created_at, cleared_at`.
+ *
+ * `probe` doubles as the alert **type** (watchdog probe name, e.g. `planner`,
+ * `workflow`, `dead_letter`) and as the **affected entity** the operator has
+ * to act on: the schema has no separate entity column, so the UI shows
+ * `probe` for both and says so rather than inventing a field.
+ *
+ * There is deliberately NO acknowledgement field: `alerts` has no ack column
+ * and the API exposes no acknowledge operation, so the UI cannot persist one.
+ */
 export interface Alert {
   alert_id: number | string;
   probe: string | null;
   severity: string;
   message: string;
   status: string;
+  /** Server clock, UTC "YYYY-MM-DD HH:MM:SS". When the alert fired. */
   created_at: string | null;
+  /** Server clock, UTC. Set when the alert auto-cleared; null while open. */
+  cleared_at?: string | null;
+}
+
+/** One row of `GET /api/v1/outbox` — a preview, never the payload. */
+export interface OutboxItem {
+  outbox_id: number;
+  kind: string;
+  status: string;
+  sender: string | null;
+  recipient: string | null;
+  attempts: number;
+  /** Server clock, UTC. When the message was queued. */
+  created_at: string | null;
+  next_attempt_at?: string | null;
+  /** Server clock, UTC. Stamped on delivery; null until sent. */
+  sent_at?: string | null;
+  is_pending?: boolean;
+  is_inflight?: boolean;
+  is_sent?: boolean;
+  is_dead?: boolean;
+  last_error?: string | null;
+  error?: string | null;
+  has_error?: boolean;
+  preview: string;
+  payload_chars?: number;
+  payload_truncated?: boolean;
+}
+
+/** Envelope of `GET /api/v1/outbox`. */
+export interface OutboxList {
+  items: OutboxItem[];
+  count: number;
+  limit: number;
+  max_limit: number;
+  order: string;
+  status_filter: string | null;
+  totals: Record<string, number>;
+}
+
+/** `GET /api/v1/outbox/{id}` — one row plus the redacted full payload. */
+export interface OutboxDetail extends OutboxItem {
+  payload: unknown;
+  payload_text: string;
+  payload_valid?: boolean;
+  redacted_values?: number;
 }
 
 export interface Overview {
@@ -33,8 +122,21 @@ export interface Workflow {
   goal: string;
   status: string;
   replans: number;
+  /** Server clock, UTC "YYYY-MM-DD HH:MM:SS". When the workflow was created. */
   created_at: string | null;
+  /**
+   * Server clock, UTC. Last time ANY part of the row changed — it is a
+   * last-updated marker only and must never be presented as a finish time.
+   */
   updated_at: string | null;
+  /** `owner/name` from `projects.repo`; null when the project row is gone. */
+  repository?: string | null;
+  /**
+   * Derived by the API for terminal workflows only (latest task finish time,
+   * falling back to `updated_at` by the server's own backfill rule). Null while
+   * the workflow is not terminal — never invent one client-side.
+   */
+  finished_at?: string | null;
 }
 
 export interface TaskSummary {
@@ -47,6 +149,10 @@ export interface TaskSummary {
   commit_sha: string | null;
   branch: string | null;
   gh_issue_number: number | null;
+  /** Stamped on dispatched->running. Null = queued: it has not started. */
+  started_at?: string | null;
+  /** Stamped on a terminal transition. Null = still running / never finished. */
+  finished_at?: string | null;
 }
 
 /** Optional preview of what a `recover` command would sweep, as reported by the
@@ -117,17 +223,24 @@ export interface TaskDetail extends TaskSummary {
   executor_id?: string | null;
   session_ref?: string | null;
   error_log?: string | null;
+  /** Server-computed whole seconds between started_at and finished_at. */
+  duration_s?: number | null;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface Question {
   question_id: number | string;
   task_id: string;
+  workflow_id?: string | null;
   attempt: number;
   question: string;
   options: string | null;
   status: string;
   answer: string | null;
+  /** When the question was created (server clock, UTC). */
   asked_at: string | null;
+  answered_at?: string | null;
   expires_at: string | null;
 }
 
@@ -158,8 +271,15 @@ export interface CommandAck {
 
 export interface Project {
   project_id?: number | string;
+  /** `owner/name`. Doubles as the repository key used by workflows. */
   repo?: string;
+  /** Optional operator-supplied friendly name (config_patch payload). */
+  display_name?: string | null;
+  name?: string | null;
+  gh_board_url?: string | null;
   gh_project_node_id?: string | null;
+  status_field_id?: string | null;
+  ready_option_id?: string | null;
   enabled?: boolean | number;
   created_at?: string | null;
   [key: string]: unknown;
@@ -182,6 +302,9 @@ export interface ClamsConfig {
   editable: Record<string, SettingSpec>;
   effective: Record<string, number | string>;
   overrides: Record<string, number | string>;
+  /** Public URL the SPA is served from ("" when unset). Not editable. */
+  claudio_ui_url?: string;
+  ui?: { claudio_ui_url?: string; outbox_max_rows?: number; outbox_preview_chars?: number };
 }
 
 export interface PromptInfo {

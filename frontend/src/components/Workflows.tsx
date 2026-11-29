@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { api } from '../api';
-import { Badge, Card, Empty, ErrorNote, Loading, shortId, timeAgo } from './ui';
+import { api, fmtServerUtc, parseServerTime, serverAge } from '../api';
+import type { Workflow } from '../types';
+import { Badge, Card, Empty, ErrorNote, Loading } from './ui';
 
 const STATUSES = [
   'intake',
@@ -15,21 +16,139 @@ const STATUSES = [
   'cancelled',
 ];
 
+/** Bucket key for grouping: the owning `owner/repository`. */
+const UNATTRIBUTED = 'unattributed';
+
+function repoKey(w: Workflow): string {
+  return String(w.repository ?? '').trim() || UNATTRIBUTED;
+}
+
+/**
+ * Newest activity first. `updated_at` is the last time anything about the
+ * workflow changed, which is the best available "activity" signal — the
+ * workflows table has no finish column of its own.
+ */
+function activityMs(w: Workflow): number {
+  return Math.max(parseServerTime(w.updated_at) ?? 0, parseServerTime(w.created_at) ?? 0);
+}
+
+function WorkflowRow({ w, onOpen }: { w: Workflow; onOpen: (id: string) => void }) {
+  return (
+    <tr
+      onClick={() => onOpen(w.workflow_id)}
+      className="cursor-pointer border-b border-slate-100 align-top last:border-0 hover:bg-slate-50 dark:border-slate-800/60 dark:hover:bg-slate-800/40"
+    >
+      <td className="px-4 py-2.5">
+        {/* FULL workflow id, wrapped rather than ellipsised: it is the handle
+            operators copy into `clamsctl` and log greps. */}
+        <div className="break-all font-mono text-xs text-sky-700 dark:text-sky-300">
+          {w.workflow_id}
+        </div>
+        <div className="mt-0.5 text-[11px] text-slate-400">
+          {w.source}
+          {w.gh_issue_number ? ` · issue #${w.gh_issue_number}` : ''}
+          {w.replans ? ` · ${w.replans} replans` : ''}
+        </div>
+      </td>
+      <td className="max-w-[340px] px-4 py-2.5 text-slate-700 dark:text-slate-200">
+        <div className="line-clamp-2">{w.goal}</div>
+      </td>
+      <td className="px-4 py-2.5">
+        <Badge status={w.status} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400">
+        <div title={fmtServerUtc(w.created_at)}>Created {serverAge(w.created_at)}</div>
+        <div title={fmtServerUtc(w.updated_at)} className="text-slate-400">
+          Last updated {serverAge(w.updated_at)}
+        </div>
+      </td>
+    </tr>
+  );
+}
+
 export function WorkflowsView({ onOpen }: { onOpen: (workflowId: string) => void }) {
   const [status, setStatus] = useState('');
+  const [repo, setRepo] = useState('');
+  const [query, setQuery] = useState('');
+
   const { data, error, isLoading } = useQuery({
     queryKey: ['workflows', status],
     queryFn: () => api.workflows(status || undefined),
   });
 
+  const all = data ?? [];
+
+  const repositories = useMemo(
+    () => [...new Set(all.map(repoKey))].sort((a, b) => a.localeCompare(b)),
+    [all],
+  );
+
+  const groups = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const filtered = all.filter((w) => {
+      if (repo && repoKey(w) !== repo) return false;
+      if (!q) return true;
+      // Search covers the FULL workflow id, the goal text and the repository.
+      return (
+        w.workflow_id.toLowerCase().includes(q) ||
+        String(w.goal ?? '').toLowerCase().includes(q) ||
+        repoKey(w).toLowerCase().includes(q)
+      );
+    });
+    const byRepo = new Map<string, Workflow[]>();
+    for (const w of filtered) {
+      const key = repoKey(w);
+      const bucket = byRepo.get(key) ?? [];
+      bucket.push(w);
+      byRepo.set(key, bucket);
+    }
+    return [...byRepo.entries()]
+      .map(([name, items]) => [
+        name,
+        [...items].sort((a, b) => activityMs(b) - activityMs(a)),
+      ] as [string, Workflow[]])
+      .sort((a, b) => a[0].localeCompare(b[0]));
+  }, [all, query, repo]);
+
+  const shown = groups.reduce((n, [, items]) => n + items.length, 0);
+
+  const selectCls =
+    'rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200';
+
   return (
     <Card>
-      <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-        <h2 className="text-sm font-semibold text-slate-700 dark:text-slate-200">Workflows</h2>
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <h2 className="mr-auto text-sm font-semibold text-slate-700 dark:text-slate-200">
+          Workflows
+          <span className="ml-2 text-xs font-normal text-slate-400">
+            {shown} shown / {all.length} total
+          </span>
+        </h2>
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Search full id, goal or repository…"
+          aria-label="Search workflows"
+          className="min-w-[220px] flex-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-800 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+        />
+        <select
+          value={repo}
+          onChange={(e) => setRepo(e.target.value)}
+          aria-label="Filter by repository"
+          className={selectCls}
+        >
+          <option value="">All repositories</option>
+          {repositories.map((r) => (
+            <option key={r} value={r}>
+              {r}
+            </option>
+          ))}
+        </select>
         <select
           value={status}
           onChange={(e) => setStatus(e.target.value)}
-          className="rounded-md border border-slate-300 bg-white px-2 py-1 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          aria-label="Filter by status"
+          className={selectCls}
         >
           <option value="">All statuses</option>
           {STATUSES.map((s) => (
@@ -46,50 +165,41 @@ export function WorkflowsView({ onOpen }: { onOpen: (workflowId: string) => void
         <div className="p-4">
           <ErrorNote error={error} />
         </div>
-      ) : (data ?? []).length === 0 ? (
-        <Empty>No workflows.</Empty>
+      ) : groups.length === 0 ? (
+        <Empty>
+          {all.length === 0 ? 'No workflows.' : 'No workflow matches this search or filter.'}
+        </Empty>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[720px] text-left text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-400 dark:border-slate-800">
-                <th className="px-4 py-2 font-medium">Workflow</th>
-                <th className="px-4 py-2 font-medium">Goal</th>
-                <th className="px-4 py-2 font-medium">Status</th>
-                <th className="px-4 py-2 font-medium">Source</th>
-                <th className="px-4 py-2 font-medium">Issue</th>
-                <th className="px-4 py-2 font-medium">Replans</th>
-                <th className="px-4 py-2 font-medium">Updated</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(data ?? []).map((w) => (
-                <tr
-                  key={w.workflow_id}
-                  onClick={() => onOpen(w.workflow_id)}
-                  className="cursor-pointer border-b border-slate-100 hover:bg-slate-50 last:border-0 dark:border-slate-800/60 dark:hover:bg-slate-800/40"
-                >
-                  <td className="px-4 py-2.5 font-mono text-xs text-sky-700 dark:text-sky-300">
-                    {shortId(w.workflow_id)}
-                  </td>
-                  <td className="max-w-[380px] truncate px-4 py-2.5 text-slate-700 dark:text-slate-200">
-                    {w.goal}
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <Badge status={w.status} />
-                  </td>
-                  <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400">{w.source}</td>
-                  <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400">
-                    {w.gh_issue_number ? `#${w.gh_issue_number}` : '—'}
-                  </td>
-                  <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400">{w.replans}</td>
-                  <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400">
-                    {timeAgo(w.updated_at)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="divide-y divide-slate-200 dark:divide-slate-800">
+          {groups.map(([name, items]) => (
+            <section key={name}>
+              <div className="flex items-center gap-2 bg-slate-50 px-4 py-2 dark:bg-slate-900/60">
+                <span className="font-mono text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  {name}
+                </span>
+                <span className="text-xs text-slate-400">
+                  {items.length} workflow{items.length === 1 ? '' : 's'} · newest activity first
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[720px] text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-400 dark:border-slate-800">
+                      <th className="px-4 py-2 font-medium">Workflow id</th>
+                      <th className="px-4 py-2 font-medium">Goal</th>
+                      <th className="px-4 py-2 font-medium">Status</th>
+                      <th className="px-4 py-2 font-medium">Created / Last updated</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map((w) => (
+                      <WorkflowRow key={w.workflow_id} w={w} onOpen={onOpen} />
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          ))}
         </div>
       )}
     </Card>

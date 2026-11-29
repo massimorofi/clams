@@ -52,7 +52,8 @@ def _widen_outbox_kinds(conn):
         "    CHECK (status IN ('pending','inflight','sent','dead')),"
         "  attempts INTEGER NOT NULL DEFAULT 0,"
         "  next_attempt_at TEXT DEFAULT CURRENT_TIMESTAMP,"
-        "  last_error TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        "  last_error TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+        "  sender TEXT, recipient TEXT, sent_at TEXT)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox_due "
                  "ON outbox(status, next_attempt_at)")
 
