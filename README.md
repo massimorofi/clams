@@ -15,10 +15,10 @@ The authoritative design spec lives in
 
 | Doc | Contents |
 |---|---|
-| [Quickstart](doc/quickstart.md) | Install, `.env` configuration, ports & addresses, **token setup incl. the UI**, first run |
-| [clamsctl reference](doc/clamsctl.md) | Every operator command and its parameters |
-| [Deployment & state machines](doc/deployment.md) | Docker topology, services, volumes, healthchecks, scaling, **workflow & task state machines**, leases, watchdog, operations |
-| [GitHub setup](doc/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules |
+| [Quickstart](docs/quickstart.md) | Install, `.env` configuration, ports & addresses, **token setup incl. the UI**, first run |
+| [clamsctl reference](docs/clamsctl.md) | Every operator command and its parameters |
+| [Deployment & state machines](docs/deployment.md) | Docker topology, services, volumes, healthchecks, scaling, **workflow & task state machines**, leases, watchdog, operations |
+| [GitHub setup](docs/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules |
 
 ## Architecture at a glance
 
@@ -71,7 +71,7 @@ cp .env.claudio.example .env.claudio-executor
 # UI: http://localhost:1075  (paste the API token via the gear icon)
 ```
 
-Full walkthrough with token generation and verification: [doc/quickstart.md](doc/quickstart.md).
+Full walkthrough with token generation and verification: [docs/quickstart.md](docs/quickstart.md).
 
 ## Tests
 
@@ -101,5 +101,5 @@ src/clams/
   api/       app · sse · auth
 frontend/    Vite + React + TS + Tailwind + TanStack Query · e2e/ Playwright
 tests/       unit · contract · integration · chaos
-doc/         quickstart · clamsctl · deployment · github
+docs/        quickstart · clamsctl · deployment · github
 ```
