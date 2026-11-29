@@ -16,6 +16,7 @@ from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Role = Literal["planner", "executor", "api"]
+MAX_PLAN_TASKS = 5
 
 
 class ConfigError(Exception):
@@ -135,7 +136,7 @@ class Settings(BaseSettings):
     max_attempts: int = 3
     max_turns: int = 40
     max_replans: int = 3
-    max_plan_tasks: int = 7
+    max_plan_tasks: int = MAX_PLAN_TASKS
     planning_llm_budget_per_cycle: int = 3
     lease_dispatch_s: int = 600
     lease_running_extend_s: int = 600
@@ -188,8 +189,9 @@ class Settings(BaseSettings):
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         if self.max_attempts < 1:
             raise ConfigError("max_attempts must be >= 1")
-        if not (1 <= self.max_plan_tasks <= 7):
-            raise ConfigError("max_plan_tasks must be between 1 and 7")
+        if not (1 <= self.max_plan_tasks <= MAX_PLAN_TASKS):
+            raise ConfigError(
+                f"max_plan_tasks must be between 1 and {MAX_PLAN_TASKS}")
         if self.lease_dispatch_s < 10:
             raise ConfigError("lease_dispatch_s must be >= 10")
         if self.lease_running_extend_s < 30:
@@ -233,7 +235,7 @@ EDITABLE_SETTINGS: dict[str, dict] = {
                     "label": "Workflow replans before blocked"},
     "max_turns": {"type": "int", "min": 1, "max": 500,
                   "label": "Agent turns per task (the real work bound)"},
-    "max_plan_tasks": {"type": "int", "min": 1, "max": 20,
+    "max_plan_tasks": {"type": "int", "min": 1, "max": MAX_PLAN_TASKS,
                        "label": "Max tasks per plan"},
     "planning_llm_budget_per_cycle": {"type": "int", "min": 1, "max": 10,
                                       "label": "Planning LLM calls per cycle"},

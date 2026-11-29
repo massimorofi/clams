@@ -54,6 +54,24 @@ def test_plan_creates_tasks(db):
     assert repo_workflows.get_workflow(db, wf)["plan_json"]
 
 
+def test_plan_enforces_five_task_limit_even_with_legacy_setting(db):
+    wf = _wf(db)
+    tasks = [{
+        "title": f"task {i}", "objective": f"do {i}",
+        "acceptance": f"check {i}", "run": ["echo ok"],
+        "writable": ["*.py"], "forbidden": [], "depends_on": [],
+    } for i in range(1, 7)]
+    six_tasks = json.dumps({"tasks": tasks})
+    p = ScriptedP([six_tasks, six_tasks])
+
+    status = plan_workflow(db, p, Settings(_env_file=None, max_plan_tasks=7),
+                           wf, "o/r")
+
+    assert status == "blocked"
+    assert "1 through 5 tasks" in p.prompts[0]
+    assert "never more than five" in p.prompts[0]
+
+
 def test_plan_repair_retry_succeeds(db):
     wf = _wf(db)
     s = Settings(_env_file=None)

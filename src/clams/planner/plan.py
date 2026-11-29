@@ -13,6 +13,7 @@ from typing import Any, Optional
 from .. import contracts, prompts
 from ..claudio_client import ClaudioUnavailable
 from ..contracts import Plan, PlanTask, PlanValidationError, validate_plan
+from ..config import MAX_PLAN_TASKS
 from ..db import (repo_alerts, repo_events, repo_tasks, repo_workflows)
 from ..db.conn import immediate, iso_to_epoch
 from . import reconcile
@@ -136,8 +137,9 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
         lines = [_prior_task_line(t) for t in prior]
         prior_ctx = prompts.render(conn, "plan_replan",
                                    prior="\n".join(lines))
+    max_tasks = min(settings.max_plan_tasks, MAX_PLAN_TASKS)
     base_prompt = (prompts.render(conn, "plan",
-                                  max_tasks=settings.max_plan_tasks,
+                                  max_tasks=max_tasks,
                                   repo=repo, base_ref=base_ref, goal=goal)
                    + prior_ctx)
     prompt = base_prompt
@@ -152,7 +154,7 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
                                    timeout=None)
             raw = extract_json(reply.final_output)
             plan = Plan.model_validate(raw)
-            validate_plan(plan, max_tasks=settings.max_plan_tasks)
+            validate_plan(plan, max_tasks=max_tasks)
             break
         except Exception as exc:  # noqa: BLE001 - any LLM failure -> repair retry
             # an unreachable/timed-out endpoint is an infra fault, not a bad

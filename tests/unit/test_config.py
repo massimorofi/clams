@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import pytest
 
-from clams.config import ConfigError, Settings
+from clams.config import ConfigError, Settings, coerce_setting
 
 
 def test_defaults_match_plan():
     s = Settings(_env_file=None)
+    assert s.max_plan_tasks == 5
     assert s.stream_tasks == "clams:tasks"
     assert s.stream_events == "clams:events"
     assert s.max_attempts == 3
@@ -39,9 +40,11 @@ def test_limits_guards(tmp_path):
     s = Settings(_env_file=None, max_attempts=0)
     with pytest.raises(ConfigError):
         s.boot_guard()
-    s = Settings(_env_file=None, max_plan_tasks=9)
+    s = Settings(_env_file=None, max_plan_tasks=6)
     with pytest.raises(ConfigError):
         s.boot_guard()
+    with pytest.raises(ValueError):
+        coerce_setting("max_plan_tasks", 6)
 
 
 def test_env_override(monkeypatch):

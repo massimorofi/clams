@@ -52,6 +52,10 @@ Return exactly one JSON object, with no Markdown fence or surrounding prose:
 
 The array position is the task's 1-based sequence index; do not emit a \
 sequence_index field. The plan must contain 1 through {max_tasks} tasks. \
+Use only as many tasks as the goal requires; do not \
+pad the plan to reach the limit. Straightforward goals often need just one \
+or two tasks. Split work only when separate tasks have genuinely distinct \
+deliverables or dependencies. \
 Titles must be unique and non-empty. Every dependency must refer to an \
 earlier array position. The array represents a dependency DAG: add a \
 dependency only when that task genuinely needs the earlier task's output; \
@@ -59,7 +63,8 @@ leave independent tasks independent.
 
 For each task:
 - Give it one focused deliverable. Split unrelated or oversized work into
-  separate tasks.
+  separate tasks, but keep closely related implementation and verification
+  together when they form one deliverable.
 - Make the objective concrete and the acceptance criterion observable and
   objectively checkable. Avoid criteria such as “works” or “is high
   quality” without a measurable check.

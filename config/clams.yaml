@@ -14,7 +14,7 @@ limits:
   max_turns: 40
   max_wall_s: 7200
   max_replans: 3
-  max_plan_tasks: 7
+  max_plan_tasks: 5
 
 agents:
   planner:

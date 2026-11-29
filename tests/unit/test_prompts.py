@@ -22,6 +22,9 @@ def test_default_render_matches_builtin(db):
     out = prompts.render(db, "plan", max_tasks=5, repo="o/r",
                          base_ref="main", goal="g")
     assert "1 through 5 tasks" in out and "Repository: o/r" in out
+    assert "never more than five" in out
+    assert "do not pad the plan" in out
+    assert "one or two tasks" in out
     assert "dependency DAG" in out  # ordered array, not a forced chain
 
 

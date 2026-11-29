@@ -399,7 +399,7 @@ def _apply_plan(conn, payload: dict, issuer: str,
     runs inside drain_commands' BEGIN IMMEDIATE — must not open its own.
     """
     from .. import contracts
-    from ..config import get_settings
+    from ..config import MAX_PLAN_TASKS, get_settings
     from .plan import build_brief
 
     wf_id = payload.get("workflow_id") or target or ""
@@ -414,7 +414,8 @@ def _apply_plan(conn, payload: dict, issuer: str,
     s = get_settings()
     try:
         plan = contracts.Plan.model_validate(raw)
-        contracts.validate_plan(plan, max_tasks=s.max_plan_tasks)
+        contracts.validate_plan(
+            plan, max_tasks=min(s.max_plan_tasks, MAX_PLAN_TASKS))
     except Exception as exc:  # noqa: BLE001 - surfaced as command rejection
         raise ValueError(f"invalid plan: {str(exc)[:300]}") from exc
     row = conn.execute("SELECT repo FROM projects WHERE project_id=?",
