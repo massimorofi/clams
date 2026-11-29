@@ -228,7 +228,7 @@ export default function App() {
           onOpenDrawer={() => setDrawerOpen(true)}
         />
 
-        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-5">
+        <main className="w-full flex-1 px-4 py-5">
           {view === 'overview' && <OverviewView />}
           {view === 'projects' && <ProjectsView />}
           {view === 'workflows' &&
