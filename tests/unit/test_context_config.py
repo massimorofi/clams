@@ -3,10 +3,24 @@ per_workflow boot guard.
 """
 from __future__ import annotations
 
+import os
+
 import pytest
 from pydantic import ValidationError
 
 from clams.config import ConfigError, Settings
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_clams_env(monkeypatch):
+    """Defaults are only 'defaults' if nothing in the environment overrides them.
+
+    A deployed Clams exports CLAMS_* (see docker-compose.yml); a gate that runs
+    pytest in such an environment must still see the code defaults here.
+    """
+    for key in [k for k in os.environ if k.startswith("CLAMS_")]:
+        monkeypatch.delenv(key, raising=False)
+
 
 #: spec section 13 -- name -> default
 NEW_SETTINGS = {

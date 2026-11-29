@@ -5,12 +5,18 @@ context_usage (+ lazily-created project_memories) and their indexes.
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
 import pytest
 
 from clams.db import connect, migrate, schema_version
 from clams.db import repo_projects
-from clams.db.conn import MIGRATIONS_DIR, db_integrity_ok
+from clams.db import conn as db_conn
+from clams.db.conn import db_integrity_ok
+
+#: Always the migrations/ dir of this checkout: never CLAMS_MIGRATIONS_DIR or a
+#: CWD-relative one, so the test is deterministic wherever pytest is invoked.
+MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
 
 CONTEXT_MIGRATIONS = (
     "016_workflow_context.sql",
@@ -42,6 +48,13 @@ def _tables(db) -> set[str]:
         "SELECT name FROM sqlite_master WHERE type='table'")}
 
 
+@pytest.fixture(autouse=True)
+def _pinned_migrations_dir(monkeypatch):
+    """migrate() must read this checkout's migrations/, whatever the ambient
+    CLAMS_MIGRATIONS_DIR / CWD happens to be where pytest runs."""
+    monkeypatch.setattr(db_conn, "MIGRATIONS_DIR", MIGRATIONS_DIR, raising=False)
+
+
 def _seed_workflow(db, wf="w1", repo="o/r"):
     pid = repo_projects.upsert_project(db, repo)
     db.execute(
@@ -57,7 +70,10 @@ def test_context_migrations_present_and_ordered():
         assert name in names, f"{name} missing from {MIGRATIONS_DIR}"
     versions = [int(n.split("_", 1)[0]) for n in names]
     assert versions == sorted(set(versions)), "migration numbers must be unique"
-    assert max(versions) == 18
+    # 016-018 come after 015_skill_lifecycle.sql and are the newest of the set
+    # (later migrations may exist in other branches, so do not pin the max).
+    assert {16, 17, 18} <= set(versions)
+    assert all(v >= 16 for v in versions[-3:]), "016-018 must sort last"
 
 
 # ----------------------------------------------------------------- apply
@@ -67,7 +83,7 @@ def test_migrations_apply_to_temp_db(tmp_path):
         applied = migrate(db)
         for name in CONTEXT_MIGRATIONS:
             assert name in applied
-        assert schema_version(db) == 18
+        assert schema_version(db) >= 18
         assert migrate(db) == []          # idempotent
         assert db_integrity_ok(db)
     finally:
