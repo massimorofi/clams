@@ -2,17 +2,27 @@
 
 The bug this pins down: a replan used to hard-delete every task row and
 re-insert it with a fresh task_id, so the gh_subissue outbox key
-(`gh:gh_subissue:<task_id>:created`) looked new and GitHub collected a
+(``gh:gh_subissue:<task_id>:created``) looked new and GitHub collected a
 duplicate sub-issue per replan. stdlib + clams.db only.
+
+Runnable in a bare container: ``src`` is put on sys.path from ``__file__`` and
+nothing outside stdlib + clams.db.* is imported.
 """
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 
 import pytest
 
-from clams.db import connect, migrate
-from clams.db import repo_projects, repo_workflows, repo_tasks
+ROOT = Path(__file__).resolve().parents[2]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from clams.db import connect, migrate                              # noqa: E402
+from clams.db import repo_projects, repo_tasks, repo_workflows     # noqa: E402
 
 
 @pytest.fixture()
@@ -56,7 +66,8 @@ def row(db, task_id):
 
 def by_key(db, wf):
     """{plan_key: task_id} as stored, for tests that need ids after a create."""
-    return {r["plan_key"]: r["task_id"] for r in repo_tasks.list_tasks(db, wf)}
+    return {repo_tasks.row_key(r): r["task_id"]
+            for r in repo_tasks.list_tasks(db, wf)}
 
 
 # ------------------------------------------------------- acceptance criteria
@@ -71,6 +82,7 @@ def test_reconciling_same_titles_twice_is_identity(db, wf):
     assert len(again["reused"]) == 3
     assert set(again["reused"]) == {"alpha", "beta", "gamma"}
     assert again["stale"] == []
+    assert again["superseded_terminal"] == []
     assert sorted(again["reused"].values()) == sorted(before)
     assert ids_of(db, wf) == before
     assert count_tasks(db) == 3
@@ -106,6 +118,7 @@ def test_gh_issue_number_survives_reconcile(db, wf):
     assert row(db, tid)["gh_issue_number"] == 101
 
 
+
 def test_dropped_title_is_stale_cancelled_but_never_deleted(db, wf):
     first = repo_tasks.reconcile_plan(db, wf, plan("Alpha", "Beta", "Gamma"))
     assert len(first["created"]) == 3
@@ -115,6 +128,7 @@ def test_dropped_title_is_stale_cancelled_but_never_deleted(db, wf):
     res = repo_tasks.reconcile_plan(db, wf, plan("Alpha", "Gamma"))
     assert res["stale"] == [dropped]
     assert row(db, dropped)["status"] == "cancelled"
+    assert res["superseded_terminal"] == []   # it was 'pending', not terminal
     assert count_tasks(db) == n_before            # row still present
     assert db.execute("SELECT COUNT(*) n FROM tasks WHERE task_id=?",
                       (dropped,)).fetchone()["n"] == 1
@@ -156,7 +170,7 @@ def test_matched_row_updates_fields_but_not_identity(db, wf):
     assert json.loads(r["brief_json"]) == {"steps": ["x"], "extra": 1}
     assert json.loads(r["depends_on"]) == [9]
     assert r["max_attempts"] == 5
-    assert r["plan_key"] == "alpha"
+    assert repo_tasks.row_key(r) == "alpha"
     # untouched by a match
     assert r["gh_issue_number"] == 7
     assert r["attempt"] == 2
@@ -201,6 +215,7 @@ def test_renumbering_and_reordering_keeps_rows_unique(db, wf):
 def test_dropping_middle_title_renumbering_does_not_collide(db, wf):
     """The cancelled leftover must not block the new numbering."""
     first = repo_tasks.reconcile_plan(db, wf, plan("Alpha", "Beta", "Gamma"))
+    assert len(first["created"]) == 3
     dropped = by_key(db, wf)["beta"]
     out = repo_tasks.reconcile_plan(db, wf, plan("Alpha", "Gamma"))
     assert out["stale"] == [dropped]
@@ -211,7 +226,9 @@ def test_dropping_middle_title_renumbering_does_not_collide(db, wf):
     assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
 
 
-def test_terminal_tasks_are_stale_but_untouched(db, wf):
+def test_delivered_success_is_stale_but_untouched(db, wf):
+    """'success' is the one status a supersede never overrides: it records
+    delivered work and must not stop the workflow reaching 'done'."""
     res = repo_tasks.reconcile_plan(db, wf, plan("Alpha", "Beta"))
     assert len(res["created"]) == 2
     done = by_key(db, wf)["beta"]
@@ -222,7 +239,8 @@ def test_terminal_tasks_are_stale_but_untouched(db, wf):
 
     out = repo_tasks.reconcile_plan(db, wf, plan("Alpha"))
     assert out["stale"] == [done]
-    assert row(db, done)["status"] == "success"   # terminal: left alone
+    assert out["superseded_terminal"] == []
+    assert row(db, done)["status"] == "success"   # delivered: left alone
     assert count_tasks(db) == 2
 
 

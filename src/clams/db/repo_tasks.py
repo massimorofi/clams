@@ -44,12 +44,28 @@ class IllegalTransition(Exception):
     pass
 
 
+#: Terminal statuses that record *undelivered* work. A replan supersedes the
+#: attempt, so an absent row in one of these states must still go to
+#: 'cancelled' (see ``reconcile_plan``): leaving it 'failed'/'blocked' keeps
+#: ``workflow_outcome`` permanently 'failed'/'blocked' no matter how well the
+#: new plan performs. 'success' is deliberately NOT here - it records delivered
+#: work and must survive a replan untouched.
+SUPERSEDE_TERMINAL = ("failed", "blocked")
+
+#: The statuses :func:`workflow_outcome` may *skip* when the row is no longer
+#: part of the workflow's current plan (see :func:`is_superseded_row`). Same set
+#: as ``SUPERSEDE_TERMINAL``: the write side *rewrites* such rows to 'cancelled'
+#: on a replan, the read side only *ignores* them, so that rows which went
+#: terminal before that write-side fix landed cannot poison the outcome.
+#: 'success' is excluded for the same reason as above - it is delivered work.
+SUPERSEDEABLE_STATUSES = ("failed", "blocked")
+
+
 def normalize_plan_key(title: str) -> str:
     """Canonical identity of a planned task, derived from its title.
 
-    A replan deletes and re-inserts every task row, so ``task_id`` cannot be the
-    handle that ties a new plan to what already exists (and a fresh id makes
-    the ``gh:gh_subissue:<task_id>:created`` outbox key look new, which is how
+    A replan must not re-mint ``task_id``s (a fresh id makes the
+    ``gh:gh_subissue:<task_id>:created`` outbox key look new, which is how
     duplicate GitHub sub-issues get minted). The title is the one field the
     planner reproduces, so we key on it: strip, collapse internal whitespace
     runs, casefold. ``'  Fix   Replan Dedupe '`` -> ``'fix replan dedupe'``.
@@ -57,6 +73,44 @@ def normalize_plan_key(title: str) -> str:
     Deliberately stdlib-only (this module is a repo layer: sqlite3/json/uuid).
     """
     return " ".join((title or "").split()).casefold()
+
+
+def _field(row: Any, name: str, default: Any = None) -> Any:
+    """Read ``name`` from a sqlite3.Row or a plain dict, tolerating a missing
+    column (``plan_key`` only exists from migration 009 onwards)."""
+    try:
+        keys = row.keys()
+    except AttributeError:
+        pass
+    else:
+        return row[name] if name in keys else default
+    try:
+        return row[name]
+    except (KeyError, IndexError):
+        return default
+
+
+def row_key(row: Any) -> str:
+    """Plan identity of an existing task row: its stored ``plan_key``, falling
+    back to ``normalize_plan_key(title)`` for rows predating migration 009
+    (NULL plan_key) or for schemas without the column at all."""
+    plan_key = _field(row, "plan_key")
+    if plan_key:
+        return str(plan_key)
+    return normalize_plan_key(str(_field(row, "title", "") or ""))
+
+
+def _has_plan_key_column(conn: sqlite3.Connection) -> bool:
+    """True when ``tasks.plan_key`` exists (migration 009+).
+
+    The repo layer must stay runnable against a schema that predates the
+    column, so every statement that mentions it is built conditionally.
+    """
+    try:
+        rows = conn.execute("PRAGMA table_info(tasks)").fetchall()
+    except sqlite3.Error:
+        return False
+    return any(r[1] == "plan_key" for r in rows)
 
 
 def can_transition(src: str, dst: str) -> bool:
@@ -182,14 +236,19 @@ def create_task(conn: sqlite3.Connection, workflow_id: str, sequence_index: int,
                 gh_issue_number: Optional[int] = None) -> str:
     import uuid as _uuid
     task_id = str(_uuid.uuid4())
+    cols = ["task_id", "workflow_id", "sequence_index", "depends_on", "title",
+            "objective", "acceptance", "brief_json", "status", "max_attempts",
+            "gh_issue_number"]
+    vals: list[Any] = [task_id, workflow_id, sequence_index,
+                       json.dumps(depends_on or []), title, objective,
+                       acceptance, json.dumps(brief), "pending", max_attempts,
+                       gh_issue_number]
+    if _has_plan_key_column(conn):
+        cols.append("plan_key")
+        vals.append(normalize_plan_key(title))
     conn.execute(
-        "INSERT INTO tasks(task_id, workflow_id, sequence_index, depends_on, "
-        "title, objective, acceptance, brief_json, status, max_attempts, "
-        "gh_issue_number, plan_key) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)",
-        (task_id, workflow_id, sequence_index,
-         json.dumps(depends_on or []), title, objective, acceptance,
-         json.dumps(brief), max_attempts, gh_issue_number,
-         normalize_plan_key(title)))
+        f"INSERT INTO tasks({', '.join(cols)}) "
+        f"VALUES({', '.join('?' * len(cols))})", vals)
     return task_id
 
 
@@ -201,9 +260,9 @@ def reconcile_plan(conn: sqlite3.Connection, workflow_id: str,
     ``task_id``s on every replan, so the outbox key
     ``gh:gh_subissue:<task_id>:created`` looks unseen and GitHub mints a
     duplicate sub-issue for work that already has one. Identity here is
-    ``normalize_plan_key(title)``: a plan entry that matches an existing row
-    UPDATES that row and keeps its ``task_id`` (and therefore its
-    ``gh_issue_number``) forever.
+    ``row_key()`` (``plan_key``, else ``normalize_plan_key(title)``): a plan
+    entry that matches an existing row UPDATES that row and keeps its
+    ``task_id`` (and therefore its ``gh_issue_number``) forever.
 
     Rules:
       * matched entry -> UPDATE in place of sequence_index, objective,
@@ -212,15 +271,21 @@ def reconcile_plan(conn: sqlite3.Connection, workflow_id: str,
         written by a match.
       * duplicate plan_keys inside ONE incoming plan collapse; first wins.
       * existing rows whose plan_key is absent from the new plan are reported
-        as ``stale`` and set to 'cancelled' unless already terminal. Nothing is
-        ever DELETEd here (that is what keeps GitHub sub-issues mapped).
+        as ``stale`` and set to 'cancelled' -- including rows that are already
+        terminal ``failed`` or ``blocked``, because a superseded failure would
+        otherwise hold ``workflow_outcome`` at 'failed'/'blocked' forever;
+        those flips are also reported under ``superseded_terminal``. The one
+        exception is ``success``: a delivered row keeps its status (it records
+        shipped work and must never block 'done'). Already-'cancelled' rows are
+        reported as stale but not rewritten. Nothing is ever DELETEd here (that
+        is what keeps GitHub sub-issues mapped).
       * unmatched entries are inserted via ``create_task``.
 
     ``sequence_index`` is UNIQUE per workflow, so renumbering runs in two
     passes: matched rows are first parked on private scratch indices (a
     re-ordered plan can never transiently collide with itself), then written
     back in ascending order. A leftover cancelled row sitting on a needed slot
-    is parked too — its row stays, only its ordering slot moves.
+    is parked too - its row stays, only its ordering slot moves.
 
     Stdlib only (sqlite3/json), like the rest of this module. The caller owns
     the transaction (wrap in ``conn.immediate``), as elsewhere here.
@@ -230,13 +295,10 @@ def reconcile_plan(conn: sqlite3.Connection, workflow_id: str,
     explicit decision for the caller (planner side, out of scope here).
 
     Returns {'created': [task_id...], 'reused': {plan_key: task_id},
-             'stale': [task_id...]}.
+             'stale': [task_id...], 'superseded_terminal': [task_id...]}.
     """
     rows = list_tasks(conn, workflow_id)
-
-    def row_key(row: sqlite3.Row) -> str:
-        # rows predating migration 009 may have a NULL plan_key
-        return row["plan_key"] or normalize_plan_key(row["title"])
+    has_plan_key = _has_plan_key_column(conn)
 
     # winner per plan_key: list_tasks is ORDER BY sequence_index, so the
     # lowest sequence_index wins, matching the dedupe rule in 009.
@@ -287,6 +349,7 @@ def reconcile_plan(conn: sqlite3.Connection, workflow_id: str,
     created: list[str] = []
     reused: dict[str, str] = {}
     stale: list[str] = []
+    superseded_terminal: list[str] = []
 
     # 1. stale first (status only; the row stays)
     for r in rows:
@@ -294,7 +357,16 @@ def reconcile_plan(conn: sqlite3.Connection, workflow_id: str,
         if key in entries and existing.get(key) is r:
             continue
         stale.append(r["task_id"])
-        if r["status"] not in TERMINAL:
+        status = r["status"]
+        if status == "success":
+            continue                   # delivered work is never rewritten
+        if status in SUPERSEDE_TERMINAL:
+            # superseded failure/block: flip it, and tell the caller it was
+            # a terminal row we had to override
+            conn.execute("UPDATE tasks SET status='cancelled', updated_at=? "
+                         "WHERE task_id=?", (now, r["task_id"]))
+            superseded_terminal.append(r["task_id"])
+        elif status not in TERMINAL:
             conn.execute("UPDATE tasks SET status='cancelled', updated_at=? "
                          "WHERE task_id=?", (now, r["task_id"]))
 
@@ -310,15 +382,21 @@ def reconcile_plan(conn: sqlite3.Connection, workflow_id: str,
         row = existing[key]
         seq = target_seq(entry, i)
         vacate(seq, row["task_id"])
+        sets = ["sequence_index=?", "objective=?", "acceptance=?",
+                "brief_json=?", "depends_on=?", "max_attempts=?"]
+        vals: list[Any] = [seq, str(entry.get("objective") or ""),
+                           str(entry.get("acceptance") or ""),
+                           json.dumps(entry.get("brief") or {}),
+                           json.dumps([as_int(d, 0)
+                                       for d in (entry.get("depends_on") or [])]),
+                           as_int(entry.get("max_attempts"), 3)]
+        if has_plan_key:
+            sets.append("plan_key=?")
+            vals.append(key)
+        sets.append("updated_at=?")
+        vals += [now, row["task_id"]]
         conn.execute(
-            "UPDATE tasks SET sequence_index=?, objective=?, acceptance=?, "
-            "brief_json=?, depends_on=?, max_attempts=?, plan_key=?, "
-            "updated_at=? WHERE task_id=?",
-            (seq, str(entry.get("objective") or ""),
-             str(entry.get("acceptance") or ""),
-             json.dumps(entry.get("brief") or {}),
-             json.dumps([as_int(d, 0) for d in (entry.get("depends_on") or [])]),
-             as_int(entry.get("max_attempts"), 3), key, now, row["task_id"]))
+            f"UPDATE tasks SET {', '.join(sets)} WHERE task_id=?", vals)
         reused[key] = row["task_id"]
 
     # 4. everything else is new
@@ -332,7 +410,16 @@ def reconcile_plan(conn: sqlite3.Connection, workflow_id: str,
             [as_int(d, 0) for d in (entry.get("depends_on") or [])],
             as_int(entry.get("max_attempts"), 3)))
 
-    return {"created": created, "reused": reused, "stale": stale}
+    # 5. the applied plan is now the plan in force. ``workflow_outcome`` reads
+    # ``workflows.plan_json`` to decide which terminal failed/blocked rows are
+    # superseded, so an in-place (re)plan has to be recorded here too - the
+    # planner's own paths do it via ``set_plan``.
+    from . import repo_workflows          # local: keeps the repo layer acyclic
+    repo_workflows.set_plan_json(conn, workflow_id,
+                                 {"tasks": list(planned or [])})
+
+    return {"created": created, "reused": reused, "stale": stale,
+            "superseded_terminal": superseded_terminal}
 
 
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[sqlite3.Row]:
@@ -673,13 +760,123 @@ def workflow_tasks_all_terminal(conn: sqlite3.Connection, workflow_id: str) -> b
     return row["n"] == 0
 
 
+def current_plan_keys(conn: sqlite3.Connection,
+                      workflow_id: str) -> Optional[frozenset[str]]:
+    """Plan keys of the workflow's CURRENT stored plan (``workflows.plan_json``).
+
+    ``plan_json`` is written by ``repo_workflows.set_plan`` on every
+    (re)plan - both ``planner.plan.plan_workflow`` and the ``apply_plan``
+    command - so it is the authoritative record of what the workflow is
+    *supposed* to contain right now.
+
+    Returns ``None`` (meaning "no usable plan", NOT "empty plan") when the
+    workflow row is missing, the column is absent on an old schema, the JSON is
+    malformed, or the plan carries no task entries. The caller then falls back
+    to the replan-event rule in :func:`is_superseded_row`.
+    """
+    try:
+        row = conn.execute(
+            "SELECT plan_json FROM workflows WHERE workflow_id=?",
+            (workflow_id,)).fetchone()
+    except sqlite3.OperationalError:       # schema without workflows.plan_json
+        return None
+    if row is None:
+        return None
+    return _plan_keys_from_json(row["plan_json"])
+
+
+def _plan_keys_from_json(raw: Any) -> Optional[frozenset[str]]:
+    """Parse ``workflows.plan_json`` into a set of plan keys (see above)."""
+    if not raw:
+        return None
+    try:
+        plan = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    tasks = plan.get("tasks") if isinstance(plan, dict) else plan
+    if not isinstance(tasks, list) or not tasks:
+        return None
+    keys: set[str] = set()
+    for entry in tasks:
+        if isinstance(entry, dict):
+            title = entry.get("title") or entry.get("plan_key") or ""
+        else:
+            title = entry
+        key = normalize_plan_key(str(title))
+        if key:
+            keys.add(key)
+    return frozenset(keys) if keys else None
+
+
+def last_replan_ts(conn: sqlite3.Connection,
+                   workflow_id: str) -> Optional[str]:
+    """``ts`` of the newest replan event of a workflow, or None if never replanned.
+
+    Sanctioned fallback for workflows with no stored plan: a replan appended
+    *after* a row went terminal means the plan that produced that row is gone.
+    There is no ``kind`` column on ``events``; every replan path writes a
+    workflow-scoped message that starts with 'replan' ("replan 1/3",
+    "replan requested by ...", "replan: replaced N superseded tasks ..."), so
+    that prefix is the marker. ``ts`` and ``tasks.updated_at`` are both
+    UTC 'YYYY-MM-DD HH:MM:SS' text, so MAX()/comparison are chronological.
+    """
+    try:
+        row = conn.execute(
+            "SELECT MAX(ts) ts FROM events WHERE scope='workflow' AND ref=? "
+            "AND message LIKE 'replan%'", (workflow_id,)).fetchone()
+    except sqlite3.OperationalError:       # schema without events
+        return None
+    if row is None or not row["ts"]:
+        return None
+    return str(row["ts"])
+
+
+def is_superseded_row(row: Any, plan_keys: Optional[frozenset[str]],
+                      last_replan: Optional[str]) -> bool:
+    """True when a terminal failed/blocked row is stale bookkeeping, not live work.
+
+    * With a stored plan: the row is superseded iff its plan key (``plan_key``,
+      else ``normalize_plan_key(title)``) is absent from the current plan.
+    * Without one: superseded iff the workflow replanned strictly *after* the
+      row went terminal (``events.ts`` > ``tasks.updated_at``, both UTC text
+      timestamps so the comparison is chronological). A missing timestamp or
+      a tie is treated as NOT superseded, i.e. the pre-fix behaviour (report
+      'failed'/'blocked') is kept - the conservative direction.
+    """
+    if _field(row, "status") not in SUPERSEDEABLE_STATUSES:
+        return False
+    if plan_keys is not None:
+        return row_key(row) not in plan_keys
+    if not last_replan:
+        return False
+    updated = _field(row, "updated_at")
+    if not updated:
+        return False
+    return str(updated) < str(last_replan)
+
+
 def workflow_outcome(conn: sqlite3.Connection, workflow_id: str) -> str:
     """'done' all success | 'failed' any failed | 'blocked' any blocked and
-    none failed (stranded work needs a human, not a replan) | 'cancelled'."""
-    rows = conn.execute(
-        "SELECT status, COUNT(*) n FROM tasks WHERE workflow_id=? GROUP BY status",
-        (workflow_id,)).fetchall()
-    counts = {r["status"]: r["n"] for r in rows}
+    none failed (stranded work needs a human, not a replan) | 'cancelled'.
+
+    Supersede-aware (cadfa395 / claudio#58). A terminal ``failed``/``blocked``
+    row that is *absent from the workflow's current plan* records work the
+    planner no longer wants, so it cannot by itself hold the workflow at
+    'failed'/'blocked'. ``reconcile_plan`` already cancels such rows when a
+    replan runs through it; this is the read-side mirror for rows that went
+    terminal *before* that fix landed, and for workflows replanned by
+    delete-and-reinsert. Everything else is unchanged: a failed row that IS in
+    the current plan still yields 'failed', and in-plan 'blocked',
+    'cancelled' and 'success' rows keep their old rules.
+    """
+    rows = list_tasks(conn, workflow_id)
+    plan_keys = current_plan_keys(conn, workflow_id)
+    last_replan = None if plan_keys is not None else last_replan_ts(conn, workflow_id)
+    counts: dict[str, int] = {}
+    for r in rows:
+        if is_superseded_row(r, plan_keys, last_replan):
+            continue
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
     if counts.get("failed", 0):
         return "failed"
     if counts.get("blocked", 0):
