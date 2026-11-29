@@ -4,9 +4,38 @@
    so the manual toggle can override prefers-color-scheme. */
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* ---------------------------------------------------------------- brand
+   Emerald is the primary brand colour of the Clams console. Blue stays a
+   *status* colour only (running/info badges in components/ui.tsx) and must
+   never be used for chrome, primary buttons or the active nav state.
+   `--color-primary*` tokens generate the bg-primary / text-primary /
+   border-primary utilities used by Sidebar, Header and the ad-hoc action. */
+@theme {
+  --color-primary: #059669; /* emerald-600 */
+  --color-primary-strong: #047857; /* emerald-700 */
+  --color-primary-soft: #d1fae5; /* emerald-100 */
+  --color-primary-ring: #34d399; /* emerald-400 */
+}
+
 html {
   color-scheme: light;
 }
 html.dark {
   color-scheme: dark;
+}
+
+/* Sidebar geometry: one place to tune the rail width (expanded / collapsed)
+   so the main content offset and the mobile drawer stay in sync. */
+:root {
+  --rail-width: 15rem;
+  --rail-width-collapsed: 4.5rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }

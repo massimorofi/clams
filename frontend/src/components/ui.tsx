@@ -162,3 +162,188 @@ export function shortId(id: string | number | null | undefined, len = 8): string
   const s = String(id);
   return s.length > len ? `${s.slice(0, len)}…` : s;
 }
+
+/* ------------------------------------------------------------------ icons
+ * Single stroke-based icon set (24x24, currentColor) so the sidebar rail and
+ * the header stay visually consistent. Every icon is decorative: the accessible
+ * name always comes from the button's aria-label / visible label.
+ */
+const ICON_PATHS: Record<string, ReactNode> = {
+  overview: (
+    <>
+      <rect x="3" y="3" width="7" height="9" rx="1.5" />
+      <rect x="14" y="3" width="7" height="5" rx="1.5" />
+      <rect x="14" y="12" width="7" height="9" rx="1.5" />
+      <rect x="3" y="16" width="7" height="5" rx="1.5" />
+    </>
+  ),
+  projects: (
+    <>
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+    </>
+  ),
+  workflows: (
+    <>
+      <circle cx="6" cy="6" r="2.5" />
+      <circle cx="6" cy="18" r="2.5" />
+      <circle cx="18" cy="12" r="2.5" />
+      <path d="M6 8.5v7M8.5 6h4a3 3 0 0 1 3 3v.6M8.5 18h4a3 3 0 0 0 3-3v-.6" />
+    </>
+  ),
+  questions: (
+    <>
+      <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-3.6-.7L3 21l1.5-4A8.4 8.4 0 1 1 21 11.5z" />
+      <path d="M9.8 9.6a2.2 2.2 0 1 1 3.2 2c-.7.4-1 .9-1 1.7" />
+      <path d="M12 16.2h.01" />
+    </>
+  ),
+  activity: (
+    <>
+      <path d="M3 12h4l2.5-6 4 12L16 12h5" />
+    </>
+  ),
+  claudioUi: (
+    <>
+      <rect x="3" y="4" width="18" height="14" rx="2" />
+      <path d="M3 9h18M8 21h8" />
+    </>
+  ),
+  cli: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M7 9l3 3-3 3M13 15h4" />
+    </>
+  ),
+  config: (
+    <>
+      <path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h9M17 18h3" />
+      <circle cx="16" cy="6" r="2" />
+      <circle cx="10" cy="12" r="2" />
+      <circle cx="15" cy="18" r="2" />
+    </>
+  ),
+  agents: (
+    <>
+      <rect x="4" y="8" width="16" height="11" rx="2.5" />
+      <path d="M12 8V5M9 5h6" />
+      <circle cx="9.5" cy="13" r="1" />
+      <circle cx="14.5" cy="13" r="1" />
+      <path d="M2 13h2M20 13h2" />
+    </>
+  ),
+  menu: <path d="M4 6h16M4 12h16M4 18h16" />,
+  close: <path d="M6 6l12 12M18 6L6 18" />,
+  chevronLeft: <path d="M15 6l-6 6 6 6" />,
+  chevronRight: <path d="M9 6l6 6-6 6" />,
+  settings: (
+    <>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </>
+  ),
+  sun: (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+    </>
+  ),
+  moon: <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />,
+  external: (
+    <>
+      <path d="M14 4h6v6" />
+      <path d="M20 4l-9 9" />
+      <path d="M18 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
+    </>
+  ),
+  play: <path d="M7 4.5l12 7.5-12 7.5z" />,
+  copy: (
+    <>
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15V5a2 2 0 0 1 2-2h8" />
+    </>
+  ),
+  check: <path d="M4 12.5l5 5L20 6.5" />,
+  alert: (
+    <>
+      <path d="M10.3 3.9 1.9 18a2 2 0 0 0 1.7 3h16.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
+      <path d="M12 9v4M12 17h.01" />
+    </>
+  ),
+};
+
+export type IconName =
+  | 'overview'
+  | 'projects'
+  | 'workflows'
+  | 'questions'
+  | 'activity'
+  | 'claudioUi'
+  | 'cli'
+  | 'config'
+  | 'agents'
+  | 'menu'
+  | 'close'
+  | 'chevronLeft'
+  | 'chevronRight'
+  | 'settings'
+  | 'sun'
+  | 'moon'
+  | 'external'
+  | 'play'
+  | 'copy'
+  | 'check'
+  | 'alert';
+
+export function Icon({ name, className = 'h-5 w-5' }: { name: IconName; className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {ICON_PATHS[name] ?? null}
+    </svg>
+  );
+}
+
+/**
+ * Icon-only button with a guaranteed accessible name (aria-label) plus a
+ * visible tooltip label on hover/focus. `title` is set too so the label is
+ * discoverable without CSS (and in the collapsed rail).
+ */
+export function IconButton({
+  icon,
+  label,
+  onClick,
+  active = false,
+  className = '',
+  children,
+}: {
+  icon: IconName;
+  label: string;
+  onClick?: () => void;
+  active?: boolean;
+  className?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      title={label}
+      className={`grid place-items-center rounded-md border border-slate-300 p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-ring dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 ${
+        active ? 'bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-100' : ''
+      } ${className}`}
+    >
+      <Icon name={icon} className="h-4 w-4" />
+      {children}
+    </button>
+  );
+}

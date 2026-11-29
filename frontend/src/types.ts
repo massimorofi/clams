@@ -3,6 +3,35 @@ export interface Executor {
   version: string | null;
   capacity: number | null;
   last_seen: string | null;
+  /** Non-secret display label joined from config by the API. */
+  agent_label?: string | null;
+}
+
+/** One allowlisted operator operation as advertised by GET /api/v1/ops. */
+export interface OpsOperation {
+  operation_id: string;
+  argv_label: string;
+  description: string;
+  requires_target: boolean;
+  allowed_targets: string[];
+  timeout_seconds?: number;
+  max_output_bytes?: number;
+}
+
+export interface OpsCatalog {
+  operations: OpsOperation[];
+  max_output_bytes?: number;
+  timeout_seconds?: number;
+}
+
+/** Result of POST /api/v1/ops/run — output is bounded and secret-redacted. */
+export interface OpsRunResult {
+  operation_id: string;
+  argv_label: string;
+  exit_code: number | null;
+  output: string;
+  truncated: boolean;
+  error: string | null;
 }
 
 export interface Alert {
@@ -159,6 +188,9 @@ export interface ClamsConfig {
   editable: Record<string, SettingSpec>;
   effective: Record<string, number | string>;
   overrides: Record<string, number | string>;
+  /** Public URL the SPA is served from ("" when unset). Not editable. */
+  claudio_ui_url?: string;
+  ui?: { claudio_ui_url?: string; outbox_max_rows?: number; outbox_preview_chars?: number };
 }
 
 export interface PromptInfo {
