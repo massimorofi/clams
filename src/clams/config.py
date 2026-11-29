@@ -66,6 +66,12 @@ class Settings(BaseSettings):
     api_port: int = 8200
     api_token: str = ""
     spa_dir: str = "./frontend/dist"
+    # Public base URL of the Clams UI, advertised by GET /api/v1/config so the
+    # SPA (and any external link-out) can build deep links back to itself.
+    # Empty = not configured; the API then reports "" rather than guessing.
+    # This is a *display* URL only: it is never used to reach a service, and it
+    # carries no credentials (never put a token in it).
+    claudio_ui_url: str = ""
 
     # --- executor -------------------------------------------------------------------
     executor_id: str = "executor-1"

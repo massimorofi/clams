@@ -21,7 +21,7 @@ groups = {
                        "claudio_executor_url", "claudio_executor_token",
                        "claudio_workspace_root", "worktree_uid", "worktree_gid"],
     "github": ["github_token", "github_api_base", "github_graphql_base"],
-    "api": ["api_host", "api_port", "api_token", "spa_dir"],
+    "api": ["api_host", "api_port", "api_token", "spa_dir", "claudio_ui_url"],
     "executor": ["executor_id", "executor_capacity", "heartbeat_interval_s",
                  "executor_alive_interval_s", "keep_failed_worktree_hours"],
     "planner loop": ["planner_cycle_s", "intake_every_n_cycles",
