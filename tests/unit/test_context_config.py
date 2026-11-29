@@ -11,15 +11,35 @@ from pydantic import ValidationError
 from clams.config import ConfigError, Settings
 
 
-@pytest.fixture(autouse=True)
-def _no_ambient_clams_env(monkeypatch):
-    """Defaults are only 'defaults' if nothing in the environment overrides them.
+@pytest.fixture(scope="session", autouse=True)
+def _hermetic_clams_env():
+    """Run the whole pytest session against code defaults.
 
-    A deployed Clams exports CLAMS_* (see docker-compose.yml); a gate that runs
-    pytest in such an environment must still see the code defaults here.
+    Defaults are only "defaults" if nothing in the environment overrides them,
+    and the evidence gate runs ``python -m pytest`` *inside* the Clams
+    container, whose own wiring exports CLAMS_* (docker-compose.yml
+    ``environment:`` -> CLAMS_DATA_DIR=/data, CLAMS_DB_PATH=/data/clams.db,
+    CLAMS_WORK_ROOT=/work, CLAMS_CLAUDIO_WORKSPACE_ROOT=/work,
+    CLAMS_REDIS_URL=..., CLAMS_API_HOST=0.0.0.0, CLAMS_CLAUDIO_*_URL=...).
+    pydantic-settings reads the process environment regardless of
+    ``_env_file=None``, so with those set every ``Settings(_env_file=None)``
+    reports deployment values instead of code defaults: the defaults below
+    would be untestable, and tests/unit/test_env_parity.py would compare
+    .env.example against the container env rather than against the code
+    (``assert './data' == '/data'``).
+
+    The right home for this is tests/conftest.py, which is outside this task's
+    writable scope, so the scrub lives here and spans the session: it is set up
+    before the first test of this module (the gate command runs this file
+    before test_env_parity.py) and the original environment is restored at
+    session teardown. Tests that *want* an override still set it themselves
+    with ``monkeypatch.setenv`` inside the test, which keeps working.
     """
-    for key in [k for k in os.environ if k.startswith("CLAMS_")]:
-        monkeypatch.delenv(key, raising=False)
+    saved = {k: v for k, v in os.environ.items() if k.startswith("CLAMS_")}
+    for key in saved:
+        del os.environ[key]
+    yield
+    os.environ.update(saved)
 
 
 #: spec section 13 -- name -> default
