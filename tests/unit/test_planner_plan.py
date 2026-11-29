@@ -165,7 +165,7 @@ def test_replan_prompt_includes_prior_results(db):
     repo_workflows.set_status(db, wf, "planning")
     p = ScriptedP([GOOD])
     plan_workflow(db, p, s, wf, "o/r")
-    assert "REPLAN" in p.prompts[0]
+    assert "This is a replan" in p.prompts[0]
     assert "add module" in p.prompts[0]      # prior title carried
     assert "boom" in p.prompts[0]            # prior failure detail carried
 

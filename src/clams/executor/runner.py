@@ -51,15 +51,19 @@ def prompt_vars(brief: contracts.Brief) -> dict:
         "prior_failure_block": prior_failure_block,
         "writable": ", ".join(brief.writable),
         "forbidden_line": forbidden_line,
-        "run": "; ".join(brief.run),
+        # one numbered command per line: the gate executes each list entry
+        # separately, and a "; "-joined line is ambiguous when a command
+        # itself contains shell separators
+        "run": "\n".join(f"{i}. {cmd}"
+                         for i, cmd in enumerate(brief.run, 1)),
         "max_turns": brief.max_turns,
         "answer_block": answer_block,
     }
 
 
 def build_prompt(brief: contracts.Brief) -> str:
-    # the planner may ship an operator-edited template on the brief; the
-    # built-in default reproduces the historical prompt byte-for-byte
+    # the planner may ship an operator-edited template on the brief;
+    # otherwise the built-in default from clams.prompts is rendered
     template = brief.prompt_template or prompts.PROMPTS["executor_task"].default
     return prompts.render_template(template, "executor_task",
                                    **prompt_vars(brief))

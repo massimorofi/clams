@@ -21,7 +21,8 @@ def _brief(**kw) -> contracts.Brief:
 def test_default_render_matches_builtin(db):
     out = prompts.render(db, "plan", max_tasks=5, repo="o/r",
                          base_ref="main", goal="g")
-    assert "1-5 sequential tasks" in out and "Goal (repo o/r" in out
+    assert "1 through 5 tasks" in out and "Repository: o/r" in out
+    assert "dependency DAG" in out  # ordered array, not a forced chain
 
 
 def test_override_used_and_reset(db):
@@ -90,7 +91,15 @@ def test_build_prompt_uses_template_from_brief():
 
 def test_build_prompt_bad_template_falls_back():
     b = _brief(prompt_template="{nope}")
-    assert build_prompt(b).startswith("Objective: o")
+    assert "Objective:\no" in build_prompt(b)
+
+
+def test_build_prompt_renders_run_one_per_line():
+    """Each gate command is executed separately, so the prompt must show one
+    numbered command per line, never a '; '-joined line."""
+    b = _brief(run=["pytest tests/unit -k prompts", "grep -r x src"])
+    out = build_prompt(b)
+    assert "1. pytest tests/unit -k prompts\n2. grep -r x src" in out
 
 
 # ---------------------------------------------------------------- dispatch

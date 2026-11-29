@@ -109,4 +109,4 @@ def test_replan_context_includes_gate_evidence_and_duration(db):
     assert "ModuleNotFoundError" in prompt
     assert "attempt 3/3" in prompt
     assert "~60m" in prompt
-    assert "REPLAN" in prompt
+    assert "This is a replan" in prompt
