@@ -74,6 +74,35 @@ class Settings(BaseSettings):
     executor_alive_interval_s: int = 30
     keep_failed_worktree_hours: int = 24
 
+    # --- workflow context -----------------------------------------------------------
+    # per_task: a fresh Claudio session per task (legacy behaviour).
+    # per_workflow: one session reused across the tasks of a workflow so the
+    # agent keeps its context; needs the workspace to be visible to every slot
+    # that can run the workflow (see boot_guard).
+    workflow_session_mode: str = "per_task"
+    # which context backend the planner consults: claudio | mem0 | graphiti | off
+    context_provider: str = "claudio"
+    # tokens of workflow context the planner keeps warm for the next task
+    context_budget_tokens: int = 24000
+    # never ship a request whose serialized context is bigger than this
+    context_max_wire_bytes: int = 262144
+    # context_events older than this are pruned by the retention sweep
+    context_retention_days: int = 30
+    # soft session limits: at either mark the planner compacts the session
+    session_soft_msgs: int = 60
+    session_soft_tokens: int = 40000
+    # hard ceiling: above this the session is rebuilt from the checkpoint
+    session_max_tokens: int = 120000
+    # on retry, reuse the dirty worktree + session instead of starting clean
+    retry_keep_dirty: bool = True
+    # how long a task waits for its workflow's workspace lock
+    workspace_lock_timeout_s: int = 120
+    # promote durable facts from a finished workflow into project_memories
+    memory_promote: bool = True
+    # external memory providers ('' = disabled)
+    mem0_url: str = ""
+    graphiti_url: str = ""
+
     # --- planner loop -----------------------------------------------------------------
     planner_cycle_s: float = 5.0
     intake_every_n_cycles: int = 12
@@ -127,6 +156,24 @@ class Settings(BaseSettings):
             raise ValueError(f"role must be planner|executor|api, got {v!r}")
         return v
 
+    @field_validator("workflow_session_mode", mode="before")
+    @classmethod
+    def _norm_session_mode(cls, v: object) -> str:
+        v = str(v).lower()
+        if v not in ("per_task", "per_workflow"):
+            raise ValueError(
+                f"workflow_session_mode must be per_task|per_workflow, got {v!r}")
+        return v
+
+    @field_validator("context_provider", mode="before")
+    @classmethod
+    def _norm_context_provider(cls, v: object) -> str:
+        v = str(v).lower()
+        if v not in ("claudio", "mem0", "graphiti", "off"):
+            raise ValueError(
+                f"context_provider must be claudio|mem0|graphiti|off, got {v!r}")
+        return v
+
     # ------------------------------------------------------------------ guards
     def boot_guard(self, role: Optional[str] = None) -> None:
         """Fail fast on impossible/unsafe configuration for this role."""
@@ -148,6 +195,31 @@ class Settings(BaseSettings):
             raise ConfigError("lease_running_extend_s must be >= 30")
         if self.dlq_max_deliveries < 1:
             raise ConfigError("dlq_max_deliveries must be >= 1")
+        # per_workflow sessions are one session (and one workspace) per
+        # workflow. If more than one executor slot can run the same workflow at
+        # once, every slot must see the same checkout; on non-shared storage the
+        # second slot would get a different (empty) workspace for the same
+        # session, so refuse to boot instead of corrupting the workflow.
+        if (self.workflow_session_mode == "per_workflow"
+                and self.executor_capacity > 1
+                and not self.shared_storage()):
+            raise ConfigError(
+                "workflow_session_mode=per_workflow with "
+                f"executor_capacity={self.executor_capacity} needs shared "
+                f"storage: CLAMS_WORK_ROOT ({self.work_root}) and "
+                "CLAMS_CLAUDIO_WORKSPACE_ROOT "
+                f"({self.claudio_workspace_root}) must name the same volume, "
+                "or set executor_capacity=1."
+            )
+
+    def shared_storage(self) -> bool:
+        """True when Clams' work root and the agent workspace root name the same
+        directory, i.e. one volume mounted into planner and executor
+        (docker-compose mounts both at /work). Different roots mean each slot
+        gets its own local storage.
+        """
+        return (Path(self.work_root).expanduser().resolve()
+                == Path(self.claudio_workspace_root).expanduser().resolve())
 
     def db_dir(self) -> Path:
         return Path(self.db_path).parent
