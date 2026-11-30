@@ -11,14 +11,6 @@ from typing import Optional
 from . import __version__
 from .config import ConfigError, Settings
 
-#: Project-memory decay rule applied by ``clams workflow memory --prune``:
-#: ``confidence *= 0.9`` for every whole 30 days a memory went untouched, and a
-#: memory whose decayed confidence falls below 0.2 is dropped. See
-#: ``docs/workflow-memory.md``.
-MEMORY_DECAY_FACTOR = 0.9
-MEMORY_DECAY_DAYS = 30
-MEMORY_DROP_BELOW = 0.2
-
 
 def _setup_logging(verbose: bool) -> None:
     logging.basicConfig(
@@ -54,32 +46,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     cmd.add_argument("kind", choices=["pause", "resume"])
     cmd.add_argument("--by", default="operator")
 
-    wf = sub.add_parser("workflow",
-                        help="inspect a workflow's context / prune project memory")
-    wsub = wf.add_subparsers(dest="workflow_cmd", required=True)
-
-    wctx = wsub.add_parser(
-        "context", help="context events, rendered capsule and usage rollup")
-    wctx.add_argument("workflow_id")
-    wctx.add_argument("--render", action="store_true",
-                      help="print the rendered capsule text (human output)")
-    wctx.add_argument("--json", action="store_true",
-                      help="machine-readable; identical to the API payload")
-    wctx.add_argument("--limit", type=int, default=200,
-                      help="max events per event table (default 200)")
-    wctx.add_argument("--db", default=None, help="override CLAMS_DB_PATH")
-
-    wmem = wsub.add_parser(
-        "memory", help="list or prune promoted project memories")
-    wmem.add_argument("project", help="project key, e.g. owner/repo")
-    mode = wmem.add_mutually_exclusive_group()
-    mode.add_argument("--list", action="store_true",
-                      help="show memories with their decayed confidence (default)")
-    mode.add_argument("--prune", action="store_true",
-                      help="apply the decay and drop what falls below 0.2")
-    wmem.add_argument("--json", action="store_true", help="machine-readable")
-    wmem.add_argument("--db", default=None, help="override CLAMS_DB_PATH")
-
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
     settings = Settings()
@@ -101,16 +67,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                         since_hours=args.since_hours)
     if args.cmd == "command":
         return _command(settings, args.kind, args.by)
-    if args.cmd == "workflow":
-        if getattr(args, "db", None):
-            settings = settings.model_copy(update={"db_path": args.db})
-        if args.workflow_cmd == "context":
-            return _workflow_context(settings, args.workflow_id,
-                                     render=args.render, as_json=args.json,
-                                     limit=args.limit)
-        if args.workflow_cmd == "memory":
-            return _workflow_memory(settings, args.project,
-                                    prune=args.prune, as_json=args.json)
     if args.cmd == "planner":
         return _planner(settings)
     if args.cmd == "executor":
@@ -379,203 +335,6 @@ def _monitor(settings, as_json: bool = False, since_hours: int = 24) -> int:
         for e in out["stall_evidence"]:
             print(f"   {e['task_id'][:8]} a{e['attempt']} @ {e['updated_at']}")
     return 0
-
-
-def _workflow_context(settings, workflow_id: str, *, render: bool = False,
-                      as_json: bool = False, limit: int = 200) -> int:
-    """``clams workflow context <id>`` — same payload as the HTTP endpoint.
-
-    The JSON is emitted by the shared builder (``clams.api.context_api``) so the
-    CLI and ``GET /api/v1/workflows/{id}/context`` cannot drift. ``--render``
-    only affects the human-readable form: the JSON always carries the capsule,
-    exactly like the endpoint does.
-    """
-    from .api.context_api import context_payload
-    from .db import connect
-    conn = connect(settings.db_path, read_only=True)
-    try:
-        payload = context_payload(conn, settings, workflow_id, render=True,
-                                  limit=limit)
-    finally:
-        conn.close()
-    if payload is None:
-        print(f"workflow {workflow_id} not found", file=sys.stderr)
-        return 1
-    if as_json:
-        print(json.dumps(payload, sort_keys=True))
-        return 0
-
-    usage = payload["context_usage"]
-    per_wf = usage["per_workflow"]
-    session = payload["session"]
-    print(f"workflow {workflow_id} [{payload['status']}]")
-    print(f"  session     {session['session_ref']} "
-          f"(gen {session['session_gen']}, {session['session_mode']}, "
-          f"{session['rolled_overs']} rollover(s))")
-    print(f"  events      {usage['event_counts']['total']} "
-          f"({usage['event_counts'].get('context_events', 0)} runtime / "
-          f"{usage['event_counts'].get('context_events_v2', 0)} durable)")
-    print(f"  tokens      in {per_wf['input_tokens']} / out "
-          f"{per_wf['output_tokens']} / cached {per_wf['cached_tokens']}")
-    print(f"  cold starts {usage['cold_start_count']}, session reuse rate "
-          f"{usage['session_reuse_rate']:.0%}")
-    for task_id, roll in usage["per_task"].items():
-        print(f"   task {task_id}: in {roll['input_tokens']} / out "
-              f"{roll['output_tokens']} / cached {roll['cached_tokens']} "
-              f"({roll['cold_starts']} cold, reuse "
-              f"{roll['session_reuse_rate']:.0%})")
-    capsule = payload.get("capsule") or {}
-    if render:
-        print("--- rendered capsule "
-              f"({capsule.get('tokens', 0)}/{capsule.get('budget_tokens', 0)} "
-              "tokens) ---")
-        print(capsule.get("text", ""))
-        if capsule.get("truncated"):
-            print(f"[{capsule.get('dropped_entries', 0)} entries truncated]")
-    else:
-        print(f"  capsule     {capsule.get('tokens', 0)} tokens "
-              f"(--render to print)")
-    return 0
-
-
-def _utc_epoch(ts: str) -> float:
-    """Parse a SQLite ``CURRENT_TIMESTAMP`` (UTC) into a UTC epoch seconds."""
-    import calendar
-    import time
-    return float(calendar.timegm(time.strptime(str(ts), "%Y-%m-%d %H:%M:%S")))
-
-
-def _memory_decay(confidence: float, untouched_since: str,
-                  now: float) -> tuple[float, int, float]:
-    """``(decayed_confidence, periods_applied, days_untouched)``.
-
-    ``confidence *= 0.9`` for every *whole* 30 days the memory has gone
-    untouched; a memory whose decayed confidence falls below 0.2 is dropped by
-    ``--prune``.
-    """
-    try:
-        epoch = _utc_epoch(untouched_since)
-    except (TypeError, ValueError):
-        epoch = now
-    days = max(0.0, (now - epoch) / 86400.0)
-    periods = int(days // MEMORY_DECAY_DAYS)
-    return float(confidence) * (MEMORY_DECAY_FACTOR ** periods), periods, days
-
-
-def _ensure_memory_schema(conn) -> None:
-    """Add the decay bookkeeping the promotion path needs.
-
-    ``project_memories`` comes from migration 018 and has no confidence column;
-    migrations are out of scope here, so the columns are added idempotently on
-    first use (the same pattern ``context.sessions`` uses).
-    """
-    cols = {r["name"] for r in conn.execute(
-        "PRAGMA table_info(project_memories)").fetchall()}
-    if not cols:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS project_memories ("
-            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "  project_key TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,"
-            "  value TEXT NOT NULL, tokens INTEGER NOT NULL DEFAULT 0,"
-            "  workflow_id TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,"
-            "  updated_at TEXT DEFAULT CURRENT_TIMESTAMP,"
-            "  UNIQUE (project_key, kind, key))")
-        cols = {r["name"] for r in conn.execute(
-            "PRAGMA table_info(project_memories)").fetchall()}
-    if "confidence" not in cols:
-        conn.execute("ALTER TABLE project_memories ADD COLUMN "
-                     "confidence REAL NOT NULL DEFAULT 1.0")
-    if "last_decay" not in cols:
-        conn.execute("ALTER TABLE project_memories ADD COLUMN last_decay TEXT")
-
-
-def _workflow_memory(settings, project: str, *, prune: bool = False,
-                     as_json: bool = False) -> int:
-    """``clams workflow memory <project> [--list|--prune]``.
-
-    ``--list`` is read-only and reports what the decay *would* do. ``--prune``
-    applies it: the decayed confidence is written back, the decay clock
-    (``last_decay``) is advanced by exactly the whole periods consumed (so a
-    second prune on the same day is a no-op), and rows that fall below 0.2 are
-    deleted.
-    """
-    import time
-    from .db import connect
-    from .db.conn import utcnow_s
-    conn = connect(settings.db_path)
-    try:
-        _ensure_memory_schema(conn)
-        now = time.time()
-        rows = conn.execute(
-            "SELECT * FROM project_memories WHERE project_key=? ORDER BY key",
-            (project,)).fetchall()
-        entries, dropped, kept = [], [], []
-        for r in rows:
-            keys = r.keys()
-            confidence = float(r["confidence"]
-                               if "confidence" in keys and r["confidence"]
-                               is not None else 1.0)
-            clock = ((r["last_decay"] if "last_decay" in keys else None)
-                     or r["updated_at"] or utcnow_s())
-            decayed, periods, days = _memory_decay(confidence, clock, now)
-            entry = {"id": r["id"], "kind": r["kind"], "key": r["key"],
-                     "value": r["value"], "tokens": int(r["tokens"] or 0),
-                     "workflow_id": r["workflow_id"],
-                     "confidence": round(confidence, 6),
-                     "decayed_confidence": round(decayed, 6),
-                     "days_untouched": round(days, 2),
-                     "periods_applied": periods,
-                     "dropped": decayed < MEMORY_DROP_BELOW}
-            entries.append(entry)
-            if prune:
-                if decayed < MEMORY_DROP_BELOW:
-                    conn.execute("DELETE FROM project_memories WHERE id=?",
-                                 (r["id"],))
-                    dropped.append(entry)
-                else:
-                    advanced = utcnow_s() if periods == 0 else _shift(clock, periods)
-                    conn.execute(
-                        "UPDATE project_memories SET confidence=?, last_decay=?"
-                        " WHERE id=?", (decayed, advanced, r["id"]))
-                    entry["confidence"] = entry["decayed_confidence"]
-                    kept.append(entry)
-        payload = {
-            "project": project,
-            "pruned": bool(prune),
-            "decay_rule": {"factor": MEMORY_DECAY_FACTOR,
-                           "every_days": MEMORY_DECAY_DAYS,
-                           "drop_below": MEMORY_DROP_BELOW},
-            "count": len(entries),
-            "memories": entries,
-            "kept": [e["key"] for e in kept],
-            "dropped": [e["key"] for e in dropped],
-        }
-    finally:
-        conn.close()
-
-    if as_json:
-        print(json.dumps(payload, sort_keys=True))
-        return 0
-    rule = payload["decay_rule"]
-    verb = "pruned" if prune else "decay preview (use --prune to apply)"
-    print(f"project memory {project}: {payload['count']} memories, "
-          f"{len(payload['dropped'])} dropped — {verb}")
-    print(f"  rule: confidence *= {rule['factor']} per {rule['every_days']}d "
-          f"untouched, drop below {rule['drop_below']}")
-    for e in entries:
-        flag = " DROP" if e["dropped"] else ""
-        print(f"   [{e['kind']}] {e['key']}: {e['confidence']:.3f} -> "
-              f"{e['decayed_confidence']:.3f} "
-              f"({e['days_untouched']:.0f}d, x{e['periods_applied']}){flag}")
-    return 0
-
-
-def _shift(clock: str, periods: int) -> str:
-    """Advance a ``CURRENT_TIMESTAMP``-shaped clock by ``periods`` whole windows."""
-    import time
-    return time.strftime("%Y-%m-%d %H:%M:%S",
-                         time.gmtime(_utc_epoch(clock)
-                                     + periods * MEMORY_DECAY_DAYS * 86400))
 
 
 def _command(settings, kind: str, by: str) -> int:
