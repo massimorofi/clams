@@ -8,6 +8,7 @@ tests/integration/test_runner_workflow_session.py).
 """
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -16,10 +17,31 @@ import pytest
 from clams.executor.evidence import EvidenceGate
 from clams.executor.worktree import WorktreeManager
 
+# Hermetic git: never depend on an ambient global/system gitconfig, nor on git's
+# auto-detected committer identity (there is none in a bare container, where
+# `git commit` would fail while passing on a developer machine).
+GIT_IDENTITY = {
+    "GIT_AUTHOR_NAME": "clams-test",
+    "GIT_AUTHOR_EMAIL": "clams-test@invalid",
+    "GIT_COMMITTER_NAME": "clams-test",
+    "GIT_COMMITTER_EMAIL": "clams-test@invalid",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_SYSTEM": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
 
 def _git(*args, cwd: Path) -> str:
+    env = {**os.environ, **GIT_IDENTITY}
     return subprocess.run(["git", *args], cwd=str(cwd), check=True,
-                          capture_output=True, text=True).stdout.strip()
+                          capture_output=True, text=True, env=env).stdout.strip()
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_clams(monkeypatch):
+    """`Settings` reads CLAMS_* from the process env; a runner host may set them."""
+    for key in [k for k in os.environ if k.startswith("CLAMS_")]:
+        monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture()

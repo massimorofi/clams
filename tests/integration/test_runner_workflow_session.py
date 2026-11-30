@@ -14,6 +14,7 @@ ContextService. Proves:
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import subprocess
 from dataclasses import dataclass
@@ -29,21 +30,42 @@ from clams.claudio_client import ChatResponse, SessionNotFound
 from clams.executor.runner import ExecutorRunner
 from clams.executor.worktree import WorktreeManager
 
+# Hermetic git: never depend on an ambient global/system gitconfig, nor on git's
+# auto-detected committer identity (there is none in a bare container, where
+# `git commit` would fail while passing on a developer machine).
+GIT_IDENTITY = {
+    "GIT_AUTHOR_NAME": "clams-test",
+    "GIT_AUTHOR_EMAIL": "clams-test@invalid",
+    "GIT_COMMITTER_NAME": "clams-test",
+    "GIT_COMMITTER_EMAIL": "clams-test@invalid",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_SYSTEM": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_clams(monkeypatch):
+    """`Settings` reads CLAMS_* from the process env; a runner host may set them."""
+    for key in [k for k in os.environ if k.startswith("CLAMS_")]:
+        monkeypatch.delenv(key, raising=False)
+
 
 # --------------------------------------------------------------------- fixtures
 def _git(*args, cwd: Path) -> str:
+    env = {**os.environ, **GIT_IDENTITY}
     return subprocess.run(["git", *args], cwd=str(cwd), check=True,
-                          capture_output=True, text=True).stdout.strip()
+                          capture_output=True, text=True, env=env).stdout.strip()
 
 
 @pytest.fixture()
 def remote(tmp_path):
     r = tmp_path / "remote.git"
     seed = tmp_path / "seed"
-    subprocess.run(["git", "init", "--bare", str(r)], check=True,
-                   capture_output=True)
-    subprocess.run(["git", "init", "-b", "main", str(seed)], check=True,
-                   capture_output=True)
+    # -b main on the bare repo too: its HEAD must point at the branch the seed
+    # pushes, or a clone that does not pass --branch checks out nothing.
+    _git("init", "--bare", "-b", "main", str(r), cwd=tmp_path)
+    _git("init", "-b", "main", str(seed), cwd=tmp_path)
     _git("config", "user.email", "t@t", cwd=seed)
     _git("config", "user.name", "t", cwd=seed)
     (seed / "hello.txt").write_text("hi\n")
@@ -183,6 +205,10 @@ class FakeClaudio:
 def commit_file(name: str) -> Callable[[Path], None]:
     def _act(ws: Path) -> None:
         (ws / name).write_text(f"# {name}\n")
+        # the executor workspace is a fresh clone with no committer identity of
+        # its own; never rely on the host's global gitconfig being present
+        _git("config", "user.email", "clams-test@invalid", cwd=ws)
+        _git("config", "user.name", "clams-test", cwd=ws)
         _git("add", ".", cwd=ws)
         _git("commit", "-m", name, cwd=ws)
     return _act
@@ -193,9 +219,14 @@ def nothing(ws: Path) -> None:
 
 
 def _settings(tmp_path, mode="per_workflow"):
+    # work_root and claudio_workspace_root are pinned to the same directory and
+    # capacity to 1 so the per_workflow shared-storage validator can never fire
+    # from an inherited setting; the fake client means no Claudio URL is used.
     return Settings(_env_file=None, heartbeat_interval_s=1,
                     executor_alive_interval_s=0,
                     work_root=str(tmp_path / "work"),
+                    claudio_workspace_root=str(tmp_path / "work"),
+                    executor_capacity=1,
                     db_path=str(tmp_path / "c.db"),
                     workflow_session_mode=mode)
 
