@@ -136,8 +136,34 @@ def strand_dependents(conn, workflow_id: str) -> list[str]:
     return blocked
 
 
+#: Workflow states that end the workflow's life.
+TERMINAL_WORKFLOW = ("done", "failed", "blocked", "cancelled")
+
+
 def review_workflow(conn, workflow_id: str, settings,
                     *, gh_enabled: bool = False) -> None:
+    """Review a workflow, then analyse it once if it just became terminal.
+
+    The self-improvement analysis is the only thing added here: it fires on the
+    non-terminal -> terminal transition and on nothing else, so a workflow is
+    analysed exactly once however many times the review path runs over it (the
+    core review below also returns early for an already-terminal workflow). It
+    is gated by ``improvements_analysis_enabled`` and never raises.
+    """
+    before = repo_workflows.get_workflow(conn, workflow_id)
+    was_terminal = before is not None and before["status"] in TERMINAL_WORKFLOW
+    _review_workflow(conn, workflow_id, settings, gh_enabled=gh_enabled)
+    if was_terminal:
+        return
+    after = repo_workflows.get_workflow(conn, workflow_id)
+    if after is None or after["status"] not in TERMINAL_WORKFLOW:
+        return
+    from ..improvements.analyzer import analyze_on_terminal
+    analyze_on_terminal(conn, workflow_id, settings)
+
+
+def _review_workflow(conn, workflow_id: str, settings,
+                     *, gh_enabled: bool = False) -> None:
     """When all tasks terminal: done / replan (<=max) / blocked + alert (§6).
 
     Public: called from event application, the lease reaper, command handling
