@@ -308,3 +308,84 @@ def test_docs_document_the_feature():
     for needle in ("CLAMS_WORKFLOW_SESSION_MODE", "per_task", "per_workflow",
                    "context/reset", "workflow memory", "0.9", "0.2"):
         assert needle in text, needle
+
+
+# ------------------------------------------- reset must not touch event rows
+def _row_snapshot(conn, table, wf):
+    """Every column of every row of `table` for `wf`, order-stable.
+
+    A count only proves nothing was deleted; this proves nothing was rewritten
+    either, which is the second half of "without deleting or mutating any
+    context_events row".
+    """
+    return [dict(r) for r in conn.execute(
+        f"SELECT * FROM {table} WHERE workflow_id=? ORDER BY seq", (wf,))]
+
+
+def test_reset_leaves_event_rows_byte_identical(client):
+    c, conn, _ = client
+    wf, _, _ = _seed(conn)
+    conn.commit()
+    before = {t: _row_snapshot(conn, t, wf)
+              for t in ("context_events", "context_events_v2")}
+
+    for _ in range(3):
+        r = c.post(f"/api/v1/workflows/{wf}/context/reset",
+                   json={"reason": "operator reset"})
+        assert r.status_code == 200, r.text
+        conn.commit()
+        assert r.json()["context_events_unchanged"] is True
+        for t, rows in before.items():
+            assert _row_snapshot(conn, t, wf) == rows, t
+
+    # the rollup still reads the same log after three roll-overs
+    after = c.get(f"/api/v1/workflows/{wf}/context").json()
+    assert after["context_usage"]["event_counts"]["total"] == 7
+    assert after["context_usage"]["session_gen"] >= 3
+
+
+# ------------------------------------- the CLI must be the package, not the
+# ------------------------------------- shadowed legacy single module
+def test_cli_entry_point_resolves_to_the_package():
+    """`clams = "clams.cli:main"` has to land on ``src/clams/cli/``.
+
+    The legacy ``src/clams/cli.py`` module still sits next to the package and
+    Python prefers the package, but that ordering is the only thing keeping the
+    ``workflow`` subcommands reachable. If it ever flips (a packaging change, an
+    install that ships the module only), argparse answers ``workflow context``
+    with a bare "invalid choice" and the feature looks broken with no error to
+    grep. This pins the invariant.
+    """
+    import clams.cli as cli_pkg
+    from clams.cli._cli import main as pkg_main
+
+    pkg_dir = Path(cli_pkg.__file__).parent
+    assert pkg_dir.name == "cli"
+    assert (pkg_dir / "_cli.py").exists()
+    assert cli_pkg.main is pkg_main
+    # the decay rule the docs promise is importable from the package root
+    assert (cli_pkg.MEMORY_DECAY_FACTOR, cli_pkg.MEMORY_DECAY_DAYS,
+            cli_pkg.MEMORY_DROP_BELOW) == (0.9, 30, 0.2)
+
+
+def test_cli_help_exposes_the_workflow_subcommands(capsys):
+    from clams.cli import main
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["workflow", "--help"])
+    assert excinfo.value.code == 0
+    text = capsys.readouterr().out
+    assert "context" in text and "memory" in text
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["workflow", "context", "--help"])
+    assert excinfo.value.code == 0
+    ctx_help = capsys.readouterr().out
+    assert "--json" in ctx_help and "--render" in ctx_help
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["workflow", "memory", "--help"])
+    assert excinfo.value.code == 0
+    mem_help = capsys.readouterr().out
+    assert "--json" in mem_help
+    assert "--list" in mem_help and "--prune" in mem_help
