@@ -13,7 +13,8 @@ One test per rule:
    link in ``README.md`` / ``docs/index.md`` / ``docs/*.md`` resolves to a file
    that exists in the tree.
 4. ``test_backticked_repo_paths_exist``     - every backticked repo path in
-   ``README.md`` / ``docs/*.md`` exists in the tree.
+   ``README.md`` / ``docs/*.md`` exists in the tree or is gitignored runtime
+   state.
 5. ``test_every_doc_is_indexed``            - every ``docs/*.md`` file is linked
    from ``docs/index.md``.
 6. ``test_documentation_corpus_is_discovered`` - guard so 1-5 cannot pass
@@ -32,6 +33,10 @@ Scope notes (deliberate, so the checks stay free of false positives):
   ``config/agents/<agent>/``) out of scope.
 * Fenced code blocks are ignored for rules 3 and 4 - they are examples, not
   documentation references.
+* Rule 4 also skips paths that git ignores: generated agent configs under
+  ``config/agents/generated/`` and user-local settings such as
+  ``config/admin.toml`` exist in a deployment, not in the tree, so citing
+  them is documentation, not a dangling reference.
 """
 
 from __future__ import annotations
@@ -159,6 +164,36 @@ def _backticked_paths(path: Path) -> list[tuple[int, str]]:
     return found
 
 
+def _git_ignored(tokens: set[str]) -> set[str]:
+    """The subset of repo-relative paths that .gitignore excludes.
+
+    Probes each token both bare and with a trailing slash, because a
+    directory pattern (``some/dir/``) only matches the slashed form when
+    the path does not exist on disk.
+    """
+    if not tokens:
+        return set()
+    probes = sorted(tokens | {t + "/" for t in tokens})
+    try:
+        proc = subprocess.run(
+            ["git", "check-ignore", "--stdin", "-z"],
+            cwd=str(ROOT),
+            input="\0".join(probes).encode("utf-8"),
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):  # pragma: no cover - no git
+        return set()
+    if proc.returncode not in (0, 1):  # 0 = some match, 1 = none match
+        return set()
+    matched = {
+        p.rstrip("/")
+        for p in proc.stdout.decode("utf-8", "surrogateescape").split("\0")
+        if p
+    }
+    return tokens & matched
+
+
 def _tracked_text_files() -> list[Path]:
     """Every tracked (or, without git, every non-ignored) text file."""
     paths: list[Path] = []
@@ -253,12 +288,21 @@ def test_relative_markdown_links_resolve() -> None:
 
 
 def test_backticked_repo_paths_exist() -> None:
-    """Every backticked repo path in the docs points at something real."""
+    """Every backticked repo path in the docs points at something real.
+
+    Gitignored paths (runtime state such as generated agent configs or
+    user-local settings files) are exempt: they exist in a deployment,
+    not in the tree.
+    """
     files = _markdown_files()
     assert files, "no markdown files discovered to check"
+    per_file = {path: _backticked_paths(path) for path in files}
+    ignored = _git_ignored({t for hits in per_file.values() for _, t in hits})
     missing: list[str] = []
-    for path in files:
-        for lineno, token in _backticked_paths(path):
+    for path, hits in per_file.items():
+        for lineno, token in hits:
+            if token in ignored:
+                continue
             if not (ROOT / token).exists():
                 missing.append(f"{_rel(path)}:{lineno}: `{token}`")
     assert not missing, (

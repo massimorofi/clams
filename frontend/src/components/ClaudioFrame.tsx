@@ -142,7 +142,7 @@ export function ClaudioFrameView() {
                 </h3>
                 <p className="text-sm text-slate-500 dark:text-slate-400">
                   <code>claudio_ui_url</code> is empty, so there is nothing to embed. Set it in the
-                  Clams backend environment (see <code>doc/deployment.md</code>) and reload.
+                  Clams backend environment (see <code>docs/deployment.md</code>) and reload.
                 </p>
               </div>
             </div>
