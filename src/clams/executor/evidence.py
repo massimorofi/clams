@@ -24,15 +24,34 @@ class EvidenceGate:
         self.command_timeout_s = command_timeout_s
 
     def run(self, worktree: Path, brief: dict[str, Any],
-            base_ref: str, scope_base: Optional[str] = None) -> dict[str, Any]:
-        """`base_ref` anchors "did this branch do any work" (>=1 commit).
+            base_ref: str, scope_base: Optional[str] = None,
+            checkpoint_sha: Optional[str] = None,
+            decision_event: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """`checkpoint_sha` anchors "did this task do any work" (>=1 commit).
+
+        The baseline used to be `base_ref` — the workflow's starting commit — so
+        in per_workflow mode task 3 was measured against the state before task 1
+        and credited (or charged) for work its predecessors had already landed.
+        The workflow checkpoint is the state the context says we are on, so the
+        diff is taken from there and it moves forward only when a gate passes
+        (the runner owns that advance). `base_ref` remains the fallback for a
+        workflow with no checkpoint yet.
+
         `scope_base` anchors "what may this task touch" and is the ref the
         worktree was SEEDED from. They differ on retry work reuse: attempt N
         starts from attempt N-1's branch, so charging a task every file its
         predecessors committed makes the scope check unsatisfiable — the
         violations are already on the branch it was handed and no agent edit
-        can remove them (claudio#133 T5: 172 of 176 files)."""
-        scope_base = scope_base or base_ref
+        can remove them (claudio#133 T5: 172 of 176 files).
+
+        `decision_event`: a task that legitimately changes nothing (a verification
+        or audit step) can never satisfy ">=1 commit". A zero diff is accepted
+        only when the caller supplies the decision event that records *why* no
+        change was needed — an empty diff with no decision behind it stays a fail,
+        so a session that silently did nothing cannot pass the gate.
+        """
+        baseline = checkpoint_sha or base_ref
+        scope_base = scope_base or baseline
         checks: list[dict[str, Any]] = []
         passed = True
 
@@ -69,13 +88,24 @@ class EvidenceGate:
             checks.append(entry)
             passed = passed and entry["ok"]
 
-        # 2. >= 1 commit on branch
+        # 2. >= 1 commit since the checkpoint (zero diff needs a decision)
         try:
-            ahead = self.wt.commits_ahead(worktree, base_ref)
+            ahead = self.wt.commits_ahead(worktree, baseline)
             ok = ahead >= 1
-            checks.append({"check": "commits", "count": ahead, "ok": ok,
-                           **({} if ok else {"detail": "no commit on branch"})})
-            passed = passed and ok
+            entry: dict[str, Any] = {"check": "commits", "count": ahead,
+                                     "ok": ok or bool(decision_event),
+                                     "baseline": baseline,
+                                     "baseline_kind": ("checkpoint_sha"
+                                                       if checkpoint_sha
+                                                       else "base_ref")}
+            if not ok and decision_event:
+                entry["zero_diff"] = True
+                entry["decision"] = str(
+                    (decision_event or {}).get("detail", ""))[:300]
+            elif not ok:
+                entry["detail"] = "no commit on branch"
+            checks.append(entry)
+            passed = passed and entry["ok"]
         except Exception as exc:  # noqa: BLE001
             checks.append({"check": "commits", "ok": False,
                            "detail": f"unparseable: {exc}"})

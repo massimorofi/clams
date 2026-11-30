@@ -14,11 +14,15 @@ import re
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Optional
 
 from .. import contracts, prompts
 from ..bus import Bus, Delivered
-from ..claudio_client import ClaudioClient, ClaudioError, ClaudioUnavailable
+from ..claudio_client import (ChatResponse, ClaudioClient, ClaudioError,
+                              ClaudioUnavailable, SessionNotFound)
+from ..context.sessions import EXECUTOR_SCOPE
+from ..context.workspace import WorkflowLock
 from .evidence import EvidenceGate
 from .worktree import WorktreeManager
 
@@ -27,6 +31,15 @@ log = logging.getLogger("clams.executor")
 NEEDS_INPUT_RE = re.compile(
     r"^NEEDS_INPUT:\s*(?P<q>.+?)(?:\nOPTIONS:\s*(?P<opts>.+))?\s*$",
     re.MULTILINE)
+
+#: An agent that correctly concluded "nothing to change" says so with this line;
+#: it is the decision event the evidence gate requires for a zero-diff pass.
+DECISION_RE = re.compile(r"^DECISION:\s*(?P<d>.+?)\s*$", re.MULTILINE)
+
+
+def _utcnow() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def prompt_vars(brief: contracts.Brief) -> dict:
@@ -53,15 +66,37 @@ def prompt_vars(brief: contracts.Brief) -> dict:
         "run": "; ".join(brief.run),
         "max_turns": brief.max_turns,
         "answer_block": answer_block,
+        "context_block": context_block(brief),
     }
+
+
+def context_block(brief: contracts.Brief) -> str:
+    """The rendered workflow capsule, formatted for prompt injection.
+
+    Empty string when the planner shipped no capsule (per_task mode, or a
+    workflow with no context yet), so a prompt that does not want it is
+    byte-identical to the historical one.
+    """
+    capsule = (getattr(brief, "context_capsule", None) or "").strip()
+    if not capsule:
+        return ""
+    return ("WORKFLOW CONTEXT (already-established state from earlier tasks of "
+            "this session — do not redo it):\n" + capsule + "\n")
 
 
 def build_prompt(brief: contracts.Brief) -> str:
     # the planner may ship an operator-edited template on the brief; the
     # built-in default reproduces the historical prompt byte-for-byte
     template = brief.prompt_template or prompts.PROMPTS["executor_task"].default
-    return prompts.render_template(template, "executor_task",
+    text = prompts.render_template(template, "executor_task",
                                    **prompt_vars(brief))
+    # The built-in template has no {context_block} placeholder (an operator
+    # template may add one), so the capsule is appended here — appending is the
+    # only way it reaches the agent without editing every stored template.
+    block = context_block(brief)
+    if block and block.strip() not in text:
+        text = f"{text}\n\n{block}"
+    return text
 
 
 def detect_needs_input(text: str) -> Optional[tuple[str, list[str]]]:
@@ -74,7 +109,8 @@ def detect_needs_input(text: str) -> Optional[tuple[str, list[str]]]:
 
 class ExecutorRunner:
     def __init__(self, settings, bus: Bus, claudio: ClaudioClient,
-                 wt: WorktreeManager, *, version: str = "2.0.0"):
+                 wt: WorktreeManager, *, version: str = "2.0.0",
+                 context=None, usage_sink=None):
         self.s = settings
         self.bus = bus
         self.claudio = claudio
@@ -83,6 +119,17 @@ class ExecutorRunner:
         self.executor_id = settings.executor_id
         self._stop = threading.Event()
         self._last_reap = 0.0
+        # Optional ContextService-like collaborator (session_for /
+        # invalidate_session / capsule / checkpoint_sha / set_checkpoint). The
+        # runner stays bus-only by default; when a context is wired (per_workflow
+        # mode) it becomes the authority on the workflow's session and
+        # checkpoint instead of a per-task uuid4.
+        self.context = context
+        # Where one row per chat call goes: a sqlite3.Connection (upserts
+        # context_usage) or any object exposing record(**row).
+        self.usage_sink = usage_sink
+        #: every usage row this runner wrote, in call order (tests + forensics)
+        self.usage_rows: list[dict] = []
 
     # ------------------------------------------------------------------ setup
     def startup(self) -> None:
@@ -175,97 +222,403 @@ class ExecutorRunner:
                 log.exception("task %s: degraded result emit failed",
                               msg.task_id)
 
+    # ------------------------------------------------------- workflow context
+    @property
+    def _per_workflow(self) -> bool:
+        return str(getattr(self.s, "workflow_session_mode", "per_task")) \
+            == "per_workflow"
+
+    def _session_live(self, session_ref: str) -> bool:
+        """Is ``session_ref`` still resumable on the agent?"""
+        if not session_ref:
+            return False
+        probe = getattr(self.claudio, "session_exists", None)
+        if not callable(probe):
+            return True          # no probe available: let chat() be the judge
+        try:
+            return bool(probe(session_ref))
+        except Exception:  # noqa: BLE001 - a failing probe is not "dead"
+            return True
+
+    def _resolve_session(self, msg: contracts.TaskDispatch,
+                         per_wf: bool) -> tuple[str, int]:
+        """The session to run this task on, and its generation.
+
+        Order (the unconditional uuid4 mint is gone from here):
+          1. ``brief.session_ref`` when the agent says it is still live — this
+             is what makes a retry continue the same conversation;
+          2. the workflow's stored session (the context registry allocates it
+             once and hands the same ref to every later task of the workflow);
+          3. a freshly created ref, recorded on the registry when there is one.
+        """
+        brief = msg.brief
+        wf = msg.workflow_id
+        if brief.session_ref and self._session_live(brief.session_ref):
+            gen = int(brief.session_gen or 0) or 1
+            return brief.session_ref, gen
+        if self.context is not None:
+            try:
+                rec = self.context.session_record(
+                    wf, EXECUTOR_SCOPE, task_id=msg.task_id)
+                return rec.session_ref, int(rec.session_gen)
+            except Exception:  # noqa: BLE001 - fall through to a fresh mint
+                log.exception("task %s: context session lookup failed",
+                              msg.task_id)
+        # No registry and no live ref: mint one. Also the last resort after a
+        # SessionNotFound rollover (see _roll_session).
+        return str(uuid.uuid4()), max(1, int(brief.session_gen or 1))
+
+    def _roll_session(self, msg: contracts.TaskDispatch,
+                      per_wf: bool) -> tuple[str, int]:
+        """Replace a dead session and return the new ``(ref, gen)``.
+
+        The task is still doable — only the agent's memory of it is gone — so the
+        runner rolls the session and retries instead of failing the task.
+        """
+        if self.context is not None:
+            try:
+                rec = self.context.invalidate_session(
+                    msg.workflow_id, EXECUTOR_SCOPE, task_id=msg.task_id,
+                    reason="session_not_found")
+                return rec.session_ref, int(rec.session_gen)
+            except Exception:  # noqa: BLE001
+                log.exception("task %s: session rollover failed", msg.task_id)
+        return str(uuid.uuid4()), max(1, int(msg.brief.session_gen or 1)) + 1
+
+    def _checkpoint_sha(self, workflow_id: str,
+                        brief: contracts.Brief) -> str:
+        """The commit the workflow context is consistent with (may be empty)."""
+        if self.context is not None and workflow_id:
+            try:
+                sha = self.context.checkpoint_sha(workflow_id)
+                if sha:
+                    return str(sha)
+            except Exception:  # noqa: BLE001
+                log.exception("task: checkpoint_sha lookup failed")
+        return str(brief.checkpoint_sha or "")
+
+    def _advance_checkpoint(self, workflow_id: str, sha: str) -> str:
+        """Move the checkpoint forward after a gate pass; returns the new sha."""
+        if not sha:
+            return ""
+        if self.context is not None and workflow_id:
+            try:
+                self.context.set_checkpoint(workflow_id, sha,
+                                            reason="gate pass")
+            except Exception:  # noqa: BLE001
+                log.exception("task %s: checkpoint advance failed", workflow_id)
+        return sha
+
+    def _context_tokens(self, brief: contracts.Brief, workflow_id: str) -> int:
+        capsule = (brief.context_capsule or "")
+        if not capsule and self.context is not None and workflow_id:
+            try:
+                cached = self.context.cached_capsule(workflow_id)
+                capsule = (cached[0] or "") if cached else ""
+            except Exception:  # noqa: BLE001
+                capsule = ""
+        if not capsule:
+            return 0
+        try:
+            from ..context.capsule import count_tokens
+            return int(count_tokens(capsule))
+        except Exception:  # noqa: BLE001
+            return len(capsule) // 4
+
+    def _decision_event(self, msg: contracts.TaskDispatch,
+                        final: str) -> Optional[dict[str, Any]]:
+        """Why a task legitimately needed no file change, if there is one.
+
+        Sourced from the workflow's context events (a recorded ``decision``) and
+        otherwise from an explicit ``DECISION:`` line in the agent's answer. A
+        zero-diff task with no decision behind it stays a gate failure, so a
+        session that quietly did nothing cannot pass.
+        """
+        if self.context is not None and msg.workflow_id:
+            try:
+                for ev in self.context.events(msg.workflow_id, limit=200):
+                    if getattr(ev, "task_id", None) not in (None, msg.task_id):
+                        continue
+                    if str(getattr(ev, "kind", "")) == "decision":
+                        return {"kind": "decision",
+                                "task_id": msg.task_id,
+                                "detail": getattr(ev, "body", "")
+                                          or getattr(ev, "title", "")}
+            except Exception:  # noqa: BLE001
+                pass
+        m = DECISION_RE.search(final or "")
+        if not m:
+            return None
+        return {"kind": "decision", "task_id": msg.task_id,
+                "detail": m.group("d").strip()}
+
+    def _acquire_lock(self, workspace: Any, workflow_id: str):
+        """Exclusive lock on the workflow workspace (per_workflow mode).
+
+        Two tasks of one workflow sharing a session must not run in the same
+        directory at the same time; the lock is bounded, and a timeout is a
+        requeue (WorkspaceLockTimeout is a TimeoutError), never a task failure.
+
+        The lock file sits *beside* the shared worktree (``wf-<id>.clams.lock``
+        in the project directory) rather than inside it: a lock file in the
+        worktree would dirty the tree the clean-tree gate checks, and creating
+        the directory early would make ``git worktree add`` refuse it.
+        """
+        workspace = Path(workspace)
+        return WorkflowLock(workspace.parent,
+                            lock_filename=f"{workspace.name}.clams.lock",
+                            settings=self.s).acquire()
+
+    @staticmethod
+    def _release(lock) -> None:
+        if lock is None:
+            return
+        try:
+            lock.release()
+        except Exception:  # noqa: BLE001
+            pass
+
     def run_task(self, msg: contracts.TaskDispatch, d: Delivered) -> None:
         brief = msg.brief
-        session_ref = str(uuid.uuid4())
+        per_wf = self._per_workflow
+        wf = msg.workflow_id
+        wt_name = self.wt.workflow_name(wf) if per_wf else None
+        lock: Optional[Any] = None
         worktree: Optional[Any] = None
+        session_ref, session_gen = self._resolve_session(msg, per_wf)
+        checkpoint_before = self._checkpoint_sha(wf, brief)
+        context_tokens = self._context_tokens(brief, wf)
+        usage: dict[str, Any] = {}
         try:
+            if per_wf:
+                lock = self._acquire_lock(
+                    self.wt.worktree_path(brief.repo, msg.task_id,
+                                          msg.attempt, name=wt_name), wf)
             # retry work reuse: seed attempt N>1 from attempt N-1's branch so
             # correct work is kept and the agent fixes only what failed
             # (live finding, claudio#58 T2: a 90-min committed attempt was
             # redone from scratch because the retry started from base_ref)
-            base = self._retry_base(brief, msg.task_id, msg.attempt)
+            if per_wf:
+                # one workspace for the whole workflow: it is seeded once, from
+                # the checkpoint, and every later task re-opens the same tree
+                base = checkpoint_before or brief.base_ref
+            else:
+                base = self._retry_base(brief, msg.task_id, msg.attempt)
             worktree, branch = self.wt.add(brief.repo, msg.task_id,
-                                           msg.attempt, base)
+                                           msg.attempt, base,
+                                           name=wt_name, reuse=per_wf)
         except Exception as exc:  # noqa: BLE001
-            self._emit_result(msg, "failed", session_ref="", branch="",
+            self._release(lock)
+            self._emit_result(msg, "failed", session_ref=session_ref, branch="",
                               evidence={"reason": f"worktree: {exc}"},
                               log_tail=str(exc), error_code="infra:worktree")
             self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
             return
 
-        self._emit("task.started", msg, session_ref=session_ref,
-                   extra={"executor_id": self.executor_id})
-        hb = self._start_heartbeat(msg, session_ref)
         try:
-            # no duration timeout: a complex task runs as long as it keeps
-            # emitting heartbeats; the agent's own max_turns bounds the work.
-            # Death is detected planner-side (heartbeat silence), not here.
-            resp = self.claudio.chat(
-                build_prompt(brief), session_id=session_ref,
-                approval_mode="off", workspace_dir=str(worktree),
-                timeout=None)
-            final = resp.final_output
-        except ClaudioUnavailable as exc:      # subclass: must come first
-            self._stop_heartbeat(hb)
-            self._emit_result(msg, "failed", session_ref=session_ref,
-                              branch=str(worktree),
-                              evidence={"reason": f"claudio: {exc}"},
-                              log_tail=str(exc),
-                              error_code="claudio:unavailable")
-            self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
-            return
-        except ClaudioError as exc:
-            self._stop_heartbeat(hb)
-            code = ("claudio:auth" if getattr(exc, "status", 0) in (401, 403)
-                    else "claudio:error")
-            self._emit_result(msg, "failed", session_ref=session_ref,
-                              branch=str(worktree),
-                              evidence={"reason": f"claudio: {exc}"},
-                              log_tail=str(exc), error_code=code)
-            self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
-            return
-        self._stop_heartbeat(hb)
-
-        ni = detect_needs_input(final)
-        if ni:
-            question, options = ni
-            self._emit("task.question", msg, session_ref=session_ref,
-                       extra={"question": question, "options": options,
-                              "idempotency_key":
-                                  f"q:{msg.task_id}:{msg.attempt}"})
-            self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
-            self.wt.remove(brief.repo, msg.task_id, msg.attempt)
-            return
-
-        gate = EvidenceGate(self.wt)
-        # scope is measured from the seed ref (`base`), not the workflow base:
-        # on retry work reuse the branch already carries the previous attempt's
-        # files, and charging them to this attempt is unsatisfiable.
-        evidence = gate.run(worktree, brief.model_dump(), brief.base_ref,
-                            scope_base=base)
-        outcome = "success" if evidence["passed"] else "failed"
-        gate_code = "" if outcome == "success" else \
-            f"gate:{str(evidence.get('reason', ''))[:40]}"
-        commit_sha = ""
-        branch = self.wt.branch_name(msg.task_id, msg.attempt)
-        try:
-            commit_sha = self.wt.head_commit(worktree)
-        except Exception:  # noqa: BLE001
-            pass
-        if outcome == "success":
+            self._emit("task.started", msg, session_ref=session_ref,
+                       extra={"executor_id": self.executor_id,
+                              "session_gen": session_gen,
+                              "checkpoint_before": checkpoint_before,
+                              "checkpoint_after": checkpoint_before,
+                              "context_tokens": context_tokens})
+            hb = self._start_heartbeat(msg, session_ref)
+            cold_start = 0
             try:
-                self.wt.push(worktree, branch)
-            except Exception as exc:  # noqa: BLE001
-                evidence["push_error"] = str(exc)
-        self._emit_result(msg, outcome, session_ref=session_ref, branch=branch,
-                          commit_sha=commit_sha, evidence=evidence,
-                          changed_files=evidence.get("changed_files", []),
-                          log_tail=final[-2000:], error_code=gate_code)
-        self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
-        if outcome == "success":
-            self.wt.remove(brief.repo, msg.task_id, msg.attempt)
-        # failed worktree kept for keep_failed_worktree_hours
+                # no duration timeout: a complex task runs as long as it keeps
+                # emitting heartbeats; the agent's own max_turns bounds the work.
+                # Death is detected planner-side (heartbeat silence), not here.
+                try:
+                    resp = self._chat(msg, build_prompt(brief), session_ref,
+                                      session_gen, worktree, cold_start=0)
+                except SessionNotFound as exc:
+                    # The stored ref is dead (pruned, or lost when the agent
+                    # container was recreated). Roll the session and finish the
+                    # task on the new one: the work is still doable, only the
+                    # memory is gone — failing the task here burned an attempt
+                    # for nothing.
+                    log.info("task %s: session %s is gone (%s); rolling over",
+                             msg.task_id, session_ref, exc)
+                    session_ref, session_gen = self._roll_session(msg, per_wf)
+                    cold_start = 1
+                    resp = self._chat(msg, build_prompt(brief), session_ref,
+                                      session_gen, worktree, cold_start=1)
+                final = resp.final_output
+                usage = dict(resp.usage or {})
+            except ClaudioUnavailable as exc:      # subclass: must come first
+                self._stop_heartbeat(hb)
+                self._emit_result(msg, "failed", session_ref=session_ref,
+                                  branch=str(worktree),
+                                  evidence={"reason": f"claudio: {exc}"},
+                                  log_tail=str(exc),
+                                  error_code="claudio:unavailable")
+                self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
+                return
+            except ClaudioError as exc:
+                self._stop_heartbeat(hb)
+                code = ("claudio:auth" if getattr(exc, "status", 0) in (401, 403)
+                        else "claudio:error")
+                self._emit_result(msg, "failed", session_ref=session_ref,
+                                  branch=str(worktree),
+                                  evidence={"reason": f"claudio: {exc}"},
+                                  log_tail=str(exc), error_code=code)
+                self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
+                return
+            self._stop_heartbeat(hb)
+
+            ni = detect_needs_input(final)
+            if ni:
+                question, options = ni
+                self._emit("task.question", msg, session_ref=session_ref,
+                           extra={"question": question, "options": options,
+                                  "idempotency_key":
+                                      f"q:{msg.task_id}:{msg.attempt}"})
+                self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
+                if not per_wf:
+                    self.wt.remove(brief.repo, msg.task_id, msg.attempt)
+                return
+
+            gate = EvidenceGate(self.wt)
+            # scope is measured from the seed ref (`base`), not the workflow
+            # base: on retry work reuse the branch already carries the previous
+            # attempt's files, and charging them to this attempt is
+            # unsatisfiable.
+            evidence = gate.run(worktree, brief.model_dump(), brief.base_ref,
+                                scope_base=base,
+                                checkpoint_sha=checkpoint_before or None,
+                                decision_event=self._decision_event(msg, final))
+            outcome = "success" if evidence["passed"] else "failed"
+            gate_code = "" if outcome == "success" else \
+                f"gate:{str(evidence.get('reason', ''))[:40]}"
+            commit_sha = ""
+            try:
+                commit_sha = self.wt.head_commit(worktree)
+            except Exception:  # noqa: BLE001
+                pass
+            checkpoint_after = checkpoint_before
+            if outcome == "success" and commit_sha \
+                    and commit_sha != checkpoint_before:
+                # the checkpoint moves only on a gate pass: a failed attempt's
+                # commit is not a state the next task should be told is "here"
+                checkpoint_after = self._advance_checkpoint(wf, commit_sha)
+            if outcome == "success":
+                try:
+                    self.wt.push(worktree, branch)
+                except Exception as exc:  # noqa: BLE001
+                    evidence["push_error"] = str(exc)
+            self._emit_result(msg, outcome, session_ref=session_ref,
+                              branch=branch,
+                              commit_sha=commit_sha, evidence=evidence,
+                              changed_files=evidence.get("changed_files", []),
+                              log_tail=final[-2000:], error_code=gate_code,
+                              session_gen=session_gen,
+                              checkpoint_before=checkpoint_before,
+                              checkpoint_after=checkpoint_after,
+                              context_tokens=context_tokens, usage=usage,
+                              cold_start=cold_start)
+            self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
+            if outcome == "success" and not per_wf:
+                self.wt.remove(brief.repo, msg.task_id, msg.attempt)
+            # failed worktree kept for keep_failed_worktree_hours; a
+            # per_workflow workspace is shared and is never removed here
+        finally:
+            self._release(lock)
+
+    # -------------------------------------------------------------------- chat
+    def _chat(self, msg: contracts.TaskDispatch, prompt: str, session_ref: str,
+              session_gen: int, worktree: Any, *,
+              cold_start: int = 0) -> ChatResponse:
+        """One chat call, with its usage recorded.
+
+        Every call writes a context_usage row -- including the ones that raise --
+        so the count of rows tracks the count of calls and a failed call is
+        visible in the budget rather than invisible.
+        """
+        try:
+            resp = self.claudio.chat(prompt, session_id=session_ref,
+                                     approval_mode="off",
+                                     workspace_dir=str(worktree),
+                                     timeout=None)
+        except BaseException:
+            self._record_usage(msg, session_ref=session_ref,
+                               session_gen=session_gen, resp=None,
+                               cold_start=cold_start)
+            raise
+        self._record_usage(msg, session_ref=session_ref, session_gen=session_gen,
+                           resp=resp, cold_start=cold_start)
+        return resp
+
+    def _record_usage(self, msg: contracts.TaskDispatch, *, session_ref: str,
+                      session_gen: int, resp: Optional[ChatResponse],
+                      cold_start: int) -> dict[str, Any]:
+        """Accumulate one chat call into ``context_usage`` for the workflow."""
+        row: dict[str, Any] = {
+            "workflow_id": msg.workflow_id,
+            "task_id": msg.task_id,
+            "session_ref": session_ref,
+            "session_gen": int(session_gen or 0),
+            "input_tokens": int(getattr(resp, "input_tokens", 0) or 0),
+            "output_tokens": int(getattr(resp, "output_tokens", 0) or 0),
+            "context_tokens": int(getattr(resp, "total_tokens", 0) or 0),
+            "peak_wire_bytes": int(getattr(resp, "wire_bytes", 0) or 0),
+            "cold_start": int(cold_start),
+        }
+        self.usage_rows.append(row)
+        sink = self.usage_sink
+        if sink is None:
+            return row
+        record = getattr(sink, "record", None)
+        if callable(record):
+            record(**row)
+            return row
+        if hasattr(sink, "execute"):
+            self._record_usage_sql(sink, row)
+        return row
+
+    @staticmethod
+    def _record_usage_sql(conn, row: dict[str, Any]) -> None:
+        """Upsert one call into the per-workflow ``context_usage`` rollup.
+
+        The table is keyed by workflow_id (migration 018), so "a row per chat
+        call" is expressed as an upsert that counts the calls in ``events``.
+        ``cold_start`` is written when the column exists and skipped when it
+        does not: adding the column is a migration, which this change must not
+        touch, so the rollup degrades to ignoring the flag rather than failing
+        the task.
+        """
+        cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(context_usage)").fetchall()}
+        if not cols:
+            return
+        has_cold = "cold_start" in cols
+        sets = ["session_ref=excluded.session_ref",
+                "session_gen=excluded.session_gen",
+                "events=context_usage.events+1",
+                "input_tokens=context_usage.input_tokens+excluded.input_tokens",
+                "output_tokens=context_usage.output_tokens+excluded.output_tokens",
+                "context_tokens=excluded.context_tokens",
+                "peak_wire_bytes=MAX(context_usage.peak_wire_bytes,"
+                " excluded.peak_wire_bytes)",
+                "updated_at=excluded.updated_at"]
+        if has_cold:
+            sets.append("cold_start=context_usage.cold_start+excluded.cold_start")
+        # ``events`` is seeded at 1 on insert: the column default is 0, so an
+        # insert that omits it leaves the first call uncounted and every
+        # workflow under-reports its chat calls by exactly one.
+        names = ["workflow_id", "session_ref", "session_gen", "events",
+                 "input_tokens", "output_tokens", "context_tokens",
+                 "peak_wire_bytes", "updated_at"] \
+            + (["cold_start"] if has_cold else [])
+        values = [row["workflow_id"], row["session_ref"], row["session_gen"], 1,
+                  row["input_tokens"], row["output_tokens"],
+                  row["context_tokens"], row["peak_wire_bytes"],
+                  _utcnow()] + ([row["cold_start"]] if has_cold else [])
+        conn.execute(
+            f"INSERT INTO context_usage ({', '.join(names)}) "
+            f"VALUES ({', '.join('?' for _ in names)}) "
+            f"ON CONFLICT(workflow_id) DO UPDATE SET {', '.join(sets)}",
+            values)
+        conn.commit()
 
     # ----------------------------------------------------------------- events
     def _emit(self, mtype: str, msg: contracts.TaskDispatch, *,
@@ -311,14 +664,26 @@ class ExecutorRunner:
     def _emit_result(self, msg: contracts.TaskDispatch, outcome: str, *,
                      session_ref: str, branch: str, evidence: dict,
                      commit_sha: str = "", changed_files: Optional[list] = None,
-                     log_tail: str = "", error_code: str = "") -> None:
+                     log_tail: str = "", error_code: str = "",
+                     session_gen: int = 0, checkpoint_before: str = "",
+                     checkpoint_after: str = "", context_tokens: int = 0,
+                     usage: Optional[dict] = None,
+                     cold_start: int = 0) -> None:
         # live finding (claudio#133): a whole-suite pytest gate produced
         # evidence far over the 16 KiB contract cap; dump_message raised and
         # the unhandled error killed the runner mid-task -> autoclaim re-run
         # -> crash loop that burned the same attempt for hours. Trim
         # progressively instead of ever dying.
         base = {"outcome": outcome, "commit_sha": commit_sha, "branch": branch,
-                "error_code": error_code}
+                "error_code": error_code,
+                # context/usage accounting: which session ran, which checkpoint
+                # it started and ended on, and what the chat call cost
+                "session_gen": int(session_gen or 0),
+                "checkpoint_before": checkpoint_before,
+                "checkpoint_after": checkpoint_after,
+                "context_tokens": int(context_tokens or 0),
+                "usage": dict(usage or {}),
+                "cold_start": int(cold_start or 0)}
         # Even the last-resort payload has to name the culprit: stage 3 used to
         # keep only `reason`, so "run: empty output" arrived with every check
         # discarded and no way to tell WHICH command failed (claudio#133).
