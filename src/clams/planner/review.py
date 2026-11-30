@@ -45,7 +45,8 @@ def _apply(conn, msg, settings, *, gh_enabled: bool) -> str:
             repo_alerts.raise_alert(
                 conn, "workflow", "error",
                 f"workflow {msg.workflow_id}: could not merge into "
-                f"{msg.base_ref}: {msg.detail[:200]}")
+                f"{msg.base_ref}: {msg.detail[:600]} — resolve the conflict, "
+                f"then run: clams workflow integrate {msg.workflow_id}")
             repo_events.append_event(
                 conn, "workflow", msg.workflow_id, "error",
                 f"merge into {msg.base_ref} failed")
@@ -188,7 +189,7 @@ def review_workflow(conn, workflow_id: str, settings,
         repo_workflows.set_status(conn, workflow_id, "done")
         repo_events.append_event(conn, "workflow", workflow_id, "info", "done")
         if getattr(settings, "merge_to_base_on_done", False):
-            _enqueue_integration(conn, workflow_id, wf, settings)
+            enqueue_integration(conn, workflow_id, wf, settings)
         if gh_enabled:
             _project_done(conn, workflow_id, settings)
             from ..github import projection
@@ -283,7 +284,8 @@ def _wf_repo(conn, wf) -> str:
     return p["repo"] if p else ""
 
 
-def _enqueue_integration(conn, workflow_id: str, wf, settings) -> None:
+def enqueue_integration(conn, workflow_id: str, wf, settings,
+                         *, key_suffix: str = "") -> None:
     """Ask the executor to merge the workflow's integration ref onto the base
     branch.
 
@@ -291,6 +293,10 @@ def _enqueue_integration(conn, workflow_id: str, wf, settings) -> None:
     volume, no credentials), so only the executor-runner can do it. Enqueued in
     the same transaction that set 'done', so the outbox keeps its usual
     at-most-once delivery via the idempotency key.
+
+    ``key_suffix`` exists for the operator re-trigger (the ``integrate``
+    command): the automatic key is spent once sent, so a manual retry needs a
+    distinct one — the caller passes something unique (the command id).
     """
     repo = _wf_repo(conn, wf)
     if not repo:
@@ -312,4 +318,4 @@ def _enqueue_integration(conn, workflow_id: str, wf, settings) -> None:
         conn, "bus_publish",
         {"stream": settings.stream_tasks,
          "msg": json.loads(contracts.dump_message(msg))},
-        idempotency_key=f"integrate:{workflow_id}")
+        idempotency_key=f"integrate:{workflow_id}{key_suffix}")

@@ -69,3 +69,27 @@ def test_healthcheck_planner_ok_after_heartbeat(env):
     repo_runtime.heartbeat(conn)
     conn.close()
     assert main(["healthcheck", "planner"]) == 0
+
+
+def test_workflow_integrate_cli(env, capsys):
+    """`clams workflow integrate <id>` queues an integrate command for a done
+    workflow; unknown or non-done workflows are refused before any write."""
+    main(["migrate"])
+    from clams.config import Settings
+    from clams.db import connect, repo_commands, repo_projects, repo_workflows
+    conn = connect(Settings(_env_file=None).db_path)
+    pid = repo_projects.upsert_project(conn, "o/r")
+    wf = repo_workflows.create_workflow(conn, pid, "adhoc", "goal")
+
+    assert main(["workflow", "integrate", "nope"]) == 1
+    assert main(["workflow", "integrate", wf]) == 1      # not done yet
+    assert len(repo_commands.fetch_new(conn)) == 0       # refused, no write
+
+    repo_workflows.set_status(conn, wf, "done")
+    assert main(["workflow", "integrate", wf, "--by", "ops"]) == 0
+    rows = repo_commands.fetch_new(conn)
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "integrate"
+    assert rows[0]["target"] == wf
+    assert rows[0]["issued_by"] == "ops"
+    conn.close()

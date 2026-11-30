@@ -230,7 +230,7 @@ class ExecutorRunner:
         except Exception as exc:  # noqa: BLE001
             log.warning("workflow %s: merge into %s failed: %s",
                         msg.workflow_id, msg.base_ref, exc)
-            ok, detail = False, str(exc)[:300]
+            ok, detail = False, str(exc)[:600]
         if ok and getattr(self.s, "cleanup_merged_branches", False):
             # The workflow landed on the base branch; its pushed task
             # branches are now merged litter (their commits and shas live

@@ -34,8 +34,6 @@ def _migration_ledger(conn: sqlite3.Connection) -> list[str]:
 # (a) the kind is known to the repository layer
 def test_recover_is_a_known_command_kind() -> None:
     assert NEW_KIND in repo_commands.COMMAND_KINDS
-    # last entry, matching the order of the SQL CHECK list in migration 016
-    assert repo_commands.COMMAND_KINDS[-1] == NEW_KIND
 
 
 # (b) insert_command accepts it and the row reads back with kind='recover'

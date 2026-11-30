@@ -160,6 +160,9 @@ def _apply(conn, row, *, adhoc_handler=None, gh_client=None,
     if kind == "recover":
         return _recover(conn, target, issuer, gh_client=gh_client)
 
+    if kind == "integrate":
+        return _integrate(conn, target, issuer, row["command_id"])
+
     if kind == "dispose_handoff":
         return _dispose_handoff(conn, payload, issuer, target)
 
@@ -322,6 +325,37 @@ def _recover(conn, target: Optional[str], issuer: str,
         "outbox_rows": outbox_rows,
         "noop": bool(plan["noop"]),
     }
+
+
+def _integrate(conn, target: Optional[str], issuer: str,
+               command_id: int) -> dict[str, Any]:
+    """Re-ask the executor to merge a done workflow onto its base branch.
+
+    The automatic integration on 'done' is best-effort by design: a conflict
+    with a main that moved under the workflow is acked, alerted and never
+    retried — so after a human resolves the drift there was no way to make
+    Clams land the work short of doing the merge by hand. This command is
+    that way: it enqueues the same ``WorkflowIntegrate`` request the done
+    path enqueues, keyed on this command's id because the automatic
+    idempotency key was spent when the first request was sent.
+
+    Only 'done' workflows qualify: the integration ref holds the workflow's
+    gate-passed work, and merging a non-finished workflow onto the base
+    branch is a human call that belongs in git, not in a control command.
+    """
+    from ..config import get_settings
+    from .review import enqueue_integration
+
+    wf = repo_workflows.get_workflow(conn, target or "")
+    if wf is None:
+        raise ValueError(f"unknown workflow {target}")
+    if wf["status"] != "done":
+        raise ValueError(f"workflow {target} is {wf['status']}, not done")
+    enqueue_integration(conn, wf["workflow_id"], wf, get_settings(),
+                        key_suffix=f":manual:{command_id}")
+    repo_events.append_event(conn, "workflow", wf["workflow_id"], "info",
+                             f"integration re-requested by {issuer}")
+    return {"workflow": wf["workflow_id"], "enqueued": True}
 
 
 def _github_event(conn, payload: dict) -> dict:

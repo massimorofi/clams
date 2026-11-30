@@ -44,14 +44,37 @@ def trust_env(base: Optional[dict[str, str]] = None) -> dict[str, str]:
     return env
 
 
+def _cmd_label(args: list[str]) -> str:
+    """Short ``git <subcommand> <arg>`` label for error messages.
+
+    Skips git's global ``-c key=value`` config pairs: the integration merges
+    run as ``git -c user.name=clams-integrator -c user.email=... merge ...``,
+    and the old first-three-args spelling made every one of them read
+    ``git -c user.name=clams-integrator...`` — which command failed was
+    invisible in the alert.
+    """
+    out = [args[0]]
+    i = 1
+    while i + 1 < len(args) and args[i] == "-c":
+        i += 2
+    out.extend(args[i:i + 2])
+    return " ".join(out)
+
+
 def _run(args: list[str], cwd: Optional[Path] = None,
          timeout: Optional[int] = None) -> str:
     proc = subprocess.run(args, cwd=str(cwd) if cwd else None,
                           capture_output=True, text=True, timeout=timeout,
                           env=trust_env())
     if proc.returncode != 0:
-        raise GitError(f"git {' '.join(args[:3])}... failed {proc.returncode}: "
-                       f"{proc.stderr[:400]}")
+        # git merge reports conflicts on *stdout* ("CONFLICT (content):
+        # Merge conflict in <file>") and leaves stderr empty — an
+        # stderr-only message made the integration alert read
+        # "failed 1: " with no reason at all. Include both streams.
+        detail = " | ".join(p for p in (proc.stderr.strip(),
+                                        proc.stdout.strip()) if p)
+        raise GitError(f"{_cmd_label(args)} failed {proc.returncode}: "
+                       f"{detail[:600]}")
     return proc.stdout
 
 

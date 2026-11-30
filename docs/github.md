@@ -287,6 +287,18 @@ Why the cleanup matters operationally:
   under review keeps its branch, and a failed attempt's worktree is kept for
   `keep_failed_worktree_hours` (24) so an operator can inspect it.
 
+How the workflow's work itself lands on the base branch: when the workflow
+reaches `done`, the planner enqueues a `WorkflowIntegrate` request
+(`enqueue_integration` in `src/clams/planner/review.py`) and the executor
+merges the workflow's integration ref into `origin/<base_ref>` and pushes it
+(`merge_to_base` in `src/clams/executor/worktree.py`), then deletes the
+fully-merged task branches. That request is **best-effort**: a conflict with a
+base branch that moved under the workflow is reported back as an alert naming
+the conflicting files and is never retried. Once a human has resolved the
+drift, an operator re-triggers the same request with
+`clams workflow integrate <workflow_id>` (or the `integrate` control command
+via the API).
+
 **A green GitHub check is never Clams gate evidence.** Success is decided
 executor-side by the deterministic evidence gate (see
 [deployment.md §4](deployment.md#4-task-state-machine)); CI status is at most

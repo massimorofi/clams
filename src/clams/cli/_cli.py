@@ -61,7 +61,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     cmd.add_argument("--by", default="operator")
 
     wf = sub.add_parser("workflow",
-                        help="inspect a workflow's context / prune project memory")
+                        help="inspect a workflow's context / re-trigger its "
+                             "merge / prune project memory")
     wsub = wf.add_subparsers(dest="workflow_cmd", required=True)
 
     wctx = wsub.add_parser(
@@ -74,6 +75,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     wctx.add_argument("--limit", type=int, default=200,
                       help="max events per event table (default 200)")
     wctx.add_argument("--db", default=None, help="override CLAMS_DB_PATH")
+
+    wint = wsub.add_parser(
+        "integrate", help="re-ask the executor to merge a done workflow's "
+                          "work onto its base branch (recovery after the "
+                          "automatic merge failed, e.g. on a conflict)")
+    wint.add_argument("workflow_id")
+    wint.add_argument("--by", default="operator",
+                      help="identity recorded on the command (default: operator)")
+    wint.add_argument("--db", default=None, help="override CLAMS_DB_PATH")
 
     wmem = wsub.add_parser(
         "memory", help="list or prune promoted project memories")
@@ -221,6 +231,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             return _workflow_context(settings, args.workflow_id,
                                      render=args.render, as_json=args.json,
                                      limit=args.limit)
+        if args.workflow_cmd == "integrate":
+            return _workflow_integrate(settings, args.workflow_id,
+                                       by=args.by)
         if args.workflow_cmd == "memory":
             return _workflow_memory(settings, args.project,
                                     prune=args.prune, as_json=args.json)
@@ -697,6 +710,37 @@ def _command(settings, kind: str, by: str) -> int:
     cid = repo_commands.insert_command(conn, kind, {}, by)
     conn.close()
     print(f"command {kind} queued as #{cid}")
+    return 0
+
+
+def _workflow_integrate(settings, workflow_id: str, *, by: str) -> int:
+    """``clams workflow integrate <id>`` — re-request a done workflow's merge
+    onto the base branch.
+
+    The automatic integration on 'done' is best-effort: a conflict with a
+    main that moved under the workflow is alerted once and never retried.
+    After a human resolves the drift, this queues the ``integrate`` control
+    command; the planner drains it and asks the executor to merge again
+    (same request, same event/alert path as the automatic one).
+    """
+    from ..db import connect, repo_commands, repo_workflows
+    conn = connect(settings.db_path)
+    try:
+        wf = repo_workflows.get_workflow(conn, workflow_id)
+        if wf is None:
+            print(f"workflow {workflow_id} not found", file=sys.stderr)
+            return 1
+        if wf["status"] != "done":
+            print(f"workflow {workflow_id} is {wf['status']}, not done; "
+                  f"only a finished workflow's merge can be re-triggered",
+                  file=sys.stderr)
+            return 1
+        cid = repo_commands.insert_command(conn, "integrate", {}, by,
+                                           target=workflow_id)
+    finally:
+        conn.close()
+    print(f"integrate command queued as #{cid}; the planner will ask the "
+          f"executor to merge workflow {workflow_id} onto its base branch")
     return 0
 
 

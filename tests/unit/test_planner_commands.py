@@ -375,3 +375,47 @@ def test_cancel_task_purge_is_idempotent_on_redelivery(db):
     purges = [r for r in db.execute(
         "SELECT idempotency_key FROM outbox WHERE kind='bus_purge'").fetchall()]
     assert len(purges) == 1  # deduped by idempotency key
+
+
+# ------------------------------------------------------------------ integrate
+# The auto-merge on 'done' is best-effort (acked, alerted, never retried), so
+# the integrate command is the operator's recovery path after a conflict.
+
+def test_integrate_command_requeues_the_merge(db):
+    import json as _json
+    wf, _ = _wf_with_task(db, status="done")
+    cid = repo_commands.insert_command(db, "integrate", {}, "op", target=wf)
+    assert _drain(db) == 1
+    assert repo_commands.get(db, cid)["status"] == "applied"
+    row = db.execute("SELECT * FROM outbox WHERE kind='bus_publish'").fetchone()
+    assert row is not None
+    # fresh key: the automatic 'integrate:<wf>' key was spent on the first send
+    assert row["idempotency_key"] == f"integrate:{wf}:manual:{cid}"
+    msg = _json.loads(row["payload"])["msg"]
+    assert msg["type"] == "workflow.integrate"
+    assert msg["workflow_id"] == wf
+    assert msg["integration_branch"] == f"clams/wf/{wf}"
+    assert msg["base_ref"] == "main"
+
+
+def test_integrate_command_twice_gets_fresh_keys(db):
+    wf, _ = _wf_with_task(db, status="done")
+    c1 = repo_commands.insert_command(db, "integrate", {}, "op", target=wf)
+    c2 = repo_commands.insert_command(db, "integrate", {}, "op", target=wf)
+    assert _drain(db) == 2
+    keys = {r["idempotency_key"] for r in
+            db.execute("SELECT idempotency_key FROM outbox").fetchall()}
+    assert {f"integrate:{wf}:manual:{c1}",
+            f"integrate:{wf}:manual:{c2}"} <= keys
+
+
+def test_integrate_command_rejects_non_done_and_unknown(db):
+    wf, _ = _wf_with_task(db, status="running")
+    cid = repo_commands.insert_command(db, "integrate", {}, "op", target=wf)
+    cid2 = repo_commands.insert_command(db, "integrate", {}, "op",
+                                        target="nope")
+    _drain(db)
+    assert repo_commands.get(db, cid)["status"] == "rejected"
+    assert repo_commands.get(db, cid2)["status"] == "rejected"
+    # nothing was enqueued for the rejected commands
+    assert db.execute("SELECT COUNT(*) n FROM outbox").fetchone()["n"] == 0

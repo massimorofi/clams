@@ -184,9 +184,16 @@ def test_merge_to_base_conflict_leaves_remote_untouched(git_repo, tmp_path):
     _git("push", "origin", "main", cwd=other)
     before = _remote_main(wt, remote)
 
-    with pytest.raises(GitError):
+    with pytest.raises(GitError) as ei:
         wt.merge_to_base("o/r", "clams/wf/w1", "main")
 
     assert _remote_main(wt, remote) == before
     # the temporary worktree is gone even on the failure path
     assert not (wt.work_root / "o-r" / "integrate-base").exists()
+    # diagnosability: git prints conflicts on stdout, so the error the alert
+    # carries must name the conflicting file and the real subcommand — the
+    # old stderr-only message read "git -c user.name=... failed 1: " with
+    # nothing useful in it (live finding, workflow #193).
+    msg = str(ei.value)
+    assert "shared.txt" in msg
+    assert "git merge" in msg
