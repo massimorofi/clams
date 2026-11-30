@@ -21,12 +21,13 @@ log = logging.getLogger("clams.outbox")
 class OutboxRelay:
     def __init__(self, bus, gh_client: Optional[Any] = None, *,
                  backoff_base_s: int = 2, max_attempts: int = 5,
-                 on_subissue_created=None):
+                 on_subissue_created=None, on_issue_created=None):
         self.bus = bus
         self.gh = gh_client
         self.backoff_base_s = backoff_base_s
         self.max_attempts = max_attempts
         self.on_subissue_created = on_subissue_created
+        self.on_issue_created = on_issue_created
 
     def relay_once(self, conn, batch: int = 20) -> dict[str, int]:
         """Deliver due rows. Returns counts {sent, failed, dead}."""
@@ -87,6 +88,22 @@ class OutboxRelay:
             gh.set_labels(payload["repo"], payload["issue"],
                           payload["labels"],
                           idempotency_key=payload.get("idempotency_key", ""))
+        elif kind == "gh_issue":
+            created = gh.create_issue(payload["repo"], payload["title"],
+                                      payload.get("body", ""),
+                                      payload.get("labels", [])) or {}
+            number = created.get("number")
+            url = (created.get("html_url")
+                   or f"https://github.com/{payload['repo']}/issues/{number}")
+            proposal_id = payload.get("proposal_id")
+            if proposal_id is not None and conn is not None:
+                # Record the issue on the proposal. mark_filed only flips an
+                # 'accepted' row, so an at-least-once redelivery is a no-op.
+                if self.on_issue_created:
+                    self.on_issue_created(conn, proposal_id, url)
+                else:
+                    from .db import repo_improvements
+                    repo_improvements.mark_filed(conn, proposal_id, url)
         elif kind == "gh_board_move":
             gh.move_card(payload.get("project_node_id"), payload["issue"],
                          payload["option_name"],

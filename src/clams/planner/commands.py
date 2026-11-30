@@ -142,6 +142,10 @@ def _apply(conn, row, *, adhoc_handler=None, gh_client=None,
     if kind == "apply_plan":
         return _apply_plan(conn, payload, issuer, target)
 
+    if kind == "file_improvements":
+        from .improvements_command import file_improvements
+        return file_improvements(conn, payload, issuer)
+
     raise ValueError(f"unhandled command kind {kind}")
 
 
