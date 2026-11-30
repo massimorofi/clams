@@ -29,6 +29,7 @@ from ..db.conn import db_integrity_ok
 from ..github.webhooks import (DEFAULT_MAX_BODY_BYTES, WebhookError,
                                process_webhook_body)
 from .auth import check_auth
+from .context_api import context_payload, reset_session
 from .sse import event_stream
 
 API_PREFIX = "/api/v1"
@@ -89,6 +90,18 @@ class OpsRunBody(BaseModel):
     target: Optional[str] = None
 
 
+class ContextResetBody(BaseModel):
+    """Optional body of ``POST /workflows/{id}/context/reset``.
+
+    ``scope`` targets one session scope (``planner``, ``task:<id>``); the
+    default is the workflow-level session. ``all_scopes`` rolls every scope the
+    workflow has allocated.
+    """
+    reason: str = "api_reset"
+    scope: Optional[str] = None
+    all_scopes: bool = False
+
+
 def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
                claudio_e: Optional[ClaudioClient] = None) -> FastAPI:
     app = FastAPI(title="Clams v2", version="2.0.0", docs_url=None,
@@ -107,6 +120,21 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
 
     def writer_dep() -> Iterator[sqlite3.Connection]:
         # the API's ONLY write target: commands
+        conn = connect(settings.db_path, check_same_thread=False)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def context_writer_dep() -> Iterator[sqlite3.Connection]:
+        """Second write target: session bookkeeping only.
+
+        ``POST /workflows/{id}/context/reset`` needs to move ``session_gen`` /
+        ``session_ref`` (``context_sessions`` + the ``workflows`` tier-2 cache).
+        It is a separate dependency so the "commands is the only write path"
+        invariant stays greppable, and the reset path is still forbidden from
+        touching ``context_events`` (see ``context_api.reset_session``).
+        """
         conn = connect(settings.db_path, check_same_thread=False)
         try:
             yield conn
@@ -478,6 +506,36 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
             return ops_runner.run_operation(body.operation_id, body.target)
         except ops_runner.OperationNotAllowed as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
+
+    # ------------------------------------------------------- workflow context
+    @app.get(f"{API_PREFIX}/workflows/{{workflow_id}}/context")
+    def workflow_context(workflow_id: str, render: bool = True,
+                         limit: int = 200,
+                         ro: sqlite3.Connection = Depends(ro_dep)):
+        """The workflow's context events, the rendered capsule and the
+        ``context_usage`` rollup. Read-only: nothing here writes."""
+        payload = context_payload(ro, settings, workflow_id,
+                                   render=render, limit=limit)
+        if payload is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return payload
+
+    @app.post(f"{API_PREFIX}/workflows/{{workflow_id}}/context/reset")
+    def workflow_context_reset(
+            workflow_id: str, body: Optional[ContextResetBody] = None,
+            writer: sqlite3.Connection = Depends(context_writer_dep)):
+        """Roll the workflow's session over (``session_gen`` +1 per scope).
+
+        Append-only is a hard rule: no ``context_events`` row is inserted,
+        updated or deleted here.
+        """
+        body = body or ContextResetBody()
+        result = reset_session(writer, settings, workflow_id,
+                               reason=body.reason, scope=body.scope,
+                               all_scopes=body.all_scopes)
+        if result is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return result
 
     # --------------------------------------------------------------- SSE
     @app.get(f"{API_PREFIX}/events")

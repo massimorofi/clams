@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import uuid
 from typing import Any, Optional
 
 from .. import contracts, prompts
@@ -15,7 +16,7 @@ from ..claudio_client import ClaudioUnavailable
 from ..contracts import Plan, PlanTask, PlanValidationError, validate_plan
 from ..config import MAX_PLAN_TASKS
 from ..db import (repo_alerts, repo_events, repo_tasks, repo_workflows)
-from ..db.conn import immediate, iso_to_epoch
+from ..db.conn import immediate, iso_to_epoch, utcnow_s
 from . import reconcile
 
 log = logging.getLogger("clams.plan")
@@ -119,6 +120,50 @@ def _prior_task_line(t) -> str:
             + (f": {detail}" if detail else ""))
 
 
+def planner_session(conn, workflow_id: str) -> str:
+    """The workflow's planning session, minted once and reused across replans.
+
+    A replan is a continuation of the same design conversation, not a new one:
+    the planner keeps the engine's memory of what it already planned and why.
+    The ref is stored on the workflow row so a restart finds the same session.
+    """
+    wf = repo_workflows.get_workflow(conn, workflow_id)
+    current = ""
+    if wf is not None:
+        try:
+            if "session_ref" in wf.keys():
+                current = str(wf["session_ref"] or "")
+        except AttributeError:  # pragma: no cover - plain dict in tests
+            current = str(getattr(wf, "session_ref", "") or "")
+    if current:
+        return current
+    sid = str(uuid.uuid4())
+    with immediate(conn):
+        conn.execute(
+            "UPDATE workflows SET session_ref=?, updated_at=?"
+            " WHERE workflow_id=?", (sid, utcnow_s(), workflow_id))
+    return sid
+
+
+def _planner_context(conn, workflow_id: str, prior, settings) -> str:
+    """Replan context: the workflow capsule, with the text summary as fallback.
+
+    The capsule is the same rolling summary the executor gets, so the planner is
+    not handed a second, differently-worded account of the same history. The
+    per-task text summary is only used while no capsule exists yet.
+    """
+    if not prior:
+        return ""
+    from ..commands import context_capsule_for
+    capsule = context_capsule_for(conn, workflow_id,
+                                  max_chars=getattr(
+                                      settings, "context_max_wire_bytes", 6144))
+    if capsule.strip():
+        return f"\n\n## Workflow context\n{capsule}\n"
+    lines = [_prior_task_line(t) for t in prior]
+    return prompts.render(conn, "plan_replan", prior="\n".join(lines))
+
+
 def plan_workflow(conn, claudio_p, settings, workflow_id: str,
                   repo: str, base_ref: str = "main") -> str:
     """Plan one workflow. Returns new workflow status.
@@ -129,14 +174,15 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
     if wf is None:
         raise ValueError(f"unknown workflow {workflow_id}")
     goal = wf["goal"]
+    session_id = planner_session(conn, workflow_id)
+    # the objective is recorded as an event so the capsule carries the goal the
+    # plan was measured against, not just its outcomes
+    repo_events.append_event(conn, "workflow", workflow_id, "info",
+                             f"objective: {goal[:200]}")
     # replan context: the prior task set is superseded by the new plan (§8:
     # the planner receives goal + prior results so it does not redo successes)
     prior = repo_tasks.list_tasks(conn, workflow_id)
-    prior_ctx = ""
-    if prior:
-        lines = [_prior_task_line(t) for t in prior]
-        prior_ctx = prompts.render(conn, "plan_replan",
-                                   prior="\n".join(lines))
+    prior_ctx = _planner_context(conn, workflow_id, prior, settings)
     max_tasks = min(settings.max_plan_tasks, MAX_PLAN_TASKS)
     base_prompt = (prompts.render(conn, "plan",
                                   max_tasks=max_tasks,
@@ -150,8 +196,8 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
         try:
             # no timeout: planning is agentic work too; the stall
             # probe alerts if it wedges
-            reply = claudio_p.chat(prompt, approval_mode="off",
-                                   timeout=None)
+            reply = claudio_p.chat(prompt, session_id=session_id,
+                                   approval_mode="off", timeout=None)
             raw = extract_json(reply.final_output)
             plan = Plan.model_validate(raw)
             validate_plan(plan, max_tasks=max_tasks)
@@ -220,6 +266,11 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
         reconcile.apply_replanned_plan(conn, workflow_id, planned)
         repo_workflows.set_plan(conn, workflow_id,
                                 plan.model_dump(), status="running")
+        # the plan itself is an event, so the next replan's capsule can say what
+        # was committed last time, not only how each task ended
+        repo_events.append_event(
+            conn, "workflow", workflow_id, "info",
+            "plan: " + "; ".join(pt.title[:60] for pt in plan.tasks)[:400])
         # a successful plan resolves any earlier deferral/block alert on this
         # probe, so the alert reflects the *current* planning state
         repo_alerts.clear_alert(conn, "plan")

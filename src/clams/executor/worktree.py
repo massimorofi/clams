@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from ..context.workspace import WORKSPACE_PREFIX
+
 log = logging.getLogger("clams.worktree")
 
 
@@ -116,11 +118,28 @@ class WorktreeManager:
             log.warning("fetch failed for %s: %s", repo, exc)
 
     # --------------------------------------------------------------- worktree
-    def worktree_path(self, repo: str, task_id: str, attempt: int) -> Path:
-        return self.work_root / _slug(repo) / f"{task_id}-a{attempt}"
+    @staticmethod
+    def workflow_name(workflow_id: str) -> str:
+        """The per_workflow workspace/branch stem: ``wf-<workflow_id>``.
 
-    def branch_name(self, task_id: str, attempt: int) -> str:
-        return f"clams/{task_id}-a{attempt}"
+        One workflow owns one directory and one branch for its whole life, so
+        every task of the workflow lands in the tree its session is already
+        bound to. Mirrors ``clams.context.workspace.WORKSPACE_PREFIX``.
+        """
+        return f"{WORKSPACE_PREFIX}{workflow_id}"
+
+    def worktree_path(self, repo: str, task_id: str, attempt: int,
+                      name: Optional[str] = None) -> Path:
+        """``<work_root>/<repo>/<name or task_id-a{attempt}>``.
+
+        ``name`` is the per_workflow override (``wf-<workflow_id>``); left unset
+        it keeps the historical per-task layout.
+        """
+        return self.work_root / _slug(repo) / (name or f"{task_id}-a{attempt}")
+
+    def branch_name(self, task_id: str, attempt: int,
+                    name: Optional[str] = None) -> str:
+        return f"clams/{name or f'{task_id}-a{attempt}'}"
 
     def _prune_worktrees(self, clone: Path) -> None:
         """Deregister worktrees whose directory is gone.
@@ -137,12 +156,26 @@ class WorktreeManager:
             pass
 
     def add(self, repo: str, task_id: str, attempt: int,
-            base_ref: str) -> tuple[Path, str]:
+            base_ref: str, name: Optional[str] = None,
+            reuse: bool = False) -> tuple[Path, str]:
+        """Create (or re-open) a worktree.
+
+        ``reuse`` is the per_workflow behaviour: the workflow's tree already
+        exists from an earlier task, and tearing it down would throw away the
+        commits the shared session just made. When the tree is present it is
+        returned untouched; only a first-time workspace is branched off
+        ``base_ref`` (which is the workflow checkpoint when one is known).
+        """
         clone = self.ensure_clone(repo, base_ref)
-        path = self.worktree_path(repo, task_id, attempt)
-        branch = self.branch_name(task_id, attempt)
-        if path.exists():
-            self.remove(repo, task_id, attempt)
+        path = self.worktree_path(repo, task_id, attempt, name=name)
+        branch = self.branch_name(task_id, attempt, name=name)
+        if (path / ".git").exists():
+            if reuse:
+                self._scrub_remote(path)
+                self._chown(clone)
+                self._chown(path)
+                return path, branch
+            self.remove(repo, task_id, attempt, name=name)
         # a stale branch from a previous crashed/reaped attempt? reset it.
         # prune first: branch -D refuses a branch still registered as checked
         # out in a worktree dir that no longer exists.
@@ -160,8 +193,9 @@ class WorktreeManager:
         self._chown(path)
         return path, branch
 
-    def remove(self, repo: str, task_id: str, attempt: int) -> None:
-        path = self.worktree_path(repo, task_id, attempt)
+    def remove(self, repo: str, task_id: str, attempt: int,
+               name: Optional[str] = None) -> None:
+        path = self.worktree_path(repo, task_id, attempt, name=name)
         clone = self.repo_dir(repo)
         if path.exists():
             try:

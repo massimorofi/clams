@@ -43,6 +43,36 @@ class ChatResponse:
     final_output: str
     usage: dict[str, Any] = field(default_factory=dict)
 
+    # --- token accounting -------------------------------------------------
+    # The agent reports usage as {"input_tokens", "output_tokens", ...} (some
+    # backends nest under "prompt_tokens"/"completion_tokens"). The runner used
+    # to drop this dict on the floor, so nothing in Clams knew what a session
+    # cost. These accessors give one place that tolerates both spellings.
+    def _u(self, *names: str) -> int:
+        for n in names:
+            v = self.usage.get(n)
+            if isinstance(v, (int, float)):
+                return int(v)
+        return 0
+
+    @property
+    def input_tokens(self) -> int:
+        return self._u("input_tokens", "prompt_tokens")
+
+    @property
+    def output_tokens(self) -> int:
+        return self._u("output_tokens", "completion_tokens")
+
+    @property
+    def total_tokens(self) -> int:
+        total = self._u("total_tokens")
+        return total or (self.input_tokens + self.output_tokens)
+
+    @property
+    def wire_bytes(self) -> int:
+        v = self.usage.get("wire_bytes")
+        return int(v) if isinstance(v, (int, float)) else 0
+
 
 _UNSET = object()   # distinguishes "caller passed nothing" from explicit None
 
@@ -91,6 +121,13 @@ class ClaudioClient:
             raise ClaudioUnavailable(f"claudio chat timed out: {exc}") from exc
         except httpx.HTTPError as exc:
             raise ClaudioUnavailable(f"claudio chat unreachable: {exc}") from exc
+        if r.status_code == 404:
+            # a stale session_ref must be distinguishable from a generic failure:
+            # the executor rolls the workflow session on this and retries, where
+            # any other 4xx is a real task failure.
+            raise SessionNotFound(f"claudio chat: no session "
+                                  f"{payload.get('session_id')}", status=404,
+                                  payload=r.text[:2000])
         if r.status_code >= 400:
             raise ClaudioError(
                 f"claudio chat failed {r.status_code}: {r.text[:300]}",
@@ -120,6 +157,45 @@ class ClaudioClient:
                 return (r.json() or {}).get("run_id") or None
         except (httpx.HTTPError, ValueError):
             return None
+
+    def session_exists(self, session_id: str) -> bool:
+        """Liveness probe for a session_ref: is this session still resumable?
+
+        A stored ref can go stale (session pruning, or the agent container being
+        recreated before session storage was persisted). Resuming a dead ref is
+        what used to fail the whole task; this probe lets the runner roll the
+        session instead.
+
+        Prefers the dedicated ``GET /api/v1/sessions/{id}`` endpoint and falls
+        back to ``session_messages`` (which raises SessionNotFound on 404) when
+        the endpoint is absent on older backends. Any other transport failure is
+        reported as *live* — an unreachable agent is not a dead session, and the
+        chat call itself will surface the real error.
+        """
+        if not session_id:
+            return False
+        try:
+            with self._client(timeout=10.0) as c:
+                r = c.get(f"/api/v1/sessions/{session_id}")
+            if r.status_code == 404:
+                return False
+            if r.status_code < 400:
+                return True
+            if r.status_code not in (404, 405, 501):
+                # a real answer (401/403/500) says nothing about liveness
+                return True
+        except SessionNotFound:
+            return False
+        except (httpx.HTTPError, ValueError):
+            pass
+        # fallback: the messages endpoint is the portable liveness probe
+        try:
+            self.session_messages(session_id, limit=1)
+            return True
+        except SessionNotFound:
+            return False
+        except ClaudioError:
+            return True
 
     def session_messages(self, session_id: str, limit: int = 200) -> list[dict]:
         try:

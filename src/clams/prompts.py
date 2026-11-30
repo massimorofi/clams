@@ -51,8 +51,8 @@ Return exactly one JSON object, with no Markdown fence or surrounding prose:
 "depends_on":[]}}]}}
 
 The array position is the task's 1-based sequence index; do not emit a \
-sequence_index field. The plan must contain 1 through {max_tasks} tasks. \
-Use only as many tasks as the goal requires; do not \
+sequence_index field. The plan must contain 1 through {max_tasks} tasks — \
+never more than five. Use only as many tasks as the goal requires; do not \
 pad the plan to reach the limit. Straightforward goals often need just one \
 or two tasks. Split work only when separate tasks have genuinely distinct \
 deliverables or dependencies. \

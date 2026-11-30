@@ -67,6 +67,24 @@ class Brief(BaseModel):
     max_turns: int = 40
     answer: Optional[str] = None                  # set when resuming after question
     session_ref: Optional[str] = None             # set when resuming a session
+    # --- workflow context (set by the planner at dispatch time) -------------
+    # Generation of ``session_ref``: bumped by the session registry on every
+    # rollover, so a stale ref from an older generation is recognisable.
+    session_gen: int = 0
+    # the workspace the session is bound to (``wf-<workflow_id>`` in
+    # per_workflow mode). A session keeps its bound workspace on resume, so
+    # shipping the wrong one silently runs the agent in the wrong tree.
+    workspace: Optional[str] = None
+    # the commit the workflow context is consistent with. The evidence gate
+    # diffs against this instead of ``base_ref``, so task N is measured only on
+    # what task N changed rather than on everything its predecessors landed.
+    checkpoint_sha: Optional[str] = None
+    # rendered, budget-capped context capsule for the session (tier-2 cache of
+    # the append-only context event log). Injected into the prompt so a task
+    # that reuses the workflow session is not told the whole history twice.
+    context_capsule: Optional[str] = None
+    # opaque pointer to the capsule/context record the planner shipped
+    context_ref: Optional[str] = None
     # operator-edited executor prompt template (clams.prompts), injected by
     # the planner at dispatch time so the bus-only executor needs no DB read
     prompt_template: Optional[str] = None
@@ -123,7 +141,28 @@ class WorkflowIntegrate(_Base):
 
 
 # ----------------------------------------------------------------- clams:events
-class TaskStarted(_Base):
+class _ContextEmission(_Base):
+    """Context/usage fields shared by task.started and task.result.
+
+    The executor is bus-only, so this is the *only* channel through which the
+    planner learns which session a task actually ran on, which checkpoint it
+    started and ended on, and what the chat call cost. Without it the planner
+    cannot write ``context_usage`` and a discarded ``ChatResponse.usage`` is
+    unrecoverable after the fact.
+    """
+    session_ref: str = ""
+    session_gen: int = 0
+    checkpoint_before: str = ""
+    checkpoint_after: str = ""
+    context_tokens: int = 0
+    usage: dict[str, Any] = Field(default_factory=dict)
+    # 1 when this task had to start on a freshly rolled session (the previous
+    # ref was gone), i.e. the agent began cold. Mirrors the context_usage column
+    # so the planner can tell a warm continuation from a rebuilt session.
+    cold_start: int = 0
+
+
+class TaskStarted(_ContextEmission):
     type: Literal["task.started"] = "task.started"
     task_id: str
     attempt: int = Field(ge=1)
@@ -158,7 +197,7 @@ class Evidence(BaseModel):
     reason: str = ""
 
 
-class TaskResult(_Base):
+class TaskResult(_ContextEmission):
     type: Literal["task.result"] = "task.result"
     task_id: str
     attempt: int = Field(ge=1)
