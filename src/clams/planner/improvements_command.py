@@ -27,7 +27,7 @@ import logging
 from typing import Any, Optional
 
 from ..db import repo_events, repo_improvements as repo
-from ..db.repo_outbox import enqueue
+from ..outbox import enqueue_issue
 
 log = logging.getLogger("clams.improvements.command")
 
@@ -113,14 +113,14 @@ def file_improvements(conn, payload: dict, issuer: str) -> dict[str, Any]:
             log.warning("proposal %s skipped: %s", proposal["id"], exc)
             continue
         body = render_body(proposal)
-        if enqueue(conn, "gh_issue",
-                   {"repo": target_repo,
-                    "title": proposal.get("title") or "",
-                    "body": body,
-                    "labels": [LABEL],
-                    "proposal_id": proposal["id"],
-                    "target": target},
-                   f"improvement:{proposal['id']}") is not None:
+        if enqueue_issue(conn,
+                         {"repo": target_repo,
+                          "title": proposal.get("title") or "",
+                          "body": body,
+                          "labels": [LABEL],
+                          "proposal_id": proposal["id"],
+                          "target": target},
+                         f"improvement:{proposal['id']}") is not None:
             enqueued.append(proposal["id"])
 
     repo_events.append_event(

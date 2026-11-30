@@ -11,11 +11,36 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from typing import Any, Optional
 
 from .db import repo_alerts, repo_events, repo_outbox
 
 log = logging.getLogger("clams.outbox")
+
+#: Outbox kind that opens a GitHub issue. Authorised by the ``outbox`` CHECK
+#: rebuilt in migrations/025 and consumed only by :class:`OutboxRelay` below.
+ISSUE_KIND = "gh_issue"
+
+
+def enqueue_issue(conn: sqlite3.Connection, payload: dict[str, Any],
+                  idempotency_key: str) -> Optional[int]:
+    """Insert one issue-creation row; returns ``outbox_id`` or ``None`` on dupes.
+
+    Same INSERT-and-dedup contract as :func:`clams.db.repo_outbox.enqueue`, and
+    deliberately not a call to it: that repository gates kinds with its own
+    ``OUTBOX_KINDS`` whitelist which is shared with the API surface and outside
+    this change's scope, while the schema CHECK rebuilt by migrations/025 is
+    what actually authorises ``gh_issue``.
+    """
+    try:
+        with conn.execute(
+            "INSERT INTO outbox(kind, payload, idempotency_key) VALUES(?,?,?) "
+            "RETURNING outbox_id",
+            (ISSUE_KIND, json.dumps(payload), idempotency_key)) as cur:
+            return cur.fetchone()["outbox_id"]
+    except sqlite3.IntegrityError:
+        return None
 
 
 class OutboxRelay:
