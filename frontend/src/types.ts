@@ -174,3 +174,49 @@ export interface PromptInfo {
 export interface PromptsCatalog {
   prompts: PromptInfo[];
 }
+
+// ------------------------------------------------------- improvements queue
+// The self-improvement loop: a terminated workflow is analysed into proposals
+// (GET /api/improvements) that an operator accepts or refuses
+// (POST /api/improvements/decisions). See docs/self-improvement.md.
+
+/** Which codebase a proposal targets: Clams itself, or the Claudio agent. */
+export type ImprovementTarget = 'clams' | 'claudio' | string;
+
+/** What kind of change a proposal asks for. */
+export type ImprovementKind = 'enhancement' | 'bugfix' | string;
+
+/** Queue states: pending -> accepted -> filed; refused rows are deleted. */
+export type ImprovementStatus = 'pending' | 'accepted' | 'filed' | 'refused' | string;
+
+/** The two decisions the UI can send for a set of proposals. */
+export type ImprovementDecision = 'accept' | 'refuse';
+
+export interface ImprovementProposal {
+  id: number;
+  target: ImprovementTarget;
+  kind: ImprovementKind;
+  title: string;
+  detail: string;
+  /** The workflow/source that produced the postmortem this came from. */
+  source: string;
+  workflow_id: string | null;
+  fingerprint?: string;
+  evidence: unknown[];
+  status: ImprovementStatus;
+  created_at: string | null;
+  decided_at?: string | null;
+  issue_url?: string | null;
+}
+
+/** Response of POST /api/improvements/decisions. */
+export interface ImprovementDecisionResult {
+  decision: ImprovementDecision;
+  requested: number;
+  accepted: number;
+  refused: number;
+  changed: number;
+  changed_ids: number[];
+  not_found: number[];
+  event_id: number | string | null;
+}

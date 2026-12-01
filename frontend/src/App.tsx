@@ -7,19 +7,14 @@ import { OverviewView } from './components/Overview';
 import { WorkflowsView } from './components/Workflows';
 import { WorkflowDetailView } from './components/WorkflowDetail';
 import { QuestionsView } from './components/Questions';
+import { ImprovementsView } from './components/Improvements';
+import { Sidebar, type SectionId } from './components/Sidebar';
 import { ConfigView } from './components/Config';
 import { TaskDrawer } from './components/TaskDrawer';
 import { AdhocModal } from './components/AdhocModal';
 import { Spinner } from './components/ui';
 
-type View = 'overview' | 'workflows' | 'questions' | 'config';
-
-const NAV: { id: View; label: string }[] = [
-  { id: 'overview', label: 'Overview' },
-  { id: 'workflows', label: 'Workflows' },
-  { id: 'questions', label: 'Questions' },
-  { id: 'config', label: 'Config' },
-];
+type View = SectionId;
 
 const THEME_KEY = 'clams_theme';
 
@@ -156,24 +151,13 @@ export default function App() {
             Clams <span className="text-xs font-normal text-slate-400">v2</span>
           </div>
 
-          <nav className="flex items-center gap-1">
-            {NAV.map((n) => (
-              <button
-                key={n.id}
-                onClick={() => {
-                  setView(n.id);
-                  setWorkflowId(null);
-                }}
-                className={`rounded-md px-3 py-1.5 text-sm font-medium ${
-                  view === n.id
-                    ? 'bg-slate-200 text-slate-900 dark:bg-slate-800 dark:text-slate-100'
-                    : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/60'
-                }`}
-              >
-                {n.label}
-              </button>
-            ))}
-          </nav>
+          <Sidebar
+            view={view}
+            onSelect={(id) => {
+              setView(id);
+              setWorkflowId(null);
+            }}
+          />
 
           <div className="ml-auto flex items-center gap-2">
             <span
@@ -281,6 +265,14 @@ export default function App() {
             <WorkflowsView onOpen={setWorkflowId} />
           ))}
         {view === 'questions' && <QuestionsView onOpenTask={setTaskId} />}
+        {view === 'improvements' && (
+          <ImprovementsView
+            onOpenWorkflow={(id) => {
+              setView('workflows');
+              setWorkflowId(id);
+            }}
+          />
+        )}
         {view === 'config' && <ConfigView />}
       </main>
 
