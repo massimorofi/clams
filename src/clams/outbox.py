@@ -118,8 +118,16 @@ class OutboxRelay:
                                       payload.get("body", ""),
                                       payload.get("labels", [])) or {}
             number = created.get("number")
-            url = (created.get("html_url")
-                   or f"https://github.com/{payload['repo']}/issues/{number}")
+            url = created.get("html_url") or ""
+            if not url and number is not None:
+                url = f"https://github.com/{payload['repo']}/issues/{number}"
+            if not url:
+                # An unusable URL must fail the delivery, not file the proposal
+                # on a dead link: 'filed' is terminal, so a stored
+                # ".../issues/None" could never be repaired by a retry.
+                raise RuntimeError(
+                    f"gh_issue: GitHub returned no issue number or URL for "
+                    f"{payload.get('repo')!r} ({payload.get('title')!r})")
             proposal_id = payload.get("proposal_id")
             if proposal_id is not None and conn is not None:
                 # Record the issue on the proposal. mark_filed only flips an

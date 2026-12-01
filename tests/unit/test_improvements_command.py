@@ -188,3 +188,47 @@ def test_command_is_registered_and_idempotent_per_proposal(db):
     _drain(db)
     assert len(_outbox_issues(db)) == 1
     assert repo_outbox.counts(db).get("pending", 0) == 1
+
+
+
+def test_issue_url_falls_back_to_the_issue_number(db):
+    """No ``html_url`` but a real number -> the canonical URL is stored."""
+    pid = _proposal(db, "claudio", "accepted")
+    schedule(db)
+    _drain(db)
+
+    class NumberOnly:
+        def create_issue(self, repo_name, title, body, labels):
+            return {"number": 13}
+
+    counts = OutboxRelay(bus=None, gh_client=NumberOnly()).relay_once(db)
+    db.commit()
+
+    assert counts["sent"] == 1
+    assert repo.get_proposal(db, pid)["issue_url"] == \
+        "https://github.com/massimorofi/claudio/issues/13"
+
+
+def test_issue_without_a_usable_url_is_not_marked_filed(db):
+    """Neither ``html_url`` nor a number must fail the delivery.
+
+    ``filed`` is terminal: storing a dead ".../issues/None" link would mark the
+    proposal done and no retry could ever repair it. Failing the row leaves it
+    ``accepted`` so the relay retries.
+    """
+    pid = _proposal(db, "clams", "accepted")
+    schedule(db)
+    _drain(db)
+
+    class NoUrl:
+        def create_issue(self, *a, **k):
+            return {}
+
+    counts = OutboxRelay(bus=None, gh_client=NoUrl(),
+                         max_attempts=5).relay_once(db)
+    db.commit()
+
+    assert counts["sent"] == 0 and counts["failed"] == 1
+    proposal = repo.get_proposal(db, pid)
+    assert proposal["status"] == "accepted"
+    assert proposal["issue_url"] == ""
