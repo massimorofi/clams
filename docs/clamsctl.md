@@ -19,7 +19,7 @@ Prerequisites checked by every command: Docker daemon running, Compose v2,
 | `clamsctl migrate` | — | `docker compose run --rm planner clams migrate` — apply pending SQL migrations (idempotent; the planner also migrates at boot) |
 | `clamsctl backup` | — | SQLite online backup inside the container, copied out to `backups/clams-<timestamp>.db` |
 | `clamsctl monitor` | — | zero-LLM monitoring sweep: `docker compose ps`, per-service log grep (ERROR/WARNING/Traceback/500, last 15 min), DLQ sample from Redis, then the in-planner `clams monitor` report (gate-failure histogram, rolling success rate, turns/success, ready backlog, open alerts, running-task lease table, recent stall evidence). `clams monitor --json` for machine-readable output |
-| `clamsctl pause` | — | queues a `pause` command **as operator** — planner stops intake/planning/dispatch (events + reaper keep running) |
+| `clamsctl pause` | — | queues a `pause` command **as operator** — planner stops intake/planning/dispatch and executors defer queued dispatches until resume (events + reaper keep running) |
 | `clamsctl resume` | — | clears an operator pause. Note: the watchdog never auto-resumes an *operator* pause; a watchdog pause auto-resumes after 3 healthy probes |
 | `clamsctl down` | — | removes containers, **keeps volumes** (DB, Redis, sessions, worktrees). Prompts; `YES=1` to skip |
 | `clamsctl nuke` | — | `down -v` — **deletes all data** (DB, queues, sessions, worktrees). Prompts; `YES=1` to skip |

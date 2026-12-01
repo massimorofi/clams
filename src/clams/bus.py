@@ -9,13 +9,16 @@ message has committed. Start-up recovery: replay own PEL, then XAUTOCLAIM
 entries idle beyond the threshold. After ``max_deliveries`` deliveries a message
 is moved to the DLQ.
 
+A small key/value flag surface (``set_flag``/``get_flag``/``del_flag``) carries
+out-of-band state the executor needs without DB access — currently only the
+operator-pause mirror the planner projects from ``runtime_state``.
+
 ``InMemoryBus`` implements the identical interface for unit tests.
 """
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Optional
 
 try:
     import redis as _redis
@@ -48,6 +51,10 @@ class Bus:
     def xlen(self, stream: str) -> int: ...
     def push_dlq(self, dlq_stream: str, payload: str, reason: str) -> str: ...
     def ping(self) -> bool: ...
+    def set_flag(self, key: str, value: str) -> None: ...
+    def del_flag(self, key: str) -> int: ...
+    def get_flag(self, key: str) -> str | None: ...
+    def contains(self, stream: str, msg_id: str) -> bool: ...
 
 
 class RedisBus(Bus):
@@ -142,6 +149,22 @@ class RedisBus(Bus):
         except Exception:
             return False
 
+    # -- out-of-band flags (operator-pause mirror) --------------------------
+    def set_flag(self, key: str, value: str) -> None:
+        self._r.set(key, value)
+
+    def del_flag(self, key: str) -> int:
+        return int(self._r.delete(key))
+
+    def get_flag(self, key: str) -> str | None:
+        return self._r.get(key)
+
+    def contains(self, stream: str, msg_id: str) -> bool:
+        """Is this id still in the stream? An unacked message stays in the
+        stream until purged (XDEL) or trimmed, so a consumer holding a
+        deferred copy can ask whether a cancel purged it away."""
+        return bool(self._r.xrange(stream, min=msg_id, max=msg_id))
+
 
 @dataclass
 class _MemEntry:
@@ -163,6 +186,7 @@ class InMemoryBus(Bus):
     def __init__(self) -> None:
         self._streams: dict[str, list[_MemEntry]] = {}
         self._groups: dict[tuple[str, str], _MemGroup] = {}
+        self._flags: dict[str, str] = {}
         self._seq = 0
 
     # -- helpers ---------------------------------------------------------
@@ -284,6 +308,18 @@ class InMemoryBus(Bus):
 
     def ping(self) -> bool:
         return True
+
+    def set_flag(self, key: str, value: str) -> None:
+        self._flags[key] = value
+
+    def del_flag(self, key: str) -> int:
+        return 1 if self._flags.pop(key, None) is not None else 0
+
+    def get_flag(self, key: str) -> str | None:
+        return self._flags.get(key)
+
+    def contains(self, stream: str, msg_id: str) -> bool:
+        return any(e.id == msg_id for e in self._streams.get(stream, []))
 
 
 def make_bus(url: str) -> Bus:

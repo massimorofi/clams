@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     stream_dlq: str = "clams:dlq"
     group_executors: str = "executors"
     group_planner: str = "planner"
+    # operator-pause mirror projected onto the bus by the planner loop, so a
+    # stateless runner can refuse to start queued dispatches while paused
+    pause_flag_key: str = "clams:pause"
     msg_max_bytes: int = 16384          # payload <= 16 KB enforced
     dlq_max_deliveries: int = 5
 
@@ -348,6 +351,7 @@ SETTINGS_GROUPS: dict[str, str] = {
     "stream_events": "bus / redis", "stream_dlq": "bus / redis",
     "group_executors": "bus / redis", "group_planner": "bus / redis",
     "msg_max_bytes": "bus / redis", "dlq_max_deliveries": "bus / redis",
+    "pause_flag_key": "bus / redis",
     "claudio_planner_url": "claudio agents",
     "claudio_planner_token": "claudio agents",
     "claudio_executor_url": "claudio agents",

@@ -112,3 +112,38 @@ def test_purge_unread_message():
     mid = b.publish("s", "queued")
     assert b.purge("s", "g", mid) == 1
     assert b.read("s", "g", "c1", count=10) == []
+
+
+# ------------------------------------------------------------------- flags
+def test_flags_roundtrip():
+    """Out-of-band flags (the operator-pause mirror) are plain key/value, not
+    stream entries: they never show up in a read or a PEL."""
+    b = InMemoryBus()
+    assert b.get_flag("clams:pause") is None
+    b.set_flag("clams:pause", "operator")
+    assert b.get_flag("clams:pause") == "operator"
+    assert b.del_flag("clams:pause") == 1
+    assert b.get_flag("clams:pause") is None
+    # deleting an absent flag reports 0 and does not raise
+    assert b.del_flag("clams:pause") == 0
+    assert b.xlen("clams:tasks") == 0
+
+
+def test_contains_tracks_the_stream():
+    """contains() answers "is this id still deliverable from the stream", so a
+    runner holding a deferred dispatch can tell whether a cancel purged it."""
+    b = InMemoryBus()
+    b.ensure_group("s", "g")
+    mid = b.publish("s", "dispatch-me")
+    other = b.publish("s", "other")
+    assert b.contains("s", mid) is True
+    assert b.contains("s", "99-0") is False
+    assert b.contains("empty-stream", mid) is False
+    # acking leaves the entry in the stream: still contained
+    got = b.read("s", "g", "c1", count=10)
+    b.ack("s", "g", got[0].id)
+    assert b.contains("s", mid) is True
+    # purging removes it from the stream, so it is no longer contained
+    b.purge("s", "g", mid)
+    assert b.contains("s", mid) is False
+    assert b.contains("s", other) is True

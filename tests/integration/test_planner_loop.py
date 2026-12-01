@@ -117,6 +117,37 @@ def test_pause_stops_dispatch_but_processes_events(loop):
     assert bus.pending_count(s.stream_events, s.group_planner) == 0
 
 
+def test_pause_mirrors_flag_to_bus(loop):
+    """The runner is stateless (no DB access), so the loop projects
+    runtime_state.paused onto a bus flag — that is what stops a queued
+    dispatch from starting a Claudio session while paused."""
+    lp, bus, s = loop
+    from clams.db import repo_runtime
+    assert bus.get_flag(s.pause_flag_key) is None
+    repo_runtime.pause(lp.conn, "operator")
+    lp.cycle()
+    assert bus.get_flag(s.pause_flag_key) == "operator"
+    lp.cycle()   # idempotent: no churn, value unchanged
+    assert bus.get_flag(s.pause_flag_key) == "operator"
+    repo_runtime.resume(lp.conn, "operator")
+    lp.cycle()
+    assert bus.get_flag(s.pause_flag_key) is None
+
+
+def test_pause_command_mirrors_same_cycle(loop):
+    """A pause applied by drain_commands must mirror in the *same* cycle:
+    the flag is re-read after commands, so a runner cannot slip a session
+    through in the window between the command and the next cycle."""
+    lp, bus, s = loop
+    from clams.db import repo_commands
+    repo_commands.insert_command(lp.conn, "pause", {}, "operator")
+    lp.cycle()
+    assert bus.get_flag(s.pause_flag_key) == "operator"
+    repo_commands.insert_command(lp.conn, "resume", {}, "operator")
+    lp.cycle()
+    assert bus.get_flag(s.pause_flag_key) is None
+
+
 def test_planner_heartbeat_written(loop):
     lp, bus, s = loop
     from clams.db import repo_runtime

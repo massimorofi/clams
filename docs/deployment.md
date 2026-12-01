@@ -245,6 +245,16 @@ keeps draining commands, consuming events, reaping and relaying, but does no
 intake/planning/dispatch. `paused_by` records `operator` vs `watchdog`; only a
 watchdog pause is auto-cleared (after 3 consecutive healthy probes).
 
+The pause also reaches the executors: the planner projects `runtime_state.paused`
+onto the bus key `clams:pause` (re-mirrored every cycle, so it self-heals a
+flushed Redis or a pause predating the deploy), and a runner that reads a
+`task.dispatch` while the flag is set defers it — the message stays unacked and
+the session is never started. On resume the deferred dispatches run in arrival
+order; one whose message was purged meanwhile (its task was cancelled) is
+dropped instead of burning a session the DB fence would reject. A runner
+restart while paused is safe: unacked messages replay from the PEL through the
+same gate.
+
 ## 6. Leases, fencing and bounds
 
 | Bound | Setting | Default |

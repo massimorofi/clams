@@ -70,6 +70,18 @@ class PlannerLoop:
         stats["commands"] = commands_mod.drain_commands(
             self.conn, gh_client=self.gh_client, claudio_e=self.ce)
 
+        # 1a. mirror the operator pause onto the bus. The DB stays the
+        # authority; this projection is what lets a stateless runner (no DB
+        # access by design) refuse to *start* queued dispatches while paused —
+        # without it a dispatch already sitting in clams:tasks runs the moment
+        # a runner is free, paused or not (live finding 2026-12-02: a workflow
+        # fired a fresh claudio session 3 h into an operator pause). Re-read
+        # after commands so a pause applied this cycle mirrors this cycle.
+        # Self-healing: set/cleared on every mismatch, so a pause predating
+        # this feature, a flushed Redis, or a lost write all converge within
+        # one cycle.
+        self._mirror_pause(repo_runtime.is_paused(self.conn))
+
         # 1b. GitHub feedback: consume any ledger row the command inbox did
         # not deliver (lost command, planner restart). Idempotent per
         # delivery_id, and it only ever correlates through stored pr_links.
@@ -200,6 +212,20 @@ class PlannerLoop:
             with immediate(self.conn):
                 set_runtime_state(self.conn, "settings_effective",
                                   json.dumps(overrides))
+
+    def _mirror_pause(self, paused: bool) -> None:
+        """Project runtime_state.paused onto a bus flag (see cycle step 1a).
+        Best-effort: a flag error must never kill the loop — the next cycle
+        retries, and the DB gate (steps 2-5) already holds regardless."""
+        key = self.s.pause_flag_key
+        try:
+            have = self.bus.get_flag(key)
+            if paused and have is None:
+                self.bus.set_flag(key, "operator")
+            elif not paused and have is not None:
+                self.bus.del_flag(key)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("pause flag mirror failed: %s", exc)
 
     def _maybe_prune(self) -> None:
         import time

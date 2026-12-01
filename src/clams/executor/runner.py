@@ -124,6 +124,10 @@ class ExecutorRunner:
         self.executor_id = settings.executor_id
         self._stop = threading.Event()
         self._last_reap = 0.0
+        # dispatches held back by the operator-pause gate, in arrival order.
+        # Their messages stay unacked, so a runner restart while paused
+        # redelivers them instead of losing the work.
+        self._deferred: list[Delivered] = []
         # Optional ContextService-like collaborator (session_for /
         # invalidate_session / capsule / checkpoint_sha / set_checkpoint). The
         # runner stays bus-only by default; when a context is wired (per_workflow
@@ -180,10 +184,43 @@ class ExecutorRunner:
 
     def _cycle(self) -> None:
         self._maybe_reap()
+        self._drain_deferred()
         got = self.bus.read(self.s.stream_tasks, self.s.group_executors,
                             self.executor_id, count=self.s.executor_capacity,
                             block_ms=1000)
         for d in got:
+            self._handle(d)
+
+    # ------------------------------------------------------------- pause gate
+    def _paused(self) -> bool:
+        """Is an operator pause active? The runner is stateless (no DB), so it
+        reads the flag the planner projects from runtime_state each cycle.
+
+        Fails open: a bus error must not wedge a healthy runner, and the
+        planner already refuses to *dispatch* while paused — this gate only
+        closes the gap for dispatches that were queued before the pause.
+        """
+        try:
+            return self.bus.get_flag(self.s.pause_flag_key) is not None
+        except Exception:  # noqa: BLE001 - bus hiccup is not a pause
+            log.warning("pause flag read failed; treating as not paused")
+            return False
+
+    def _drain_deferred(self) -> None:
+        """Run the dispatches the pause gate held back, in arrival order.
+
+        A message purged from the stream while deferred (its task was cancelled
+        — cancel is the one case that XDELs a queued dispatch) is dropped:
+        running it would burn a session only for the DB fence to reject the
+        result, which is exactly the live finding the purge exists to prevent.
+        """
+        if not self._deferred or self._paused():
+            return
+        deferred, self._deferred = self._deferred, []
+        for d in deferred:
+            if not self.bus.contains(self.s.stream_tasks, d.id):
+                log.info("dispatch %s purged while paused: dropped", d.id)
+                continue
             self._handle(d)
 
     # ---------------------------------------------------------------- handlers
@@ -277,6 +314,16 @@ class ExecutorRunner:
             return
         if msg.type != "task.dispatch":
             self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
+            return
+        if self._paused():
+            # Operator pause: do not start a claudio session for queued work.
+            # Leave the message unacked (it stays in the stream + PEL) and
+            # hold it in memory; _drain_deferred runs it on resume, and a
+            # restart while paused replays it through this same gate.
+            log.info("task %s: paused — dispatch %s deferred until resume",
+                     msg.task_id, d.id)
+            if not any(x.id == d.id for x in self._deferred):
+                self._deferred.append(d)
             return
         try:
             self.run_task(msg, d)

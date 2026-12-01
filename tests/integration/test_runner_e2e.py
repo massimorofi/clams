@@ -309,3 +309,111 @@ def test_detect_needs_input():
     q, o = detect_needs_input("blah\nNEEDS_INPUT: which?\nOPTIONS: a | b")
     assert q == "which?" and o == ["a", "b"]
     assert detect_needs_input("all good") is None
+
+
+# ------------------------------------------------------- operator pause gate
+def _pause_runner(tmp_path, remote):
+    s = _settings(tmp_path)
+    bus = InMemoryBus()
+    bus.ensure_group(s.stream_tasks, s.group_executors)
+    wt = WorktreeManager(s.work_root, remote_url_template=str(remote))
+
+    def agent(ws: Path):
+        (ws / "new.py").write_text("VALUE = 1\n")
+        subprocess.run(["git", "add", "."], cwd=ws, check=True,
+                       capture_output=True)
+        subprocess.run(["git", "commit", "-m", "feat"], cwd=ws, check=True,
+                       capture_output=True)
+
+    cl = FakeClaudio(agent)
+    return s, bus, wt, cl, ExecutorRunner(s, bus, cl, wt)
+
+
+def test_pause_defers_dispatch_until_resume(tmp_path, remote):
+    """A dispatch already sitting in clams:tasks when the operator pauses must
+    not start a Claudio session: the runner is stateless (no DB), so it reads
+    the pause flag the planner projects onto the bus. The message stays unacked
+    and runs on resume — nothing is lost, nothing burns LLM while paused."""
+    s, bus, _wt, cl, runner = _pause_runner(tmp_path, remote)
+    _dispatch(bus, s)
+    bus.set_flag(s.pause_flag_key, "operator")
+
+    got = bus.read(s.stream_tasks, s.group_executors, "e1", count=1)
+    runner._handle(got[0])
+    assert cl.calls == []
+    assert _drain_events(bus, s) == []
+    assert [d.id for d in runner._deferred] == [got[0].id]
+    # unacked on purpose: a restart while paused replays it through this gate
+    assert bus.pending_count(s.stream_tasks, s.group_executors) == 1
+
+    bus.del_flag(s.pause_flag_key)
+    runner._drain_deferred()
+    assert len(cl.calls) == 1
+    assert runner._deferred == []
+    res = [e for e in _drain_events(bus, s) if e.type == "task.result"]
+    assert res and res[0].outcome == "success"
+    assert bus.pending_count(s.stream_tasks, s.group_executors) == 0
+
+
+def test_pause_deferral_is_idempotent(tmp_path, remote):
+    """Redelivery of the same dispatch while paused (startup PEL replay, then
+    a fresh read) must not queue it twice — that would run the task twice."""
+    s, bus, _wt, cl, runner = _pause_runner(tmp_path, remote)
+    _dispatch(bus, s)
+    bus.set_flag(s.pause_flag_key, "operator")
+    got = bus.read(s.stream_tasks, s.group_executors, "e1", count=1)
+    runner._handle(got[0])
+    runner._handle(got[0])          # same id again, still paused
+    assert len(runner._deferred) == 1
+    bus.del_flag(s.pause_flag_key)
+    runner._drain_deferred()
+    assert len(cl.calls) == 1
+
+
+def test_pause_drops_dispatch_purged_while_paused(tmp_path, remote):
+    """Cancelling a queued task purges its dispatch message (XACK+XDEL). If
+    that happens while the runner holds a deferred copy, resume must drop it
+    rather than burn a session the DB fence would reject anyway."""
+    s, bus, _wt, cl, runner = _pause_runner(tmp_path, remote)
+    _dispatch(bus, s)
+    bus.set_flag(s.pause_flag_key, "operator")
+    got = bus.read(s.stream_tasks, s.group_executors, "e1", count=1)
+    runner._handle(got[0])
+    assert len(runner._deferred) == 1
+
+    bus.purge(s.stream_tasks, s.group_executors, got[0].id)   # the cancel path
+    bus.del_flag(s.pause_flag_key)
+    runner._drain_deferred()
+    assert cl.calls == []
+    assert runner._deferred == []
+    assert _drain_events(bus, s) == []
+
+
+def test_pause_still_processes_cancel_and_integrate(tmp_path, remote):
+    """The gate is for dispatches only: task.cancel must stay ackable while
+    paused, or a cancel issued during a pause would never be cleared."""
+    s, bus, _wt, cl, runner = _pause_runner(tmp_path, remote)
+    bus.set_flag(s.pause_flag_key, "operator")
+    bus.publish(s.stream_tasks, contracts.dump_message(
+        contracts.TaskCancel(task_id="t1", attempt=1, lease_token="L1")))
+    got = bus.read(s.stream_tasks, s.group_executors, "e1", count=1)
+    runner._handle(got[0])
+    assert runner._deferred == []
+    assert bus.pending_count(s.stream_tasks, s.group_executors) == 0
+    assert cl.calls == []
+
+
+def test_pause_gate_fails_open_on_bus_error(tmp_path, remote):
+    """A bus error is not a pause: refusing work on a transient flag failure
+    would wedge a healthy runner, and the planner already gates dispatch."""
+    s, bus, _wt, cl, runner = _pause_runner(tmp_path, remote)
+
+    def boom(_key):
+        raise RuntimeError("redis down")
+
+    bus.get_flag = boom
+    _dispatch(bus, s)
+    got = bus.read(s.stream_tasks, s.group_executors, "e1", count=1)
+    runner._handle(got[0])
+    assert runner._deferred == []
+    assert len(cl.calls) == 1
