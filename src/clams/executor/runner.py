@@ -354,6 +354,14 @@ class ExecutorRunner:
                 rec = self.context.invalidate_session(
                     msg.workflow_id, EXECUTOR_SCOPE, task_id=msg.task_id,
                     reason="session_not_found")
+                # ContextService.invalidate_session returns the bare new ref
+                # (str); the session-record API returns a record. Accept both
+                # so the rolled ref/gen always come from the registry — a
+                # swallowed AttributeError here would silently mint an
+                # unrecorded uuid and diverge from the planner's view.
+                if isinstance(rec, str):
+                    rec = self.context.session_record(
+                        msg.workflow_id, EXECUTOR_SCOPE, task_id=msg.task_id)
                 return rec.session_ref, int(rec.session_gen)
             except Exception:  # noqa: BLE001
                 log.exception("task %s: session rollover failed", msg.task_id)
@@ -507,11 +515,12 @@ class ExecutorRunner:
                     resp = self._chat(msg, build_prompt(brief), session_ref,
                                       session_gen, worktree, cold_start=0)
                 except SessionNotFound as exc:
-                    # The stored ref is dead (pruned, or lost when the agent
-                    # container was recreated). Roll the session and finish the
-                    # task on the new one: the work is still doable, only the
-                    # memory is gone — failing the task here burned an attempt
-                    # for nothing.
+                    # The stored ref is dead (pruned, lost when the agent
+                    # container was recreated, or its bound workspace was
+                    # deleted). Roll the session and finish the task on the
+                    # new one: the work is still doable, only the memory is
+                    # gone — failing the task here burned an attempt for
+                    # nothing.
                     log.info("task %s: session %s is gone (%s); rolling over",
                              msg.task_id, session_ref, exc)
                     session_ref, session_gen = self._roll_session(msg, per_wf)

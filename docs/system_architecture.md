@@ -55,7 +55,10 @@ The normal Compose deployment has eight service containers:
 
 `clams:local` is built from the repository's root `Dockerfile`. That
 multi-stage build compiles the frontend SPA and packages it into the Clams
-image served by `api`. The Claudio web UI is a different image and service.
+image served by `api`. The same image is the evidence-gate environment: it
+also installs pytest, ruff and claudio's backend/core dependencies, so a task
+plan's `run:` commands execute with the same tools the agent had. The Claudio
+web UI is a different image and service.
 
 The Claudio images are external to that build. `docker-compose.yml` sets
 `pull_policy: never` for them, so the required images must already be present

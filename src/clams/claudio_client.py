@@ -32,8 +32,11 @@ class ClaudioUnavailable(ClaudioError):
 
 
 class SessionNotFound(ClaudioError):
-    """The agent session id does not exist — pruned, or lost when its
-    container was recreated before session storage was persisted."""
+    """The stored session_ref cannot be resumed. Two triggers: the session id
+    is gone (pruned, or lost when its container was recreated before session
+    storage was persisted — 404), or the session exists but the workspace it
+    was bound to was deleted (409 workspace_unavailable: resumable in name
+    only, so only a new session can proceed)."""
 
 
 @dataclass
@@ -128,6 +131,25 @@ class ClaudioClient:
             raise SessionNotFound(f"claudio chat: no session "
                                   f"{payload.get('session_id')}", status=404,
                                   payload=r.text[:2000])
+        if r.status_code == 409:
+            # The session is resumable-in-name-only: claudio still knows the id,
+            # but the workspace it was bound to was deleted (worktree cleanup),
+            # so resume can never succeed — claudio marks this retryable:false
+            # and says "Start a new session". That is exactly the dead-ref case
+            # the runner's SessionNotFound rollover handles, so surface it as
+            # SessionNotFound instead of a generic task failure.
+            try:
+                body = r.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict):
+                err = body.get("error")
+                if (isinstance(err, dict)
+                        and err.get("code") == "workspace_unavailable"):
+                    raise SessionNotFound(
+                        f"claudio chat: session {payload.get('session_id')} "
+                        f"workspace is gone: {err.get('message', '')}",
+                        status=409, payload=r.text[:2000])
         if r.status_code >= 400:
             raise ClaudioError(
                 f"claudio chat failed {r.status_code}: {r.text[:300]}",

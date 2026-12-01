@@ -392,6 +392,38 @@ def test_session_not_found_rolls_session_and_records_cold_start(
     assert row["session_gen"] == 2
 
 
+def test_rollover_accepts_str_ref_from_context_service(tmp_path, remote,
+                                                      usage_db):
+    """The real ContextService.invalidate_session returns the bare new ref
+    (str), not a record — the runner must still take ref+gen from the
+    registry instead of minting an unrecorded uuid (which would silently
+    diverge from the planner's view of the session)."""
+    class StrRefContext(FakeContext):
+        def invalidate_session(self, wf, scope=None, *, task_id=None,
+                               reason="invalidated"):
+            super().invalidate_session(wf, scope, task_id=task_id,
+                                       reason=reason)
+            return self.sessions[(wf, scope or "planner")][0]
+
+    s = _settings(tmp_path)
+    bus = InMemoryBus()
+    bus.ensure_group(s.stream_tasks, s.group_executors)
+    wt = WorktreeManager(s.work_root, remote_url_template=str(remote))
+    ctx = StrRefContext()
+    # status=409 mirrors the workspace_unavailable mapping in claudio_client
+    fake = FakeClaudio([Step(raises=SessionNotFound("gone", status=409)),
+                        Step(action=commit_file("a.py"))])
+    runner = ExecutorRunner(s, bus, fake, wt, context=ctx, usage_sink=usage_db)
+
+    events = _run_one(runner, bus, s, task_id="t1")
+    res = _results(events)[0]
+    assert res.outcome == "success"
+    assert ctx.roll_reasons == ["session_not_found"]
+    assert res.session_ref == "sess-2"
+    assert res.session_gen == 2
+    assert res.cold_start == 1
+
+
 def test_capsule_is_injected_into_the_prompt(tmp_path, remote, usage_db):
     s = _settings(tmp_path)
     bus = InMemoryBus()

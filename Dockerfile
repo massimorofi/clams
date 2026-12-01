@@ -18,8 +18,11 @@ COPY config ./config
 RUN pip install --no-cache-dir . \
     # evidence-gate run commands execute here: pytest plus claudio's own
     # backend/core deps (see claudio-backend|core/pyproject.toml) so the
-    # suites the briefs run can import and collect
-    && pip install --no-cache-dir pytest pytest-asyncio aiosqlite croniter \
+    # suites the briefs run can import and collect, plus ruff because plans'
+    # run: commands lint with it: the gate must ship the same tools the
+    # agent had, or a plan verified in the agent container fails the gate
+    # on environment instead of on the work
+    && pip install --no-cache-dir pytest pytest-asyncio aiosqlite croniter ruff \
        "google-adk[openai]>=2.0,<3" mcp fastapi "uvicorn[standard]" pyyaml pypdf httpx
 COPY --from=web /web/dist ./frontend/dist
 COPY clamsctl /usr/local/bin/clamsctl
