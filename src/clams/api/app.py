@@ -31,6 +31,7 @@ from ..github.webhooks import (DEFAULT_MAX_BODY_BYTES, WebhookError,
 from . import service_probe
 from .auth import check_auth
 from .context_api import context_payload, reset_session
+from .improvements_api import register_improvements_routes
 from .sse import event_stream
 
 API_PREFIX = "/api/v1"
@@ -571,6 +572,12 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
+
+    # --------------------------------------------------- improvement queue
+    # Registered before the SPA catch-all so /api/improvements is not swallowed
+    # by the static handler; it reuses check_auth and the deps above.
+    register_improvements_routes(app, settings, ro_dep=ro_dep,
+                                 writer_dep=writer_dep)
 
     # --------------------------------------------------------------- SPA
     spa = Path(settings.spa_dir)

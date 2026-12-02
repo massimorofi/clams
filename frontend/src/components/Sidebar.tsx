@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Icon, type IconName } from './ui';
 
-/** The nine sections of the Section 3 information architecture. */
+/** The ten sections of the Section 3 information architecture. */
 export type ViewId =
   | 'overview'
   | 'projects'
   | 'workflows'
   | 'questions'
+  | 'improvements'
   | 'activity'
   | 'claudio-ui'
   | 'cli-runner'
@@ -25,6 +26,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'projects', label: 'Projects', icon: 'projects', hint: 'Repositories Clams orchestrates' },
   { id: 'workflows', label: 'Workflows', icon: 'workflows', hint: 'Goals, plans and their tasks' },
   { id: 'questions', label: 'Questions', icon: 'questions', hint: 'Inbox of blocked tasks' },
+  { id: 'improvements', label: 'Improvements', icon: 'improvements', hint: 'Self-improvement proposal queue' },
   { id: 'activity', label: 'Activity & alerts', icon: 'activity', hint: 'Alerts and delivery outbox' },
   { id: 'claudio-ui', label: 'Claudio UI', icon: 'claudioUi', hint: 'Open the agent console' },
   { id: 'cli-runner', label: 'CLI runner', icon: 'cli', hint: 'Allowlisted operator commands' },
@@ -203,7 +205,7 @@ export function Sidebar({
         </div>
       </aside>
 
-      {/* Narrow screens: the same nine sections in a slide-in drawer. */}
+      {/* Narrow screens: the same ten sections in a slide-in drawer. */}
       {drawerOpen ? (
         <div className="lg:hidden">
           <div

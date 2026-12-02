@@ -3,6 +3,9 @@ import type {
   Command,
   CommandAck,
   CommandRequest,
+  ImprovementDecision,
+  ImprovementDecisionResult,
+  ImprovementProposal,
   OpsCatalog,
   OpsRunResult,
   OutboxDetail,
@@ -47,7 +50,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function send<T>(fullPath: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers ?? {});
   const token = getToken();
   if (token) headers.set('Authorization', `Bearer ${token}`);
@@ -57,7 +60,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   let res: Response;
   try {
-    res = await fetch(`/api/v1${path}`, { ...init, headers });
+    res = await fetch(fullPath, { ...init, headers });
   } catch {
     throw new ApiError(0, 'Network error — is the Clams API reachable?');
   }
@@ -144,6 +147,16 @@ export function withinSeconds(iso: string | null | undefined, seconds: number): 
   return ms !== null && Date.now() - ms < seconds * 1000;
 }
 
+/** Calls under the versioned prefix (``/api/v1/...``). */
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  return send<T>(`/api/v1${path}`, init);
+}
+
+/** Calls on an absolute path: the improvements queue lives at ``/api/...``. */
+async function requestAbsolute<T>(path: string, init?: RequestInit): Promise<T> {
+  return send<T>(path, init);
+}
+
 export const api = {
   overview: () => request<Overview>('/overview'),
 
@@ -211,5 +224,22 @@ export const api = {
     request<OpsRunResult>('/ops/run', {
       method: 'POST',
       body: JSON.stringify({ operation_id: operationId, target: target || null }),
+    }),
+
+  // ------------------------------------------------- improvements (self-improvement)
+  // These two routes are registered on the app at /api/improvements (not under
+  // the /api/v1 prefix), so they go through requestAbsolute.
+
+  /** The proposal queue; ``status`` defaults to the actionable ``pending`` rows. */
+  improvements: (status = 'pending') =>
+    requestAbsolute<ImprovementProposal[]>(
+      `/api/improvements?status=${encodeURIComponent(status)}`,
+    ),
+
+  /** Accept or refuse the given proposal ids (POST /api/improvements/decisions). */
+  improvementDecisions: (ids: number[], decision: ImprovementDecision) =>
+    requestAbsolute<ImprovementDecisionResult>('/api/improvements/decisions', {
+      method: 'POST',
+      body: JSON.stringify({ ids, decision }),
     }),
 };

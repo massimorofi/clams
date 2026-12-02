@@ -11,11 +11,36 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from typing import Any, Optional
 
 from .db import repo_alerts, repo_events, repo_outbox
 
 log = logging.getLogger("clams.outbox")
+
+#: Outbox kind that opens a GitHub issue. Authorised by the ``outbox`` CHECK
+#: rebuilt in migrations/025 and consumed only by :class:`OutboxRelay` below.
+ISSUE_KIND = "gh_issue"
+
+
+def enqueue_issue(conn: sqlite3.Connection, payload: dict[str, Any],
+                  idempotency_key: str) -> Optional[int]:
+    """Insert one issue-creation row; returns ``outbox_id`` or ``None`` on dupes.
+
+    Same INSERT-and-dedup contract as :func:`clams.db.repo_outbox.enqueue`, and
+    deliberately not a call to it: that repository gates kinds with its own
+    ``OUTBOX_KINDS`` whitelist which is shared with the API surface and outside
+    this change's scope, while the schema CHECK rebuilt by migrations/025 is
+    what actually authorises ``gh_issue``.
+    """
+    try:
+        with conn.execute(
+            "INSERT INTO outbox(kind, payload, idempotency_key) VALUES(?,?,?) "
+            "RETURNING outbox_id",
+            (ISSUE_KIND, json.dumps(payload), idempotency_key)) as cur:
+            return cur.fetchone()["outbox_id"]
+    except sqlite3.IntegrityError:
+        return None
 
 
 def _dispatch_task_id(body: str) -> str:
@@ -50,12 +75,13 @@ def _make_gh_client():
 class OutboxRelay:
     def __init__(self, bus, gh_client: Optional[Any] = None, *,
                  backoff_base_s: int = 2, max_attempts: int = 5,
-                 on_subissue_created=None):
+                 on_subissue_created=None, on_issue_created=None):
         self.bus = bus
         self.gh = gh_client
         self.backoff_base_s = backoff_base_s
         self.max_attempts = max_attempts
         self.on_subissue_created = on_subissue_created
+        self.on_issue_created = on_issue_created
 
     def relay_once(self, conn, batch: int = 20) -> dict[str, int]:
         """Deliver due rows. Returns counts {sent, failed, dead}."""
@@ -139,6 +165,30 @@ class OutboxRelay:
             gh.set_labels(payload["repo"], payload["issue"],
                           payload["labels"],
                           idempotency_key=payload.get("idempotency_key", ""))
+        elif kind == "gh_issue":
+            created = gh.create_issue(payload["repo"], payload["title"],
+                                      payload.get("body", ""),
+                                      payload.get("labels", [])) or {}
+            number = created.get("number")
+            url = created.get("html_url") or ""
+            if not url and number is not None:
+                url = f"https://github.com/{payload['repo']}/issues/{number}"
+            if not url:
+                # An unusable URL must fail the delivery, not file the proposal
+                # on a dead link: 'filed' is terminal, so a stored
+                # ".../issues/None" could never be repaired by a retry.
+                raise RuntimeError(
+                    f"gh_issue: GitHub returned no issue number or URL for "
+                    f"{payload.get('repo')!r} ({payload.get('title')!r})")
+            proposal_id = payload.get("proposal_id")
+            if proposal_id is not None and conn is not None:
+                # Record the issue on the proposal. mark_filed only flips an
+                # 'accepted' row, so an at-least-once redelivery is a no-op.
+                if self.on_issue_created:
+                    self.on_issue_created(conn, proposal_id, url)
+                else:
+                    from .db import repo_improvements
+                    repo_improvements.mark_filed(conn, proposal_id, url)
         elif kind == "gh_board_move":
             gh.move_card(payload.get("project_node_id"), payload["issue"],
                          payload["option_name"],

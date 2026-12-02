@@ -170,6 +170,10 @@ def _apply(conn, row, *, adhoc_handler=None, gh_client=None,
     if kind == "github_event":
         return _github_event(conn, payload)
 
+    if kind == "file_improvements":
+        from .improvements_command import file_improvements
+        return file_improvements(conn, payload, issuer)
+
     raise ValueError(f"unhandled command kind {kind}")
 
 

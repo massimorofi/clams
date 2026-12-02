@@ -21,6 +21,7 @@ package or migration it documents.
 | [skill-lifecycle.md](skill-lifecycle.md) | The skill lifecycle ladder (propose → evaluate → … → rollback) and the `clams skills` CLI. | `src/clams/skills/` · `migrations/015_skill_lifecycle.sql` |
 | [workflow-memory.md](workflow-memory.md) | Two-tier workflow context (append-only event log + rolling capsule), `per_task`/`per_workflow` session and workspace modes, budget accounting and promoted project memory. | `src/clams/context/` · `src/clams/api/context_api.py` · `migrations/020_workflow_context.sql` … `migrations/023_commands_integrate_kind.sql` |
 | [worker-progress-handoffs.md](worker-progress-handoffs.md) | Append-only worker progress and operator handoff tables: a running worker can be seen and can ask for help. | `migrations/012_worker_progress_handoffs.sql` · `src/clams/executor/` |
+| [self-improvement.md](self-improvement.md) | How a terminated workflow becomes an improvement proposal, how to review it in the web UI, and how an accepted proposal becomes a GitHub backlog issue. Off by default (`CLAMS_IMPROVEMENTS_ANALYSIS_ENABLED`). | `src/clams/improvements/` · `src/clams/api/improvements_api.py` · `migrations/024_improvement_proposals.sql` · `migrations/025_commands_file_improvements_kind.sql` |
 
 ## Archive
 
@@ -35,7 +36,7 @@ Point-in-time records kept for history, not current references:
 ## Notes
 
 - `docs/index.md` (this file) is the catalogue; it documents no code itself.
-- Schema is migrations `001_init.sql` … `023_commands_integrate_kind.sql`; every
+- Schema is migrations `001_init.sql` … `025_commands_file_improvements_kind.sql`; every
   migration in `migrations/` is applied at planner boot.
 - GitHub intake remains the poll-based loop in `src/clams/github/intake.py`;
   signed webhook deliveries reach the API (`POST /webhooks/github`,

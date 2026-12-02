@@ -8,6 +8,7 @@ import { WorkflowsView } from './components/Workflows';
 import { WorkflowDetailView } from './components/WorkflowDetail';
 import { QuestionsView } from './components/Questions';
 import { AgentsView } from './components/Agents';
+import { ImprovementsView } from './components/Improvements';
 import { ConfigView } from './components/Config';
 import { ActivityView } from './components/Activity';
 import { ClaudioFrameView } from './components/ClaudioFrame';
@@ -242,6 +243,14 @@ export default function App() {
               <WorkflowsView onOpen={setWorkflowId} />
             ))}
           {view === 'questions' && <QuestionsView onOpenTask={setTaskId} />}
+          {view === 'improvements' && (
+            <ImprovementsView
+              onOpenWorkflow={(id) => {
+                setView('workflows');
+                setWorkflowId(id);
+              }}
+            />
+          )}
           {view === 'activity' && (
             <ActivityView
               onOpenWorkflow={(id) => {

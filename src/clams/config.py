@@ -207,6 +207,13 @@ class Settings(BaseSettings):
     # heartbeat silence beyond this + frozen session evidence = orphaned task
     orphan_silence_s: int = 180
 
+    # --- self-improvement ---------------------------------------------------------
+    # When on, a workflow that reaches a terminal state gets exactly one
+    # consolidated Claudio request (postmortem + collected feedback) whose
+    # answer is stored as improvement proposals. Off by default: it costs an
+    # agent run per finished workflow and every proposal needs triage.
+    improvements_analysis_enabled: bool = False
+
     # --- misc ----------------------------------------------------------------------------
     role: str = "planner"
 
@@ -306,6 +313,16 @@ def get_settings() -> Settings:
 
 def reset_settings_cache() -> None:
     get_settings.cache_clear()
+
+
+def improvements_analysis_enabled(settings: Optional[Settings] = None) -> bool:
+    """Whether terminated workflows get a self-improvement analysis pass.
+
+    Reads :attr:`Settings.improvements_analysis_enabled`, which defaults to
+    ``False`` so the capability is dark unless an operator opts in.
+    """
+    settings = settings or get_settings()
+    return bool(getattr(settings, "improvements_analysis_enabled", False))
 
 
 #: Settings the operator may tune at runtime from the UI (planner-side only;
