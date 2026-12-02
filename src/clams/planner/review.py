@@ -445,20 +445,27 @@ def _recover_conflict(conn, workflow_id: str) -> tuple[Optional[list[str]], str]
     return None, ""
 
 
-def enqueue_conflict_resolution(conn, workflow_id: str, wf, settings,
-                                *, conflicted: Optional[list[str]] = None,
-                                detail: str = "") -> Optional[str]:
-    """Create a pre-planned single-task workflow that resolves the conflict.
+#: plan_json marker for pre-planned workflows whose replan must bypass the
+#: LLM (see _resolution_plan and plan._deterministic_replan).
+RESOLUTION_KIND = "merge_conflict_resolution"
 
-    The planner cannot touch git, so the resolution is ordinary task work:
-    the executor seeds a fresh worktree from the current base tip, the agent
-    runs ``git merge <integration_ref>``, resolves the conflicts preserving
-    both sides, and commits. The evidence gate proves the merge landed
-    (ancestor check + no conflict markers + clean tree), and the done path
-    then merges that task's branch onto the base branch for real — which also
-    makes cleanup_merged_branches delete the now-merged stranded branches.
 
-    Returns the new workflow id, or None when the repo cannot be resolved.
+def _resolution_plan(conn, workflow_id: str, wf, settings,
+                     *, conflicted: Optional[list[str]] = None,
+                     detail: str = "") -> Optional[tuple[str, dict]]:
+    """Build the deterministic single-task plan resolving workflow_id's
+    merge conflict. Returns ``(goal, plan)`` or None when the repo cannot be
+    resolved.
+
+    The plan document doubles as the workflow's ``plan_json``: the
+    ``deterministic`` marker tells ``plan_workflow`` to rebuild this same
+    brief on replan instead of letting the LLM re-derive it from the goal
+    text alone (live finding: an LLM replan of a resolution workflow
+    discarded the hand-built brief and minted an unsatisfiable gate —
+    ``--is-ancestor ... refs/heads/main`` inside a worktree — burning the
+    whole resolution budget). The conflicted files and merge output are
+    re-recovered from the recorded evidence, so a replan sees the same
+    context the original creation did.
     """
     repo = _wf_repo(conn, wf)
     if not repo:
@@ -496,10 +503,48 @@ def enqueue_conflict_resolution(conn, workflow_id: str, wf, settings,
             "! grep -rIl '^<<<<<<< ' . --exclude-dir=.git",
         ],
     }
+    entry = {
+        "title": goal,
+        "objective": objective,
+        "acceptance": acceptance,
+        "depends_on": [],
+        "max_attempts": getattr(settings, "max_attempts", 3),
+        "brief": brief,
+    }
+    return goal, {"tasks": [entry], "deterministic": RESOLUTION_KIND,
+                  "source_workflow": workflow_id, "repo": repo,
+                  "base_ref": base_ref}
+
+
+def enqueue_conflict_resolution(conn, workflow_id: str, wf, settings,
+                                *, conflicted: Optional[list[str]] = None,
+                                detail: str = "") -> Optional[str]:
+    """Create a pre-planned single-task workflow that resolves the conflict.
+
+    The planner cannot touch git, so the resolution is ordinary task work:
+    the executor seeds a fresh worktree from the current base tip, the agent
+    runs ``git merge <integration_ref>``, resolves the conflicts preserving
+    both sides, and commits. The evidence gate proves the merge landed
+    (ancestor check + no conflict markers + clean tree), and the done path
+    then merges that task's branch onto the base branch for real — which also
+    makes cleanup_merged_branches delete the now-merged stranded branches.
+
+    The plan is stamped into ``plan_json`` with the deterministic marker so a
+    later replan rebuilds this brief instead of asking the LLM (§ _resolution_plan).
+
+    Returns the new workflow id, or None when the repo cannot be resolved.
+    """
+    built = _resolution_plan(conn, workflow_id, wf, settings,
+                             conflicted=conflicted, detail=detail)
+    if built is None:
+        return None
+    goal, plan = built
+    entry = plan["tasks"][0]
     wf2 = repo_workflows.create_workflow(conn, wf["project_id"], "adhoc", goal)
-    repo_tasks.create_task(conn, wf2, 1, goal, objective, acceptance, brief,
-                           max_attempts=getattr(settings, "max_attempts", 3))
-    repo_workflows.set_status(conn, wf2, "running")
+    repo_tasks.create_task(conn, wf2, 1, entry["title"], entry["objective"],
+                           entry["acceptance"], entry["brief"],
+                           depends_on=[], max_attempts=entry["max_attempts"])
+    repo_workflows.set_plan(conn, wf2, plan, status="running")
     repo_events.append_event(conn, "workflow", workflow_id, "info",
                              f"conflict-resolution workflow {wf2} created")
     repo_events.append_event(conn, "workflow", wf2, "info",

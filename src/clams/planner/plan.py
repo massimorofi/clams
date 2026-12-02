@@ -164,15 +164,79 @@ def _planner_context(conn, workflow_id: str, prior, settings) -> str:
     return prompts.render(conn, "plan_replan", prior="\n".join(lines))
 
 
+def _deterministic_replan(conn, workflow_id: str, wf, settings) -> str:
+    """Replan a marker-carrying pre-planned workflow without the LLM.
+
+    Returns the new workflow status, or '' when this is not a deterministic
+    workflow (or its source is gone — then the LLM path is the fallback).
+
+    Conflict-resolution workflows are created with a hand-built brief whose
+    gates are only satisfiable inside the seeded worktree; an LLM replan sees
+    just the goal text and re-derives both (badly — live finding: it minted
+    ``--is-ancestor ... refs/heads/main``, unsatisfiable in a worktree, and
+    burned the resolution budget). Rebuild the identical plan from the
+    recorded conflict evidence, swap it in, and re-queue the task the failure
+    terminalised — reconcile never resurrects reused rows on its own.
+    """
+    raw = wf["plan_json"] if "plan_json" in wf.keys() else None
+    if not raw:
+        return ""
+    try:
+        stored = json.loads(raw)
+    except (TypeError, ValueError):
+        return ""
+    from . import review
+    if (not isinstance(stored, dict)
+            or stored.get("deterministic") != review.RESOLUTION_KIND):
+        return ""
+    src = stored.get("source_workflow") or ""
+    src_wf = repo_workflows.get_workflow(conn, src)
+    if src_wf is None:
+        return ""
+    built = review._resolution_plan(conn, src, src_wf, settings)
+    if built is None:
+        return ""
+    _goal, plan = built
+    with immediate(conn):
+        result = reconcile.apply_replanned_plan(conn, workflow_id,
+                                                [dict(e) for e in
+                                                 plan["tasks"]])
+        # revive the task the failure terminalised (reused rows keep their
+        # status; only failed/blocked/cancelled need the nudge back)
+        revived = 0
+        for task_id in result["reused"].values():
+            row = repo_tasks.get_task(conn, task_id)
+            if row is not None and row["status"] in ("failed", "blocked",
+                                                     "cancelled"):
+                conn.execute(
+                    "UPDATE tasks SET status='pending', attempt=0, "
+                    "lease_token=NULL, lease_expires_at=NULL, "
+                    "executor_id=NULL, updated_at=? WHERE task_id=?",
+                    (utcnow_s(), task_id))
+                revived += 1
+        repo_workflows.set_plan(conn, workflow_id, plan, status="running")
+        repo_events.append_event(
+            conn, "workflow", workflow_id, "info",
+            "deterministic replan: resolution brief rebuilt from the "
+            f"recorded conflict evidence, {revived} task(s) re-queued")
+        repo_alerts.clear_alert(conn, "plan")
+    return "running"
+
+
 def plan_workflow(conn, claudio_p, settings, workflow_id: str,
                   repo: str, base_ref: str = "main") -> str:
     """Plan one workflow. Returns new workflow status.
 
-    Invalid plan -> one repair retry -> else blocked + alert.
+    Invalid plan -> one repair retry -> else blocked + alert. A workflow
+    whose stored plan carries the deterministic marker is replanned without
+    any LLM call (_deterministic_replan).
     """
     wf = repo_workflows.get_workflow(conn, workflow_id)
     if wf is None:
         raise ValueError(f"unknown workflow {workflow_id}")
+    det = _deterministic_replan(conn, workflow_id, wf, settings)
+    if det:
+        return det
     goal = wf["goal"]
     session_id = planner_session(conn, workflow_id)
     # the objective is recorded as an event so the capsule carries the goal the

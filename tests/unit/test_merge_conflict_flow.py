@@ -179,6 +179,55 @@ def test_recover_conflict_falls_back_to_alert_text(db):
     assert "CONFLICT" in detail
 
 
+def test_enqueue_stamps_deterministic_marker(db):
+    """The resolution workflow's plan_json carries the marker + source so a
+    replan can rebuild the brief without the LLM."""
+    s = Settings(_env_file=None)
+    wf = _done_workflow(db, s)
+    _integrated_fail(db, s, wf)
+    wf2 = enqueue_conflict_resolution(
+        db, wf, repo_workflows.get_workflow(db, wf), s)
+    plan = json.loads(repo_workflows.get_workflow(db, wf2)["plan_json"])
+    assert plan["deterministic"] == "merge_conflict_resolution"
+    assert plan["source_workflow"] == wf
+    assert len(plan["tasks"]) == 1
+
+
+class _NoLLM:
+    def chat(self, *a, **k):
+        raise AssertionError(
+            "deterministic workflow must not reach the planning LLM")
+
+
+def test_replan_of_resolution_workflow_skips_llm(db):
+    """A failed resolution task replans to the SAME hand-built brief — the
+    live finding was the LLM replan discarding it and minting an
+    unsatisfiable gate (--is-ancestor ... refs/heads/main in a worktree)."""
+    from clams.planner.plan import plan_workflow
+    from clams.planner.review import review_workflow
+    s = Settings(_env_file=None, merge_conflict_policy="auto")
+    wf = _done_workflow(db, s)
+    _integrated_fail(db, s, wf)
+    wf2 = repo_workflows.list_by_status(db, "running")[0]["workflow_id"]
+    # the resolution agent fails its task -> review replans
+    db.execute("UPDATE tasks SET status='failed' WHERE workflow_id=?", (wf2,))
+    review_workflow(db, wf2, s)
+    assert repo_workflows.get_workflow(db, wf2)["status"] == "planning"
+
+    assert plan_workflow(db, _NoLLM(), s, wf2, "o/r", "main") == "running"
+    assert repo_workflows.get_workflow(db, wf2)["status"] == "running"
+    task = repo_tasks.list_tasks(db, wf2)[0]
+    assert task["status"] == "pending"      # revived for another attempt
+    assert task["attempt"] == 0
+    brief = json.loads(task["brief_json"])
+    integ = contracts.integration_branch(wf)
+    assert any(integ in c for c in brief["run"])
+    assert "docker-compose.yml" in brief["objective"]  # evidence re-recovered
+    # and the marker survives, so a second failure replans deterministically
+    assert json.loads(
+        repo_workflows.get_workflow(db, wf2)["plan_json"])["deterministic"]
+
+
 def test_enqueue_conflict_resolution_needs_repo(db):
     s = Settings(_env_file=None)
     pid = repo_projects.upsert_project(db, "")  # project without a repo
