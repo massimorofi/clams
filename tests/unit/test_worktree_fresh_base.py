@@ -110,6 +110,35 @@ def test_diverged_local_branch_is_not_touched(origin, tmp_path):
     assert not (path / "fix.txt").exists()
 
 
+def test_fetch_aborts_abandoned_merge_in_clone(origin, tmp_path):
+    """An agent that ran `git merge` inside the clone and left it conflicted
+    must not freeze the base tip: fetch() aborts the abandoned merge so the
+    fast-forward can land again (live finding: #191 resolution agents
+    poisoned the clone twice and worktrees silently re-seeded from stale
+    main)."""
+    remote, _seed = origin
+    wt = WorktreeManager(tmp_path / "work", remote_url_template=str(remote))
+    wt.add("o/r", "t1", 1, "main")
+    clone = wt.repo_dir("o/r")
+    # a branch conflicting with main, merged into the clone's checkout and
+    # abandoned mid-conflict — exactly the state a rogue agent leaves behind
+    _git("checkout", "-b", "bad", cwd=clone)
+    (clone / "hello.txt").write_text("bad side\n")
+    _git("add", ".", cwd=clone)
+    _git("commit", "-m", "bad", cwd=clone)
+    _git("checkout", "main", cwd=clone)
+    (clone / "hello.txt").write_text("main side\n")
+    _git("commit", "-am", "main moves", cwd=clone)
+    subprocess.run(["git", "merge", "bad"], cwd=str(clone), check=False,
+                   capture_output=True, text=True,
+                   env={**os.environ, **GIT_IDENTITY})
+    assert (clone / ".git" / "MERGE_HEAD").exists()
+
+    wt.fetch("o/r")
+    assert not (clone / ".git" / "MERGE_HEAD").exists()
+    assert (clone / "hello.txt").read_text() == "main side\n"
+
+
 def test_add_survives_unreachable_remote(origin, tmp_path):
     """Fetch is best-effort: an offline or credential-less remote must not
     block dispatch — seeding falls back to the local refs (old behaviour)."""

@@ -391,7 +391,8 @@ def _handle_merge_conflict(conn, msg, settings, *, gh_enabled: bool) -> None:
     repo_events.append_event(
         conn, "workflow", msg.workflow_id, "error",
         f"merge into {msg.base_ref} failed (conflicts: "
-        f"{', '.join(files) if files else 'unparsed'})")
+        f"{', '.join(files) if files else 'unparsed'})",
+        data={"conflicted": files, "detail": (msg.detail or "")[:1500]})
     if policy == "auto" and wf is not None:
         enqueue_conflict_resolution(conn, msg.workflow_id, wf, settings,
                                     conflicted=files, detail=msg.detail)
@@ -415,6 +416,35 @@ def _handle_merge_conflict(conn, msg, settings, *, gh_enabled: bool) -> None:
             idempotency_key=key)
 
 
+def _recover_conflict(conn, workflow_id: str) -> tuple[Optional[list[str]], str]:
+    """Recover the conflict context recorded when the merge failed.
+
+    The ``integrate --agent`` command path carries no merge output — the
+    conflict happened earlier, possibly long before the operator answers the
+    question. Without the file list the agent burns its turn budget
+    rediscovering the conflicts (live finding: #191 resolution attempts died
+    mid-discovery). Prefer the structured event the conflict handler wrote;
+    fall back to parsing the alert text (which embeds the raw git output) so
+    conflicts recorded before the event carried data are still recoverable.
+    """
+    for e in conn.execute(
+            "SELECT data FROM events WHERE scope='workflow' AND ref=? "
+            "AND data IS NOT NULL ORDER BY ts DESC", (workflow_id,)):
+        try:
+            d = json.loads(e["data"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(d, dict) and "conflicted" in d:
+            return d["conflicted"], d.get("detail", "")
+    row = conn.execute(
+        "SELECT message FROM alerts WHERE message LIKE ? "
+        "ORDER BY created_at DESC LIMIT 1",
+        (f"workflow {workflow_id}: could not merge into%",)).fetchone()
+    if row:
+        return _conflict_files(row["message"]), row["message"]
+    return None, ""
+
+
 def enqueue_conflict_resolution(conn, workflow_id: str, wf, settings,
                                 *, conflicted: Optional[list[str]] = None,
                                 detail: str = "") -> Optional[str]:
@@ -435,6 +465,8 @@ def enqueue_conflict_resolution(conn, workflow_id: str, wf, settings,
         return None
     base_ref = _wf_base_ref(conn, workflow_id)
     integ = contracts.integration_branch(workflow_id)
+    if conflicted is None and not detail:
+        conflicted, detail = _recover_conflict(conn, workflow_id)
     files = ", ".join(conflicted or []) or "(see the merge output below)"
     goal = f"Land workflow {workflow_id} on {base_ref} (resolve merge conflicts)"
     objective = (

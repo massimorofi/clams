@@ -152,6 +152,23 @@ class WorktreeManager:
         except GitError as exc:
             log.warning("fetch failed for %s: %s", repo, exc)
             return
+        # An agent that ran `git merge` inside the clone itself and abandoned
+        # it leaves MERGE_HEAD + a conflicted index, which makes the ff-only
+        # below refuse — silently re-freezing the local base tip at the
+        # stale-seed bug fix 1 was meant to kill (live finding: #191
+        # resolution agents poisoned the clone twice). The clone checkout is
+        # scratch state (the real refs live on origin), so abort the
+        # abandoned merge and let the fast-forward proceed.
+        try:
+            mp = _run(["git", "rev-parse", "--git-path", "MERGE_HEAD"],
+                      cwd=clone).strip()
+            mpp = Path(mp) if Path(mp).is_absolute() else clone / mp
+            if mp and mpp.exists():
+                log.warning("clone %s: aborting abandoned in-progress merge",
+                            repo)
+                _run(["git", "merge", "--abort"], cwd=clone)
+        except GitError:
+            pass
         head = ""
         try:
             head = _run(["git", "symbolic-ref", "--short", "HEAD"],

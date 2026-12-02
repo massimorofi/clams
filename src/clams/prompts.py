@@ -50,6 +50,10 @@ Return exactly one JSON object, with no Markdown fence or surrounding prose:
 "run":["shell command"],"writable":["glob"],"forbidden":["glob"],
 "depends_on":[]}}]}}
 
+Answer directly from the goal text alone: do not call tools, run commands,
+read files, or explore the repository — everything needed is in this prompt,
+and a reply that is not the JSON object fails the workflow.
+
 The array position is the task's 1-based sequence index; do not emit a \
 sequence_index field. The plan must contain 1 through {max_tasks} tasks — \
 never more than five. Use only as many tasks as the goal requires; do not \

@@ -16,6 +16,7 @@ from clams.config import Settings
 from clams.db import repo_outbox, repo_projects, repo_tasks, repo_workflows
 from clams.planner.review import (
     _conflict_files,
+    _recover_conflict,
     apply_event,
     enqueue_conflict_resolution,
 )
@@ -147,6 +148,35 @@ def test_plain_integrate_command_unchanged(db):
     assert db.execute("SELECT COUNT(*) n FROM workflows").fetchone()["n"] == 1
     kinds = [d["kind"] for d in repo_outbox.claim_due(db)]
     assert "bus_publish" in kinds  # the WorkflowIntegrate request
+
+
+def test_command_path_recovers_conflict_context(db):
+    """`integrate --agent` carries no merge output; the resolution task must
+    still get the conflicted files from the recorded failure — live finding:
+    the #191 agent burned turns rediscovering conflicts it was never told."""
+    s = Settings(_env_file=None)
+    wf = _done_workflow(db, s)
+    _integrated_fail(db, s, wf)  # records the event (with data) + the alert
+    wf2 = enqueue_conflict_resolution(
+        db, wf, repo_workflows.get_workflow(db, wf), s)
+    obj = json.loads(repo_tasks.list_tasks(db, wf2)[0]["brief_json"])[
+        "objective"]
+    assert "docker-compose.yml" in obj
+    assert "CONFLICT" in obj  # the merge output travelled with the file list
+
+
+def test_recover_conflict_falls_back_to_alert_text(db):
+    """Conflicts recorded before the event carried data are still recoverable
+    by parsing the alert message (which embeds the raw git output)."""
+    s = Settings(_env_file=None)
+    wf = _done_workflow(db, s)
+    from clams.db import repo_alerts
+    repo_alerts.raise_alert(db, "workflow", "error",
+                            f"workflow {wf}: could not merge into main: "
+                            f"{REAL_DETAIL[:600]}")
+    files, detail = _recover_conflict(db, wf)
+    assert "frontend/src/App.tsx" in files
+    assert "CONFLICT" in detail
 
 
 def test_enqueue_conflict_resolution_needs_repo(db):
