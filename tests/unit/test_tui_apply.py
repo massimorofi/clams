@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import pytest
 
-from clams.db import connect, migrate
-from clams_admin.tui.app import validate_input
-from clams_admin.tui.client import Client
-from clams_admin.tui.model import build_model
+pytest.importorskip("textual")  # the tui extra is optional; skip, don't error
+
+from clams.db import connect, migrate  # noqa: E402
+from clams_admin.tui.app import validate_input  # noqa: E402
+from clams_admin.tui.client import Client  # noqa: E402
+from clams_admin.tui.model import build_model  # noqa: E402
 
 
 @pytest.fixture()

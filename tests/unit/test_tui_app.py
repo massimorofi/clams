@@ -1,10 +1,14 @@
 """Headless smoke test of the Textual app (offline mode, no real API)."""
 from __future__ import annotations
 
-from textual.widgets import DataTable
+import pytest
 
-from clams_admin.tui.app import ConfigTui
-from clams_admin.tui.client import Client
+pytest.importorskip("textual")  # the tui extra is optional; skip, don't error
+
+from textual.widgets import DataTable  # noqa: E402
+
+from clams_admin.tui.app import ConfigTui  # noqa: E402
+from clams_admin.tui.client import Client  # noqa: E402
 
 
 async def test_app_boots_offline_and_fills_table(tmp_path, monkeypatch):
