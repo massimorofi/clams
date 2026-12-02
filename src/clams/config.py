@@ -121,6 +121,16 @@ class Settings(BaseSettings):
     # origin whose tips are fully merged into the pushed sha. Unmerged branches
     # (stranded work) are never touched. Env-only, like merge_to_base_on_done.
     cleanup_merged_branches: bool = True
+    # what the done-path merge-to-base does when the merge CONFLICTS:
+    #   question (default) — alert + a question comment on the workflow's
+    #     GitHub issue; the operator answers with
+    #     `clams workflow integrate <id> --agent` (agent resolves) or by
+    #     resolving manually and re-running plain `integrate`.
+    #   auto — skip the asking: immediately create a resolution workflow
+    #     whose agent resolves the conflicts and re-lands the work.
+    #   alert — legacy behaviour: alert only, nothing else.
+    # Env-only, like the two above (CLAMS_MERGE_CONFLICT_POLICY).
+    merge_conflict_policy: str = "question"
 
     # --- workflow context -----------------------------------------------------------
     # per_task: a fresh Claudio session per task (legacy behaviour).
@@ -368,6 +378,7 @@ SETTINGS_GROUPS: dict[str, str] = {
     "keep_failed_worktree_hours": "executor",
     "merge_to_base_on_done": "executor",
     "cleanup_merged_branches": "executor",
+    "merge_conflict_policy": "executor",
     "planner_cycle_s": "planner loop", "intake_every_n_cycles": "planner loop",
     "planner_heartbeat_max_age_s": "planner loop", "events_batch": "planner loop",
     "events_block_ms": "planner loop", "stall_alert_minutes": "planner loop",

@@ -36,20 +36,14 @@ def _apply(conn, msg, settings, *, gh_enabled: bool) -> str:
 
     if t == "workflow.integrated":
         # the executor owns git, so it reports back; a failed merge means the
-        # workflow's work is stranded on the integration ref and needs a human
+        # workflow's work is stranded on the integration ref
         if msg.ok:
             repo_events.append_event(
                 conn, "workflow", msg.workflow_id, "info",
                 f"merged into {msg.base_ref} ({msg.detail})")
         else:
-            repo_alerts.raise_alert(
-                conn, "workflow", "error",
-                f"workflow {msg.workflow_id}: could not merge into "
-                f"{msg.base_ref}: {msg.detail[:600]} — resolve the conflict, "
-                f"then run: clams workflow integrate {msg.workflow_id}")
-            repo_events.append_event(
-                conn, "workflow", msg.workflow_id, "error",
-                f"merge into {msg.base_ref} failed")
+            _handle_merge_conflict(conn, msg, settings,
+                                   gh_enabled=gh_enabled)
         return "applied"
 
     if t == "task.started":
@@ -301,15 +295,7 @@ def enqueue_integration(conn, workflow_id: str, wf, settings,
     repo = _wf_repo(conn, wf)
     if not repo:
         return
-    base_ref = "main"
-    for t in repo_tasks.list_tasks(conn, workflow_id):
-        try:
-            brief = json.loads(t["brief_json"] or "{}")
-        except (TypeError, ValueError):
-            continue
-        if brief.get("base_ref"):
-            base_ref = brief["base_ref"]
-            break
+    base_ref = _wf_base_ref(conn, workflow_id)
     msg = contracts.WorkflowIntegrate(
         workflow_id=workflow_id, repo=repo,
         integration_branch=contracts.integration_branch(workflow_id),
@@ -319,3 +305,145 @@ def enqueue_integration(conn, workflow_id: str, wf, settings,
         {"stream": settings.stream_tasks,
          "msg": json.loads(contracts.dump_message(msg))},
         idempotency_key=f"integrate:{workflow_id}{key_suffix}")
+
+
+def _wf_base_ref(conn, workflow_id: str) -> str:
+    """The workflow's base branch: the first task brief that names one, else
+    'main'. Shared by the integrate request and the conflict resolution."""
+    for t in repo_tasks.list_tasks(conn, workflow_id):
+        try:
+            brief = json.loads(t["brief_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if brief.get("base_ref"):
+            return brief["base_ref"]
+    return "main"
+
+
+def _conflict_files(detail: str) -> list[str]:
+    """Pull the conflicted paths out of a git merge failure message.
+
+    Plain string scan (no regex): git prints ``CONFLICT (content): Merge
+    conflict in <path>`` and ``CONFLICT (add/add): Merge conflict in <path>``
+    lines; anything whose tail after ' in ' looks like a path is collected,
+    de-duplicated, order preserved. Best-effort: an unparseable detail just
+    yields an empty list and the raw text still travels to the operator.
+    """
+    files: list[str] = []
+    for line in (detail or "").splitlines():
+        if "CONFLICT" not in line or " in " not in line:
+            continue
+        tail = line.rsplit(" in ", 1)[1].strip()
+        # a path looks like it has a dir separator or a file extension
+        if tail and ("/" in tail or "." in tail) and tail not in files:
+            files.append(tail)
+    return files
+
+
+def _handle_merge_conflict(conn, msg, settings, *, gh_enabled: bool) -> None:
+    """A conflicted done-path merge: alert, then act per merge_conflict_policy.
+
+    The merge is aborted and nothing pushed (merge_to_base is transactional by
+    construction), so the workflow's work sits on the integration ref. Legacy
+    behaviour stopped at the alert — an operator had to resolve the conflict by
+    hand. Now the default ('question') also asks on the workflow's GitHub issue
+    how to proceed, and 'auto' answers it itself by creating a resolution
+    workflow whose agent does the merge and the conflict resolution as normal
+    gate-checked task work.
+    """
+    wf = repo_workflows.get_workflow(conn, msg.workflow_id)
+    files = _conflict_files(msg.detail)
+    file_list = ", ".join(f"`{f}`" for f in files) if files else "(see merge output)"
+    policy = getattr(settings, "merge_conflict_policy", "question")
+    repo_alerts.raise_alert(
+        conn, "workflow", "error",
+        f"workflow {msg.workflow_id}: could not merge into "
+        f"{msg.base_ref}: {msg.detail[:600]} — options: let Clams' agent "
+        f"resolve it (clams workflow integrate {msg.workflow_id} --agent) "
+        f"or resolve manually then run: clams workflow integrate "
+        f"{msg.workflow_id}")
+    repo_events.append_event(
+        conn, "workflow", msg.workflow_id, "error",
+        f"merge into {msg.base_ref} failed (conflicts: "
+        f"{', '.join(files) if files else 'unparsed'})")
+    if policy == "auto" and wf is not None:
+        enqueue_conflict_resolution(conn, msg.workflow_id, wf, settings,
+                                    conflicted=files, detail=msg.detail)
+    elif (policy == "question" and gh_enabled and wf is not None
+          and wf["gh_issue_number"]):
+        key = f"gh:gh_comment:{msg.workflow_id}:merge-conflict"
+        repo_outbox.enqueue(
+            conn, "gh_comment",
+            {"repo": _wf_repo(conn, wf), "issue": wf["gh_issue_number"],
+             "body": f"**Clams needs input: automatic merge into "
+                     f"`{msg.base_ref}` conflicted.**\n\n"
+                     f"Conflicting files: {file_list}\n\n"
+                     f"How should Clams land this workflow?\n"
+                     f"1. `clams workflow integrate {msg.workflow_id} "
+                     f"--agent` — an agent resolves the conflicts (both "
+                     f"sides preserved) and the work re-lands automatically\n"
+                     f"2. resolve manually on a branch, then "
+                     f"`clams workflow integrate {msg.workflow_id}`\n\n"
+                     f"<!-- {key} -->",
+             "idempotency_key": key},
+            idempotency_key=key)
+
+
+def enqueue_conflict_resolution(conn, workflow_id: str, wf, settings,
+                                *, conflicted: Optional[list[str]] = None,
+                                detail: str = "") -> Optional[str]:
+    """Create a pre-planned single-task workflow that resolves the conflict.
+
+    The planner cannot touch git, so the resolution is ordinary task work:
+    the executor seeds a fresh worktree from the current base tip, the agent
+    runs ``git merge <integration_ref>``, resolves the conflicts preserving
+    both sides, and commits. The evidence gate proves the merge landed
+    (ancestor check + no conflict markers + clean tree), and the done path
+    then merges that task's branch onto the base branch for real — which also
+    makes cleanup_merged_branches delete the now-merged stranded branches.
+
+    Returns the new workflow id, or None when the repo cannot be resolved.
+    """
+    repo = _wf_repo(conn, wf)
+    if not repo:
+        return None
+    base_ref = _wf_base_ref(conn, workflow_id)
+    integ = contracts.integration_branch(workflow_id)
+    files = ", ".join(conflicted or []) or "(see the merge output below)"
+    goal = f"Land workflow {workflow_id} on {base_ref} (resolve merge conflicts)"
+    objective = (
+        f"The finished workflow {workflow_id} could not be merged into "
+        f"`{base_ref}` automatically: the merge conflicted.\n\n"
+        f"Conflicting files: {files}\n\n"
+        f"Merge output:\n```\n{(detail or '')[:1500]}\n```\n\n"
+        f"In this worktree run `git merge --no-edit {integ}` — the ref "
+        f"exists in the shared clone. Resolve every conflict preserving "
+        f"BOTH sides' intent: the base branch moved and this workflow's "
+        f"gate-passed work must survive; read the conflicted hunks instead "
+        f"of picking a side blindly. After resolving, `git add` the files "
+        f"and `git commit --no-edit` to conclude the merge. Do not push, do "
+        f"not rebase, do not squash.")
+    acceptance = (
+        f"HEAD has {integ} as an ancestor, no conflict markers remain "
+        f"anywhere in the tree, and the worktree is clean.")
+    brief = {
+        "objective": objective,
+        "acceptance": acceptance,
+        "repo": repo,
+        "base_ref": base_ref,
+        "writable": ["**"],
+        "forbidden": [".env", "**/*.db"],
+        "run": [
+            f"git merge-base --is-ancestor {integ} HEAD",
+            "! grep -rIl '^<<<<<<< ' . --exclude-dir=.git",
+        ],
+    }
+    wf2 = repo_workflows.create_workflow(conn, wf["project_id"], "adhoc", goal)
+    repo_tasks.create_task(conn, wf2, 1, goal, objective, acceptance, brief,
+                           max_attempts=getattr(settings, "max_attempts", 3))
+    repo_workflows.set_status(conn, wf2, "running")
+    repo_events.append_event(conn, "workflow", workflow_id, "info",
+                             f"conflict-resolution workflow {wf2} created")
+    repo_events.append_event(conn, "workflow", wf2, "info",
+                             f"resolves the merge conflict of {workflow_id}")
+    return wf2

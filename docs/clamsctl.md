@@ -43,7 +43,7 @@ clams status [--json]                 status snapshot (human-readable; --json fo
 clams monitor [--json] [--since-hours N]  zero-LLM monitoring report (default window 24 h)
 clams command pause|resume --by WHO   queue a control command
 clams workflow context <id> [--render|--json]  context events, capsule, usage
-clams workflow integrate <id> [--by WHO]  re-request a done workflow's merge onto its base branch
+clams workflow integrate <id> [--by WHO] [--agent]  re-request a done workflow's merge onto its base branch (--agent: an agent resolves the conflicts)
 clams workflow memory <project> [--list|--prune]  list or prune promoted project memories
 clams healthcheck planner|executor|api  container healthcheck (exit 0 = healthy)
 ```
@@ -52,6 +52,19 @@ clams healthcheck planner|executor|api  container healthcheck (exit 0 = healthy)
 the integration on `done` is best-effort (a conflict with a moving base branch
 is alerted once and never retried), so after a human resolves the conflict this
 command queues an `integrate` control command and the executor merges again.
+
+With `--agent` you do not resolve anything by hand: the command answers the
+merge-conflict question by creating a **resolution workflow** — a single
+pre-planned task whose agent runs `git merge` of the stranded integration ref
+in a fresh worktree, resolves the conflicts preserving both sides, and commits.
+The evidence gate proves the merge landed (ancestor check + no conflict markers
++ clean tree), the done path then merges it onto the base branch for real, and
+`cleanup_merged_branches` deletes the now-fully-merged task branches.
+
+What happens automatically on a conflict is set by `CLAMS_MERGE_CONFLICT_POLICY`
+(default `question`): `question` alerts and posts the question above on the
+workflow's GitHub issue; `auto` skips the asking and creates the resolution
+workflow immediately; `alert` is the legacy alert-only behaviour.
 
 `clams healthcheck planner` fails when `runtime_state.heartbeat` is older than
 `CLAMS_PLANNER_HEARTBEAT_MAX_AGE_S` (60 s); the executor healthcheck probes
@@ -69,5 +82,6 @@ Kinds: `pause`, `resume`, `cancel` (workflow or task id), `replan` (workflow),
 `prompt_patch` (prompt template overrides), `apply_plan` (submit a plan for a
 workflow directly) and `integrate` (workflow id; re-request the merge of a done
 workflow's work onto its base branch — the recovery path when the automatic
-merge on `done` failed on a conflict). The planner
+merge on `done` failed on a conflict; `payload: {"agent": true}` makes an
+agent resolve the conflicts instead of re-asking for the same merge). The planner
 applies them at the start of the next cycle (5 s), even while paused.

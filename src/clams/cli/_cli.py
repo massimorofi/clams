@@ -83,6 +83,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     wint.add_argument("workflow_id")
     wint.add_argument("--by", default="operator",
                       help="identity recorded on the command (default: operator)")
+    wint.add_argument("--agent", action="store_true",
+                      help="answer a merge-conflict question: create a "
+                           "resolution workflow whose agent merges and "
+                           "resolves the conflicts instead of re-asking for "
+                           "the same merge")
     wint.add_argument("--db", default=None, help="override CLAMS_DB_PATH")
 
     wmem = wsub.add_parser(
@@ -233,7 +238,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                                      limit=args.limit)
         if args.workflow_cmd == "integrate":
             return _workflow_integrate(settings, args.workflow_id,
-                                       by=args.by)
+                                       by=args.by, agent=args.agent)
         if args.workflow_cmd == "memory":
             return _workflow_memory(settings, args.project,
                                     prune=args.prune, as_json=args.json)
@@ -713,7 +718,8 @@ def _command(settings, kind: str, by: str) -> int:
     return 0
 
 
-def _workflow_integrate(settings, workflow_id: str, *, by: str) -> int:
+def _workflow_integrate(settings, workflow_id: str, *, by: str,
+                        agent: bool = False) -> int:
     """``clams workflow integrate <id>`` — re-request a done workflow's merge
     onto the base branch.
 
@@ -722,6 +728,10 @@ def _workflow_integrate(settings, workflow_id: str, *, by: str) -> int:
     After a human resolves the drift, this queues the ``integrate`` control
     command; the planner drains it and asks the executor to merge again
     (same request, same event/alert path as the automatic one).
+
+    With ``--agent`` the command instead answers the merge-conflict question:
+    the planner creates a resolution workflow whose agent performs the merge
+    and resolves the conflicts as gate-checked task work.
     """
     from ..db import connect, repo_commands, repo_workflows
     conn = connect(settings.db_path)
@@ -735,12 +745,18 @@ def _workflow_integrate(settings, workflow_id: str, *, by: str) -> int:
                   f"only a finished workflow's merge can be re-triggered",
                   file=sys.stderr)
             return 1
-        cid = repo_commands.insert_command(conn, "integrate", {}, by,
+        payload = {"agent": True} if agent else {}
+        cid = repo_commands.insert_command(conn, "integrate", payload, by,
                                            target=workflow_id)
     finally:
         conn.close()
-    print(f"integrate command queued as #{cid}; the planner will ask the "
-          f"executor to merge workflow {workflow_id} onto its base branch")
+    if agent:
+        print(f"integrate --agent command queued as #{cid}; the planner will "
+              f"create a resolution workflow whose agent merges workflow "
+              f"{workflow_id} and resolves the conflicts")
+    else:
+        print(f"integrate command queued as #{cid}; the planner will ask the "
+              f"executor to merge workflow {workflow_id} onto its base branch")
     return 0
 
 

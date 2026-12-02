@@ -161,7 +161,8 @@ def _apply(conn, row, *, adhoc_handler=None, gh_client=None,
         return _recover(conn, target, issuer, gh_client=gh_client)
 
     if kind == "integrate":
-        return _integrate(conn, target, issuer, row["command_id"])
+        return _integrate(conn, target, issuer, row["command_id"],
+                          payload=payload)
 
     if kind == "dispose_handoff":
         return _dispose_handoff(conn, payload, issuer, target)
@@ -328,7 +329,8 @@ def _recover(conn, target: Optional[str], issuer: str,
 
 
 def _integrate(conn, target: Optional[str], issuer: str,
-               command_id: int) -> dict[str, Any]:
+               command_id: int, *, payload: Optional[dict] = None
+               ) -> dict[str, Any]:
     """Re-ask the executor to merge a done workflow onto its base branch.
 
     The automatic integration on 'done' is best-effort by design: a conflict
@@ -339,18 +341,32 @@ def _integrate(conn, target: Optional[str], issuer: str,
     path enqueues, keyed on this command's id because the automatic
     idempotency key was spent when the first request was sent.
 
+    ``payload["agent"]`` (the CLI's ``--agent``) is the answer to a merge
+    conflict question: instead of re-asking for the same merge that just
+    conflicted, it creates a resolution workflow whose agent performs the
+    merge and resolves the conflicts as gate-checked task work.
+
     Only 'done' workflows qualify: the integration ref holds the workflow's
     gate-passed work, and merging a non-finished workflow onto the base
     branch is a human call that belongs in git, not in a control command.
     """
     from ..config import get_settings
-    from .review import enqueue_integration
+    from .review import enqueue_conflict_resolution, enqueue_integration
 
     wf = repo_workflows.get_workflow(conn, target or "")
     if wf is None:
         raise ValueError(f"unknown workflow {target}")
     if wf["status"] != "done":
         raise ValueError(f"workflow {target} is {wf['status']}, not done")
+    if (payload or {}).get("agent"):
+        wf2 = enqueue_conflict_resolution(conn, wf["workflow_id"], wf,
+                                          get_settings())
+        if wf2 is None:
+            raise ValueError(f"workflow {target} has no resolvable repo")
+        repo_events.append_event(
+            conn, "workflow", wf["workflow_id"], "info",
+            f"agent conflict resolution requested by {issuer}")
+        return {"workflow": wf["workflow_id"], "resolution_workflow": wf2}
     enqueue_integration(conn, wf["workflow_id"], wf, get_settings(),
                         key_suffix=f":manual:{command_id}")
     repo_events.append_event(conn, "workflow", wf["workflow_id"], "info",
