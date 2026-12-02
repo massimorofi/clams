@@ -23,6 +23,35 @@ export interface Overview {
   paused: boolean;
   paused_by: string | null;
   outbox: Record<string, number>;
+  /**
+   * Server-side answer to "how long until a registered executor counts as
+   * gone" (3 x executor_alive_interval_s, 90s by default). Published on
+   * /api/v1/overview so the SPA stops hardcoding its own 60s guess and the
+   * online/expired verdict matches `clamsctl status`.
+   */
+  executor_offline_after_s?: number | null;
+}
+
+/** Liveness of one compose service, as measured by GET /api/v1/services. */
+export type ServiceStatus = 'up' | 'stale' | 'down' | 'unconfigured';
+
+export interface ServiceHealth {
+  /** Compose service name, e.g. 'executor-runner'. */
+  name: string;
+  /** Measured status; never guessed client-side. */
+  status: ServiceStatus;
+  /** What was actually probed, e.g. 'redis PING redis://redis:6379'. */
+  probe: string;
+  /** Measured heartbeat age in seconds, when the probe is heartbeat-based. */
+  age_s: number | null;
+  /** Failure reason / extra context; empty string when the probe is clean. */
+  detail?: string | null;
+}
+
+export interface ServicesResponse {
+  /** Server clock (UTC ISO) the probes were taken at. */
+  probed_at: string | null;
+  services: ServiceHealth[];
 }
 
 export interface Workflow {

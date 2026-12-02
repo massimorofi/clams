@@ -7,6 +7,7 @@ import type {
   Project,
   PromptsCatalog,
   Question,
+  ServicesResponse,
   TaskDetail,
   Transcript,
   Workflow,
@@ -85,6 +86,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   overview: () => request<Overview>('/overview'),
+
+  /**
+   * Measured liveness of every compose service the UI lists. The API probes
+   * each container server-side (heartbeat age, redis PING, Claudio /healthz,
+   * plain HTTP GET), so the panel reports a measurement instead of a guess.
+   */
+  services: () => request<ServicesResponse>('/services'),
 
   workflows: (status?: string) =>
     request<Workflow[]>(`/workflows${status ? `?status=${encodeURIComponent(status)}` : ''}`),

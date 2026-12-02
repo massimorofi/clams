@@ -7,17 +7,19 @@ import { OverviewView } from './components/Overview';
 import { WorkflowsView } from './components/Workflows';
 import { WorkflowDetailView } from './components/WorkflowDetail';
 import { QuestionsView } from './components/Questions';
+import { AgentsView } from './components/Agents';
 import { ConfigView } from './components/Config';
 import { TaskDrawer } from './components/TaskDrawer';
 import { AdhocModal } from './components/AdhocModal';
 import { Spinner } from './components/ui';
 
-type View = 'overview' | 'workflows' | 'questions' | 'config';
+type View = 'overview' | 'workflows' | 'questions' | 'agents' | 'config';
 
 const NAV: { id: View; label: string }[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'workflows', label: 'Workflows' },
   { id: 'questions', label: 'Questions' },
+  { id: 'agents', label: 'Agents & health' },
   { id: 'config', label: 'Config' },
 ];
 
@@ -281,6 +283,7 @@ export default function App() {
             <WorkflowsView onOpen={setWorkflowId} />
           ))}
         {view === 'questions' && <QuestionsView onOpenTask={setTaskId} />}
+        {view === 'agents' && <AgentsView />}
         {view === 'config' && <ConfigView />}
       </main>
 

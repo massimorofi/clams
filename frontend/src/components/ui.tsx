@@ -39,6 +39,7 @@ const STATUS_CLASSES: Record<string, string> = {
   sent: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
   answered: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
   cleared: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
+  online: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
   // red
   failed: 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300',
   rejected: 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300',

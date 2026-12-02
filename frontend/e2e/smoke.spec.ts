@@ -180,6 +180,55 @@ test.describe('Clams v2 SPA smoke', () => {
     }
   });
 
+  test('agents page: measured service health separated from executor registry', async ({ page }) => {
+    // authoritative measurement straight from the API, so the assertion is
+    // about a real probe result and never about a placeholder string
+    const body = await (await api('/services')).json();
+    const rows = body.services as { name: string; status: string }[];
+    expect(rows.length).toBeGreaterThan(0);
+
+    await authedPage(page);
+    await page.getByRole('button', { name: 'Agents & health' }).click();
+
+    // the two questions stay in two separate panels
+    await expect(page.getByText('Deployment service health')).toBeVisible();
+    await expect(page.getByText('Executor registry')).toBeVisible();
+
+    // header reports a measured count, e.g. "5 of 7 services up" (polled so a
+    // status flipping between the two reads cannot flake the assertion)
+    await expect
+      .poll(async () => {
+        const fresh = await (await api('/services')).json();
+        const header = await page
+          .getByText(/\d+ of \d+ services up/).first().textContent();
+        const freshUp = fresh.services
+          .filter((s: { status: string }) => s.status === 'up').length;
+        return header === `${freshUp} of ${fresh.services.length} services up`;
+      }, { timeout: 20_000, message: 'header does not report the measured up count' })
+      .toBeTruthy();
+
+    // every service row carries the measured status badge the API reported
+    // (scoped to the health table so a random executor id can't match a name)
+    const LABEL: Record<string, string> = {
+      up: 'Up', stale: 'Stale', down: 'Down', unconfigured: 'Not configured',
+    };
+    const healthRows = page.getByRole('table').first().getByRole('row');
+    for (const svc of rows) {
+      const row = healthRows.filter({ hasText: svc.name }).first();
+      await expect(row).toContainText(LABEL[svc.status] ?? svc.status);
+    }
+
+    // the old "we cannot know" placeholder is gone from the page entirely
+    await expect(page.locator('body')).not.toContainText('not exposed');
+
+    // registry online/expired uses the API threshold, not a hardcoded 60s
+    const ov = await (await api('/overview')).json();
+    const threshold = ov.executor_offline_after_s;
+    expect(typeof threshold).toBe('number');
+    await expect(page.getByText(new RegExp(`online in ${threshold}s`)))
+      .toBeVisible();
+  });
+
   test('SSE resumes from Last-Event-ID', async () => {
     // max_events bounds the stream so the request completes
     const r = await fetch(
