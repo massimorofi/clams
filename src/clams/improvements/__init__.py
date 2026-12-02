@@ -3,10 +3,14 @@
 Public surface: :func:`analyze_workflow` (one consolidated Claudio request,
 validated proposals persisted through the improvements repository) and
 :func:`analyze_on_terminal`, the guarded entry point the planner calls when a
-workflow reaches a terminal state.
+workflow reaches a terminal state; plus :func:`actions.apply_action`, the
+action flow that turns one pending improvement into a skill or a GitHub issue
+in the Claudio or Clams project and marks it done.
 """
 from __future__ import annotations
 
+from . import actions
+from .actions import ACTIONS, ActionError, PROJECTS, apply_action
 from .analyzer import (
     ANALYSIS_TIMEOUT_S,
     SOURCE,
@@ -29,9 +33,14 @@ __all__ = [
     "SOURCE",
     "VALID_KINDS",
     "VALID_TARGETS",
+    "ACTIONS",
+    "ActionError",
+    "PROJECTS",
     "AnalysisResult",
+    "actions",
     "analyze_on_terminal",
     "analyze_workflow",
+    "apply_action",
     "build_prompt",
     "existing_keys",
     "gather_feedback",

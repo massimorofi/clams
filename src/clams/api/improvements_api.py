@@ -17,6 +17,13 @@ Routes
     ``{"ids": [...], "decision": "accept"|"refuse"}`` — accept marks the rows
     ``accepted``, refuse deletes them. An unknown decision is a 422 and
     touches nothing.
+``POST /api/improvements/actions``
+    ``{"id": 1, "action": "create_skill"|"create_issue", "project": "Claudio"|"Clams"}``
+    — the action flow over the aggregated learnings: create the skill or the
+    GitHub issue in the target project, and only once that exists mark the
+    improvement ``done`` so it leaves the pending listing. A failed creation
+    answers 502 and leaves the improvement ``pending``; an unknown id is 404
+    and an already-actioned one is 409.
 
 Every applied decision appends a domain event to ``events`` exactly as the
 planner does for workflows, tasks and questions; that table is what the SSE
@@ -34,6 +41,7 @@ from pydantic import BaseModel, Field
 
 from ..db import repo_events, repo_learnings
 from ..db.conn import connect
+from ..improvements import actions
 from . import repo_improvements as repo
 from .auth import check_auth
 
@@ -48,6 +56,12 @@ EVENT_SCOPE = "improvement"
 class DecisionBody(BaseModel):
     ids: List[int] = Field(default_factory=list)
     decision: str = ""
+
+
+class ActionBody(BaseModel):
+    id: int = 0
+    action: str = ""
+    project: str = ""
 
 
 def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
@@ -107,6 +121,19 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
                 "changed_ids": outcome["changed_ids"],
                 "not_found": outcome["not_found"],
                 "event_id": event_id}
+
+    @app.post("/api/improvements/actions")
+    def action_improvement(request: Request, body: ActionBody,
+                           writer: sqlite3.Connection = Depends(writer_dep)):
+        err = check_auth(request, settings.api_token)
+        if err is not None:
+            return err
+        try:
+            return actions.apply_action(writer, settings, body.id, body.action,
+                                        body.project)
+        except actions.ActionError as exc:
+            log.info("improvement action rejected: %s", exc)
+            return JSONResponse({"error": str(exc)}, status_code=exc.status)
 
 
 def _ensure_queue(settings) -> None:

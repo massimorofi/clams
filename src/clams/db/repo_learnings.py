@@ -90,6 +90,14 @@ def insert_learning(conn: sqlite3.Connection, source: str, text: str,
     return int(cur.lastrowid)
 
 
+def get_learning(conn: sqlite3.Connection, learning_id: int) -> Optional[dict]:
+    """One learning by id, or ``None`` when it does not exist."""
+    row = conn.execute(
+        f"SELECT id, source, text, status, created_at FROM {TABLE} WHERE id=?",
+        (int(learning_id),)).fetchone()
+    return dict(row) if row is not None else None
+
+
 def set_status(conn: sqlite3.Connection, learning_id: int,
                status: str) -> bool:
     """Move one learning to ``status``; False when the id is unknown."""

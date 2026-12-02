@@ -4,6 +4,7 @@ injectable so tests never hit the network.
 """
 from __future__ import annotations
 
+import base64
 import logging
 import time
 from typing import Any, Optional
@@ -301,6 +302,25 @@ class GitHubClient:
                 return c.head(self.api_base).status_code < 500
         except Exception:
             return False
+
+    # --------------------------------------------------------------- contents
+    def create_file(self, repo: str, path: str, content: str,
+                    message: str, *, branch: Optional[str] = None) -> dict:
+        """Create one file through the Contents API (``PUT /contents/{path}``).
+
+        Used by the improvement action flow to add a skill artifact to a
+        project repository. GitHub refuses to overwrite an existing path
+        without its blob sha, so a collision surfaces as a ``GitHubError``
+        (409) rather than silently replacing someone else's file.
+        """
+        body: dict[str, Any] = {
+            "message": message,
+            "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+        }
+        if branch:
+            body["branch"] = branch
+        return self._request("PUT", f"/repos/{repo}/contents/{path}",
+                             json_body=body)
 
 
 #: Alias: tickets and docs sometimes spell the class ``GithubClient``.
