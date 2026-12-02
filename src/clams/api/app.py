@@ -25,9 +25,10 @@ from ..db import (repo_alerts, repo_commands, repo_events, repo_executors,
                   repo_questions, repo_runtime, repo_tasks, repo_workflows,
                   connect)
 from ..db import outbox_view, repo_handoffs, repo_progress
-from ..db.conn import db_integrity_ok
+from ..db.conn import db_integrity_ok, utcnow_s
 from ..github.webhooks import (DEFAULT_MAX_BODY_BYTES, WebhookError,
                                process_webhook_body)
+from . import service_probe
 from .auth import check_auth
 from .context_api import context_payload, reset_session
 from .sse import event_stream
@@ -180,7 +181,22 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
             "paused": repo_runtime.is_paused(ro),
             "paused_by": repo_runtime.paused_by(ro),
             "outbox": repo_outbox.counts(ro),
+            # single source of truth for "how long until an executor counts as
+            # gone", so the SPA stops hardcoding its own 60s guess
+            "executor_offline_after_s": service_probe.executor_offline_after_s(settings),
         }
+
+    @app.get(f"{API_PREFIX}/services")
+    def services(ro: sqlite3.Connection = Depends(ro_dep)):
+        """Live liveness of every compose container the UI lists.
+
+        Never a 500: a probe that blows up degrades to a 'down' row.
+        """
+        try:
+            rows = service_probe.probe_all(settings, ro)
+        except Exception:  # noqa: BLE001 - the panel must always render
+            rows = service_probe.degraded_rows(settings)
+        return {"probed_at": utcnow_s(), "services": rows}
 
     @app.get(f"{API_PREFIX}/workflows")
     def workflows(status: Optional[str] = None,
