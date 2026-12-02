@@ -123,7 +123,12 @@ export function OverviewView({
   });
 
   const recent = useMemo(() => {
-    const all = [...(workflows ?? [])].sort((a, b) => activityMs(b) - activityMs(a));
+    // Overview panel shows only currently active/running workflows: terminal
+    // ones (done, failed, cancelled) are excluded here. The dedicated
+    // Workflows tab keeps the full list and its own status filter.
+    const all = [...(workflows ?? [])]
+      .filter((w) => !TERMINAL_WF.has(w.status))
+      .sort((a, b) => activityMs(b) - activityMs(a));
     const groups = new Map<string, Workflow[]>();
     for (const w of all.slice(0, 40)) {
       const key = repoKey(w);
@@ -215,14 +220,14 @@ export function OverviewView({
         <SectionTitle
           right={
             <span className="text-xs text-slate-400">
-              grouped by owner/repository · newest activity first
+              active only · grouped by owner/repository · newest activity first
             </span>
           }
         >
-          Recent workflows
+          Active workflows
         </SectionTitle>
         {recent.length === 0 ? (
-          <Empty>No workflows yet.</Empty>
+          <Empty>No active workflows.</Empty>
         ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
             {recent.map(([repo, items]) => (
