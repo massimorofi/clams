@@ -32,6 +32,7 @@ from . import service_probe
 from .auth import check_auth
 from .context_api import context_payload, reset_session
 from .improvements_api import register_improvements_routes
+from .improvements_ui import register_improvements_ui
 from .sse import event_stream
 
 API_PREFIX = "/api/v1"
@@ -578,6 +579,8 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
     # by the static handler; it reuses check_auth and the deps above.
     register_improvements_routes(app, settings, ro_dep=ro_dep,
                                  writer_dep=writer_dep)
+    register_improvements_ui(app, settings, ro_dep=ro_dep,
+                             writer_dep=writer_dep)
 
     # --------------------------------------------------------------- SPA
     spa = Path(settings.spa_dir)
