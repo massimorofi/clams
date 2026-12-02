@@ -57,8 +57,11 @@ The normal Compose deployment has eight service containers:
 multi-stage build compiles the frontend SPA and packages it into the Clams
 image served by `api`. The same image is the evidence-gate environment: it
 also installs pytest, ruff and claudio's backend/core dependencies, so a task
-plan's `run:` commands execute with the same tools the agent had. The Claudio
-web UI is a different image and service.
+plan's `run:` commands execute with the same tools the agent had. The gate
+additionally scrubs `CLAMS_*` from the subprocess environment: the runner
+container's own wiring (e.g. `CLAMS_DB_PATH=/data/clams.db`) would otherwise
+leak into repo tests that compare shipped defaults against `.env.example`,
+failing an untouched tree. The Claudio web UI is a different image and service.
 
 The Claudio images are external to that build. `docker-compose.yml` sets
 `pull_policy: never` for them, so the required images must already be present
@@ -166,7 +169,11 @@ The Python runner does not open SQLite. For each task dispatch it:
 1. Parses and validates the message; handles unsupported or poison messages
    and sends over-retried messages to the dead-letter stream.
 2. Creates or reuses a repository clone and an isolated Git worktree/branch
-   for that task attempt under `/work`.
+   for that task attempt under `/work`. Before branching a *new* tree the
+   runner fetches and fast-forwards the clone's checked-out base branch onto
+   its remote tip — `fetch` never updates a checked-out branch, so without
+   this every worktree would be cut from the clone-time snapshot and fixes
+   already merged to `main` could never reach a retried task.
 3. Emits `task.started`, then calls Claudio-E's `POST /api/v1/chat` with the
    rendered task prompt, a unique session ID, `approval_mode=off`, and the
    worktree path as the workspace.

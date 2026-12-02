@@ -135,10 +135,40 @@ class WorktreeManager:
             _run(["git", "remote", "set-url", "origin", clean], cwd=d)
 
     def fetch(self, repo: str) -> None:
+        """Fetch refs and fast-forward the clone's checked-out base branch.
+
+        ``fetch`` never updates a checked-out branch, and the clone's checkout
+        is exactly the base branch (``main``) — so the local tip froze at clone
+        time and every worktree cut from ``main`` inherited a stale base. Live
+        finding: the env-parity fix on main could never reach a retried task
+        (#209/#191/#206 all blocked with the fix already merged). Fast-forward
+        the checked-out branch onto its remote tip when the remote is a strict
+        descendant; a dirty or diverged checkout is left alone (best-effort:
+        seeding then proceeds from whatever local ref exists).
+        """
+        clone = self.repo_dir(repo)
         try:
-            _run(["git", "fetch", "--all", "--prune"], cwd=self.repo_dir(repo))
+            _run(["git", "fetch", "--all", "--prune"], cwd=clone)
         except GitError as exc:
             log.warning("fetch failed for %s: %s", repo, exc)
+            return
+        head = ""
+        try:
+            head = _run(["git", "symbolic-ref", "--short", "HEAD"],
+                        cwd=clone).strip()
+            local = self._ref_sha(clone, f"refs/heads/{head}")
+            remote = self._ref_sha(clone, f"refs/remotes/origin/{head}")
+            if remote and remote != local and (
+                    local is None
+                    or self._is_ancestor(clone, local, remote)):
+                _run(["git", "merge", "--ff-only", f"origin/{head}"], cwd=clone)
+                log.info("clone %s: fast-forwarded %s to the remote tip",
+                         repo, head)
+        except GitError as exc:
+            # detached HEAD (symbolic-ref fails) or a dirty/diverged checkout
+            # (merge --ff-only refuses): leave the local ref as it is
+            log.warning("fast-forward of %s (%s) failed: %s",
+                        head or "HEAD", repo, exc)
 
     # --------------------------------------------------------------- worktree
     @staticmethod
@@ -199,6 +229,12 @@ class WorktreeManager:
                 self._chown(path)
                 return path, branch
             self.remove(repo, task_id, attempt, name=name)
+        # Refresh refs before seeding a *new* tree so the task starts from the
+        # current remote tip, not the clone-time snapshot (see fetch()). Only
+        # on the create path: a re-opened per_workflow tree keeps its own
+        # history and must not pay the round-trip. Best-effort — a failed
+        # fetch (offline, credentials) logs and seeds from the local refs.
+        self.fetch(repo)
         # a stale branch from a previous crashed/reaped attempt? reset it.
         # prune first: branch -D refuses a branch still registered as checked
         # out in a worktree dir that no longer exists.

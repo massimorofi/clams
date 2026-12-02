@@ -151,4 +151,17 @@ class EvidenceGate:
         # the gate runs as root -> same trust config as the worktree ops
         env = trust_env(dict(os.environ))
         env.update(self.wt.git_env)
+        # The gate must measure the repo the way a clean checkout would. The
+        # runner container exports Clams' own wiring (CLAMS_DB_PATH=/data/...,
+        # CLAMS_REDIS_URL, CLAMS_API_HOST, ...), and pydantic-settings reads
+        # the process environment — so a repo test that compares shipped
+        # defaults against .env.example fails on an untouched tree. Live
+        # finding: #209/#191/#206 all blocked on test_env_parity's
+        # `assert './data' == '/data'` burning every attempt of three
+        # workflows, while the agent's own verification stayed green because
+        # the Claudio container has no CLAMS_* vars. A repo's conftest scrub
+        # only helps worktrees cut from a base that contains it; the gate's
+        # own environment is Clams' to own, so scrub here as well.
+        for key in [k for k in env if k.startswith("CLAMS_")]:
+            del env[key]
         return env
