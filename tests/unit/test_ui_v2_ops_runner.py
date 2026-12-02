@@ -59,6 +59,19 @@ def fake_bin(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture(autouse=True)
+def _docker_gate_open(monkeypatch):
+    """Keep the Docker availability gate open for this file.
+
+    These tests pin the allowlist and the bounded execution, not the gate;
+    the gate itself (probe -> dispatch vs "Docker is not running") is covered
+    by tests/test_cli_runner_docker_available.py. Stubbing it here keeps the
+    suite independent of whether the host running pytest has a docker binary
+    or a daemon socket.
+    """
+    monkeypatch.setattr(ops_runner, "_probe_docker_available", lambda: True)
+
+
 # ------------------------------------------------- (1) the allowlist is fixed
 def test_allowlist_contains_exactly_the_four_approved_operations():
     assert set(ops_runner.ALLOWED_OPERATIONS) == set(EXPECTED_ARGV)
@@ -292,7 +305,11 @@ def test_ops_runner_contains_no_shell_true():
 
 
 def test_ops_runner_is_standard_library_only():
-    """The allowlist must be importable without fastapi or any web stack."""
+    """The allowlist must be importable without fastapi or any web stack.
+
+    ``clams`` is the package itself (the lazily-imported Docker probe lives
+    there); everything else must be stdlib.
+    """
     tree = ast.parse(MODULE_PATH.read_text())
     imported = set()
     for node in ast.walk(tree):
@@ -300,7 +317,7 @@ def test_ops_runner_is_standard_library_only():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             imported.add(node.module.split(".")[0])
-    non_stdlib = sorted(imported - set(sys.stdlib_module_names))
+    non_stdlib = sorted(imported - set(sys.stdlib_module_names) - {"clams"})
     assert non_stdlib == [], f"ops_runner must not import {non_stdlib}"
 
 

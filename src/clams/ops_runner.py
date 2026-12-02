@@ -41,6 +41,19 @@ The approved operations
 
 Public API: :func:`resolve_operation`, :func:`run_operation`, :func:`catalog`,
 :data:`ALLOWED_OPERATIONS`.
+
+Availability gate
+-----------------
+Before dispatching, :func:`run_operation` runs a fresh Docker reachability
+probe (:func:`clams.docker_avail.docker_available`, which honors
+``DOCKER_HOST`` and the mounted daemon socket). A *definitively unreachable*
+daemon short-circuits with ``error="Docker is not running"`` and no process
+is started; anything else dispatches. The probe is never cached, so a daemon
+that came back is seen on the next command. The old failure mode this
+replaces: the gate lived in ``clamsctl`` as a bare ``docker info``, which
+fails whenever the CLI binary is absent from the app container even though
+the daemon is reachable — every command then returned "Docker is not
+running" while the UI showed the planner/executor containers healthy.
 """
 from __future__ import annotations
 
@@ -54,6 +67,7 @@ from typing import Optional
 __all__ = [
     "ALLOWED_OPERATIONS",
     "DEFAULT_TIMEOUT_SECONDS",
+    "DOCKER_NOT_RUNNING",
     "HEALTHCHECK_ROLES",
     "LOG_SERVICES",
     "MAX_OUTPUT_BYTES",
@@ -67,6 +81,10 @@ __all__ = [
     "run_operation",
     "validate_target",
 ]
+
+#: Error returned (without dispatching) when the Docker probe says the daemon
+#: is definitively unreachable.
+DOCKER_NOT_RUNNING = "Docker is not running"
 
 # ----------------------------------------------------------------- limits
 #: Hard cap on output bytes returned by :func:`run_operation`. Extra output is
@@ -379,6 +397,20 @@ def redact_secrets(text: str) -> str:
 
 
 # ------------------------------------------------------------- execution
+def _probe_docker_available() -> bool:
+    """Fresh Docker reachability probe; True unless the daemon is down.
+
+    Imported lazily so this module stays importable standalone (see the
+    module docstring). A probe that cannot even run must not block dispatch:
+    the runner only refuses on a *substantiated* Docker-down answer.
+    """
+    try:
+        from clams.docker_avail import docker_available
+        return docker_available()
+    except Exception:  # noqa: BLE001 - a broken probe must not eat the command
+        return True
+
+
 def _drain(stream, cap: int, sink: dict) -> None:
     """Read ``stream`` to EOF, keeping at most ``cap`` bytes in ``sink``."""
     total = 0
@@ -414,6 +446,20 @@ def run_operation(op_id, target=None, *, timeout: float = DEFAULT_TIMEOUT_SECOND
     whether output was dropped; ``error`` is ``None`` or a short reason.
     """
     op = resolve_operation(op_id, target)
+
+    if not _probe_docker_available():
+        # The daemon is definitively unreachable (DOCKER_HOST / socket probe
+        # refused): report it directly instead of spawning a child that can
+        # only fail the same way. A recovered daemon is seen on the next call
+        # because the probe is never cached.
+        return {
+            "operation_id": op.operation_id,
+            "argv_label": op.argv_label,
+            "exit_code": None,
+            "output": "",
+            "truncated": False,
+            "error": DOCKER_NOT_RUNNING,
+        }
 
     try:
         budget = float(timeout)
