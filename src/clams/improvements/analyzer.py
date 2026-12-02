@@ -123,21 +123,19 @@ def _row_get(row: Any, key: str, default: Any = "") -> Any:
 def resolve_store(explicit: Any = None) -> Any:
     """The improvements repository, or ``None`` when it is not installed.
 
-    Prefers ``clams.db.repo_improvements`` and falls back to the sibling
-    ``clams.db.repo_proposals`` module, which exposes the same
-    ``insert_proposal``/``list_proposals`` surface for the
-    ``improvement_proposals`` table.
+    Binds to the one canonical repository, ``clams.db.repo_improvements``
+    (``migrations/024_improvement_proposals.sql`` owns its table). It used to
+    try a list of candidate module names and take the first that imported, which
+    silently bound to whichever copy of the queue was importable.
     """
     if explicit is not None:
         return explicit
     if store is not None:
         return store
-    for name in ("clams.db.repo_improvements", "clams.db.repo_proposals"):
-        try:
-            return importlib.import_module(name)
-        except ImportError:
-            continue
-    return None
+    try:
+        return importlib.import_module("clams.db.repo_improvements")
+    except ImportError:
+        return None
 
 
 def resolve_client(settings: Any, explicit: Any = None) -> Any:
