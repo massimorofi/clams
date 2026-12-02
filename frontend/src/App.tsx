@@ -17,16 +17,6 @@ import { TaskDrawer } from './components/TaskDrawer';
 import { AdhocModal } from './components/AdhocModal';
 import { Header } from './components/Header';
 import { NAV_ITEMS, Sidebar, type ViewId } from './components/Sidebar';
-import {
-  Card,
-  Empty,
-  ErrorNote,
-  Loading,
-  SectionTitle,
-  fmtDateTime,
-  statusClass,
-} from './components/ui';
-import type { Project } from './types';
 
 const THEME_KEY = 'clams_theme';
 const RAIL_KEY = 'clams_rail_collapsed';
@@ -57,75 +47,6 @@ function initialTheme(): 'light' | 'dark' {
 function initialView(): ViewId {
   const stored = readStored(VIEW_KEY) as ViewId | null;
   return stored && NAV_ITEMS.some((n) => n.id === stored) ? stored : 'overview';
-}
-
-/* ------------------------------------------------------------- Projects */
-function ProjectsView() {
-  const { data, error, isLoading } = useQuery({
-    queryKey: ['projects'],
-    queryFn: api.projects,
-    refetchInterval: 60000,
-  });
-
-  if (isLoading) return <Loading label="Loading projects…" />;
-  if (error) return <ErrorNote error={error} />;
-
-  const projects = (data ?? []) as Project[];
-  return (
-    <Card>
-      <SectionTitle right={<span className="text-xs text-slate-400">{projects.length} total</span>}>
-        Projects
-      </SectionTitle>
-      {projects.length === 0 ? (
-        <Empty>No projects registered yet.</Empty>
-      ) : (
-        <table className="w-full text-left text-sm">
-          <thead>
-            <tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-400 dark:border-slate-800">
-              <th className="px-4 py-2 font-medium">Repository</th>
-              <th className="px-4 py-2 font-medium">ID</th>
-              <th className="px-4 py-2 font-medium">GitHub project</th>
-              <th className="px-4 py-2 font-medium">Enabled</th>
-              <th className="px-4 py-2 font-medium">Created</th>
-            </tr>
-          </thead>
-          <tbody>
-            {projects.map((p, i) => {
-              const enabled = Number(p.enabled ?? 0) === 1;
-              return (
-                <tr
-                  key={String(p.project_id ?? `${p.repo}-${i}`)}
-                  className="border-b border-slate-100 last:border-0 dark:border-slate-800/60"
-                >
-                  <td className="px-4 py-2 font-mono text-xs text-slate-800 dark:text-slate-100">
-                    {String(p.repo ?? '—')}
-                  </td>
-                  <td className="px-4 py-2 text-slate-500 dark:text-slate-400">
-                    {String(p.project_id ?? '—')}
-                  </td>
-                  <td className="px-4 py-2 font-mono text-xs text-slate-500 dark:text-slate-400">
-                    {p.gh_project_node_id ? String(p.gh_project_node_id).slice(0, 12) + '…' : '—'}
-                  </td>
-                  <td className="px-4 py-2">
-                    <span
-                      className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${statusClass(
-                        enabled ? 'done' : 'cancelled',
-                      )}`}
-                    >
-                      {enabled ? 'enabled' : 'disabled'}
-                    </span>
-                  </td>
-                  <td className="px-4 py-2 text-slate-500 dark:text-slate-400">
-                    {fmtDateTime(p.created_at as string | null | undefined)}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      )}
-    </Card>
-  );
 }
 
 /* ------------------------------------------------------------------ App */
@@ -231,7 +152,6 @@ export default function App() {
 
         <main className="w-full flex-1 px-4 py-5">
           {view === 'overview' && <OverviewView />}
-          {view === 'projects' && <ProjectsView />}
           {view === 'workflows' &&
             (workflowId ? (
               <WorkflowDetailView

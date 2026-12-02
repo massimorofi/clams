@@ -1,10 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Icon, type IconName } from './ui';
 
-/** The ten sections of the Section 3 information architecture. */
+/** The nine sections of the Section 3 information architecture. */
 export type ViewId =
   | 'overview'
-  | 'projects'
   | 'workflows'
   | 'questions'
   | 'improvements'
@@ -23,7 +22,6 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Overview', icon: 'overview', hint: 'Live counts and success rate' },
-  { id: 'projects', label: 'Projects', icon: 'projects', hint: 'Repositories Clams orchestrates' },
   { id: 'workflows', label: 'Workflows', icon: 'workflows', hint: 'Goals, plans and their tasks' },
   { id: 'questions', label: 'Questions', icon: 'questions', hint: 'Inbox of blocked tasks' },
   { id: 'improvements', label: 'Improvements', icon: 'improvements', hint: 'Self-improvement proposal queue' },
@@ -205,7 +203,7 @@ export function Sidebar({
         </div>
       </aside>
 
-      {/* Narrow screens: the same ten sections in a slide-in drawer. */}
+      {/* Narrow screens: the same nine sections in a slide-in drawer. */}
       {drawerOpen ? (
         <div className="lg:hidden">
           <div
