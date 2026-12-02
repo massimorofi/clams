@@ -37,6 +37,13 @@ from ..db.conn import db_integrity_ok, iso_to_epoch
 #: Env var the SPA's UI container publishes itself under (read live, not a
 #: Settings field -- see the module docstring).
 UI_URL_ENV = "CLAMS_CLAUDIO_UI_URL"
+#: Server-side probe target override for claudio-ui. The browser-facing link
+#: (served from ``settings.claudio_ui_url``) must be reachable from the
+#: operator's machine, while this probe runs inside the api container and must
+#: use the docker DNS name — one variable cannot serve both perspectives:
+#: hardcoding the internal address into CLAMS_CLAUDIO_UI_URL breaks the link
+#: for every browser. Falls back to UI_URL_ENV when unset.
+UI_PROBE_URL_ENV = "CLAMS_CLAUDIO_UI_PROBE_URL"
 
 #: Hard network budget for a single probe. The request timeout is kept under
 #: the join timeout so a healthy-but-slow upstream reports its own result
@@ -86,8 +93,12 @@ def _settings_url(settings, name: str) -> tuple[str, str, str]:
 
 
 def ui_target_url() -> str:
-    """The configured claudio-ui base URL ('' when the env var is unset)."""
-    return (os.environ.get(UI_URL_ENV) or "").strip()
+    """The claudio-ui base URL the server-side probe should hit.
+
+    Prefers the internal probe override, falls back to the public URL
+    ('' when neither env var is set)."""
+    return (os.environ.get(UI_PROBE_URL_ENV)
+            or os.environ.get(UI_URL_ENV) or "").strip()
 
 
 def executor_offline_after_s(settings) -> int:

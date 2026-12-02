@@ -14,10 +14,12 @@ x-clams-env: &clams-env
   CLAMS_API_HOST: 0.0.0.0
   CLAMS_CLAUDIO_PLANNER_URL: http://claudio-planner:8100
   CLAMS_CLAUDIO_EXECUTOR_URL: http://claudio-executor:8100
-  # Target for the Agents & Health panel's claudio-ui probe. Unset, the probe
-  # reports "unconfigured"; the api reaches this DNS name because it joins the
-  # ui-planner network (see services.api.networks).
-  CLAMS_CLAUDIO_UI_URL: http://claudio-ui:8080
+  # Server-side target for the Agents & Health panel's claudio-ui probe;
+  # the api reaches this DNS name because it joins the ui-planner network
+  # (see services.api.networks). Deliberately not CLAMS_CLAUDIO_UI_URL —
+  # that one is the browser-facing link and must stay the public address
+  # from .env; a container DNS name resolves nowhere out here.
+  CLAMS_CLAUDIO_UI_PROBE_URL: http://claudio-ui:8080
   # git credential helper for task-branch pushes (executor-runner mounts
   # config/clams-gitconfig); harmless where no git runs.
   GIT_CONFIG_GLOBAL: /etc/clams-gitconfig
