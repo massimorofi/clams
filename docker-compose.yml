@@ -1,25 +1,32 @@
 name: clams
 
+# Shared environment for every clams container (referenced by x-clams below).
+x-clams-env: &clams-env
+  # In-container wiring; overrides .env (which keeps host-dev defaults
+  # and secrets). Volumes: clams-db -> /data, worktrees -> /work.
+  CLAMS_DATA_DIR: /data
+  CLAMS_DB_PATH: /data/clams.db
+  CLAMS_WORK_ROOT: /work
+  CLAMS_CLAUDIO_WORKSPACE_ROOT: /work
+  CLAMS_REDIS_URL: redis://redis:6379/0
+  # Must bind all interfaces inside the container, or docker's port
+  # forwarding can't reach it; the host mapping keeps it loopback-only.
+  CLAMS_API_HOST: 0.0.0.0
+  CLAMS_CLAUDIO_PLANNER_URL: http://claudio-planner:8100
+  CLAMS_CLAUDIO_EXECUTOR_URL: http://claudio-executor:8100
+  # Target for the Agents & Health panel's claudio-ui probe. Unset, the probe
+  # reports "unconfigured"; the api reaches this DNS name because it joins the
+  # ui-planner network (see services.api.networks).
+  CLAMS_CLAUDIO_UI_URL: http://claudio-ui:8080
+  # git credential helper for task-branch pushes (executor-runner mounts
+  # config/clams-gitconfig); harmless where no git runs.
+  GIT_CONFIG_GLOBAL: /etc/clams-gitconfig
+
 x-clams: &clams
   image: clams:local
   build: .
   env_file: .env
-  environment:
-    # In-container wiring; overrides .env (which keeps host-dev defaults
-    # and secrets). Volumes: clams-db -> /data, worktrees -> /work.
-    CLAMS_DATA_DIR: /data
-    CLAMS_DB_PATH: /data/clams.db
-    CLAMS_WORK_ROOT: /work
-    CLAMS_CLAUDIO_WORKSPACE_ROOT: /work
-    CLAMS_REDIS_URL: redis://redis:6379/0
-    # Must bind all interfaces inside the container, or docker's port
-    # forwarding can't reach it; the host mapping keeps it loopback-only.
-    CLAMS_API_HOST: 0.0.0.0
-    CLAMS_CLAUDIO_PLANNER_URL: http://claudio-planner:8100
-    CLAMS_CLAUDIO_EXECUTOR_URL: http://claudio-executor:8100
-    # git credential helper for task-branch pushes (executor-runner mounts
-    # config/clams-gitconfig); harmless where no git runs.
-    GIT_CONFIG_GLOBAL: /etc/clams-gitconfig
+  environment: *clams-env
   restart: unless-stopped
   networks: [clams]
 
@@ -135,6 +142,10 @@ services:
     ports: ["0.0.0.0:1075:8200"]
     depends_on:
       planner: {condition: service_healthy}
+    # claudio-ui publishes itself only on ui-planner, so its DNS name is
+    # unreachable from a clams-only container; joining both networks is what
+    # makes the UI probe resolve.
+    networks: [clams, ui-planner]
 
 networks: {clams: {}, ui-planner: {}}
 volumes: {clams-db: {}, redis-data: {}, claudio-sessions: {}, claudio-planner-data: {}, claudio-executor-data: {}, worktrees: {}}
