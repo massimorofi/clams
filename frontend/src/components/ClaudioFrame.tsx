@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api';
 import { Card, ErrorNote, Icon, Loading, SectionTitle, Spinner } from './ui';
+import { InfoPanel } from './InfoPanel';
 
 /**
  * ClaudioFrame (UI v2, spec Section 7 "Claudio console").
@@ -87,6 +88,10 @@ export function ClaudioFrameView() {
   return (
     <div className="flex h-full flex-col space-y-4">
       <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <InfoPanel
+          title="Agent console"
+          description="Embeds the configured agent console in an iframe. The Clams bearer token is never forwarded into the frame; the framed app authenticates itself."
+        />
         <SectionTitle
           right={
             <span className="flex items-center gap-2 text-xs text-slate-400">

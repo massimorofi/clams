@@ -11,11 +11,11 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
  * Usage:
  *
  *   <div className="relative ...">   // the panel
- *     <PanelInfo title="Workflows" description="Live runs and their stages." />
+ *     <InfoPanel title="Runs" description="Live runs and their stages." />
  *     ...
  *   </div>
  */
-export function PanelInfo({
+export function InfoPanel({
   title,
   description,
   className = '',
@@ -105,4 +105,4 @@ export function PanelInfo({
   );
 }
 
-export default PanelInfo;
+export default InfoPanel;

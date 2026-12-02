@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { api, fmtServerUtc, parseServerTime, serverAge } from '../api';
 import type { Workflow } from '../types';
 import { Badge, Card, Empty, ErrorNote, Loading } from './ui';
+import { InfoPanel } from './InfoPanel';
 
 const STATUSES = [
   'intake',
@@ -117,7 +118,11 @@ export function WorkflowsView({ onOpen }: { onOpen: (workflowId: string) => void
 
   return (
     <Card>
-      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+      <InfoPanel
+        title="Workflow list"
+        description="All runs across repositories. Filter by status or repository, or search by full id, goal or repo; select a row to open the run."
+      />
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 py-3 pl-4 pr-10 dark:border-slate-800">
         <h2 className="mr-auto text-sm font-semibold text-slate-700 dark:text-slate-200">
           Workflows
           <span className="ml-2 text-xs font-normal text-slate-400">

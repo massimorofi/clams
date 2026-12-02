@@ -11,6 +11,7 @@ import {
   statusClass,
   timeAgo,
 } from './ui';
+import { InfoPanel } from './InfoPanel';
 
 /**
  * Two questions, two panels, deliberately never merged:
@@ -134,6 +135,10 @@ export function AgentsView() {
     <div className="space-y-4">
       {/* ---------------------------------------------- deployment services */}
       <Card>
+        <InfoPanel
+          title="Deployment service health"
+          description="Whether each container in the compose deployment is up, measured server-side by the API on GET /api/v1/services. Separate from executor registration."
+        />
         <SectionTitle
           right={
             <span className="text-xs text-slate-400">
@@ -215,6 +220,10 @@ export function AgentsView() {
 
       {/* ------------------------------------------------- executor registry */}
       <Card>
+        <InfoPanel
+          title="Executor registry"
+          description="Executors that have registered with the Clams API via a heartbeat row. Online/expired uses the API's executor_offline_after_s threshold."
+        />
         <SectionTitle
           right={
             <span className="text-xs text-slate-400">

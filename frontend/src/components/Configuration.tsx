@@ -5,6 +5,7 @@ import { useCommand } from '../commands';
 import { Markdown } from './Markdown';
 import { ProjectsView } from './Projects';
 import { Card, Empty, ErrorNote, Loading, SectionTitle, Spinner } from './ui';
+import { InfoPanel } from './InfoPanel';
 import type { PromptInfo } from '../types';
 
 const inputCls =
@@ -164,6 +165,10 @@ function RuntimeSettingsTab() {
   return (
     <div className="space-y-4">
       <Card>
+        <InfoPanel
+          title="Console URL"
+          description="The agent-console link advertised to operators. Set in the backend environment and never paired with a token, so it is read-only here."
+        />
         <SectionTitle right={<span className="text-xs text-slate-400">read-only</span>}>
           Claudio UI URL
         </SectionTitle>
@@ -191,6 +196,10 @@ function RuntimeSettingsTab() {
       </Card>
 
       <Card>
+        <InfoPanel
+          title="Runtime settings"
+          description="Tunable planner settings. Edits are queued as a settings_patch command and applied by the planner at the start of the next cycle; values marked • differ from defaults."
+        />
         <SectionTitle
           right={
             <button
@@ -315,6 +324,10 @@ function PromptTemplatesTab() {
   if (prompts.length === 0) {
     return (
       <Card>
+        <InfoPanel
+          title="Prompt templates"
+          description="Planner and executor prompt templates exposed by the backend."
+        />
         <SectionTitle>Prompt templates</SectionTitle>
         <Empty>No prompt templates exposed by the backend.</Empty>
       </Card>
@@ -326,6 +339,10 @@ function PromptTemplatesTab() {
 
   return (
     <Card>
+      <InfoPanel
+        title="Prompt templates"
+        description="Edit planner and executor prompts, review the before/after diff, then apply. Overrides persist and take effect on the next cycle."
+      />
       <SectionTitle>Prompt templates ({prompts.length})</SectionTitle>
       <p className="px-4 pb-3 text-xs text-slate-400">
         Planner and executor prompts. Pick one, edit the Markdown, review the before/after diff and

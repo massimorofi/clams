@@ -9,7 +9,7 @@ import { WorkflowDetailView } from './components/WorkflowDetail';
 import { QuestionsView } from './components/Questions';
 import { AgentsView } from './components/Agents';
 import { ImprovementsView } from './components/Improvements';
-import { ConfigView } from './components/Config';
+import { ConfigView } from './components/Configuration';
 import { ActivityView } from './components/Activity';
 import { ClaudioFrameView } from './components/ClaudioFrame';
 import { CliRunnerView } from './components/CliRunner';

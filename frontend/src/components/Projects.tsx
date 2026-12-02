@@ -4,6 +4,7 @@ import { api, fmtServerUtc, serverAge } from '../api';
 import { useCommand } from '../commands';
 import type { Command, Project, Workflow } from '../types';
 import { Badge, Card, Empty, ErrorNote, Loading, SectionTitle, Spinner } from './ui';
+import { InfoPanel } from './InfoPanel';
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -324,6 +325,10 @@ export function ProjectsView({ embedded = false }: { embedded?: boolean }) {
   return (
     <div className={embedded ? '' : 'space-y-4'}>
       <Card>
+        <InfoPanel
+          title="Projects"
+          description="Repositories Clams reads issues from. Register, enable, disable or remove a project; changes are queued as a config_patch command and applied on the planner's next cycle."
+        />
         <SectionTitle
           right={
             <button

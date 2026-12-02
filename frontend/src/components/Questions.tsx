@@ -4,6 +4,7 @@ import { api, fmtServerUtc, serverAge } from '../api';
 import { useCommand } from '../commands';
 import type { Command, Question } from '../types';
 import { Badge, Card, Empty, ErrorNote, Loading, Spinner } from './ui';
+import { InfoPanel } from './InfoPanel';
 
 function parseOptions(raw: string | null): string[] {
   if (!raw) return [];
@@ -118,7 +119,11 @@ function QuestionCard({
 
   return (
     <Card className="p-4">
-      <div className="flex items-start justify-between gap-3">
+      <InfoPanel
+        title="Question"
+        description="A question an executor asked because its task is blocked waiting for input. Answer it here to unblock the task; the planner applies the answer on its next cycle."
+      />
+      <div className="flex items-start justify-between gap-3 pr-8">
         <p className="text-sm font-medium text-slate-800 dark:text-slate-100">{q.question}</p>
         <Badge status={q.status} />
       </div>

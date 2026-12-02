@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { api } from '../api';
 import type { OpsOperation, OpsRunResult } from '../types';
 import { Card, Empty, ErrorNote, Icon, Loading, SectionTitle, Spinner, statusClass } from './ui';
+import { InfoPanel } from './InfoPanel';
 
 /**
  * CliRunner (UI v2, spec Section 7 "Operator CLI").
@@ -56,6 +57,10 @@ export function CliRunnerView() {
   return (
     <div className="space-y-4">
       <Card>
+        <InfoPanel
+          title="Approved operator commands"
+          description="Pick an allowlisted operation and, where required, a target from GET /api/v1/ops. No free text, no shell; destructive operations are not offered."
+        />
         <SectionTitle
           right={
             <span className="text-xs text-slate-400">
@@ -159,6 +164,10 @@ export function CliRunnerView() {
 
       {result ? (
         <Card>
+          <InfoPanel
+            title="Result"
+            description="Captured stdout/stderr, exit code and truncation flag from the run, byte-capped and secret-redacted server-side."
+          />
           <SectionTitle
             right={
               <span

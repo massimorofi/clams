@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { api, fmtServerUtc, parseServerTime, serverAge, withinSeconds } from '../api';
 import type { Alert, Workflow } from '../types';
 import { Badge, Card, Empty, ErrorNote, Loading, SectionTitle } from './ui';
+import { InfoPanel } from './InfoPanel';
 
 /**
  * Workflow statuses that still occupy the pipeline. Anything else (done,
@@ -37,14 +38,19 @@ function Kpi({
   value,
   tone,
   hint,
+  infoTitle,
+  info,
 }: {
   label: string;
   value: string | number;
   tone: string;
   hint: string;
+  infoTitle: string;
+  info: string;
 }) {
   return (
     <Card className="p-4">
+      <InfoPanel title={infoTitle} description={info} />
       <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
         {label}
       </div>
@@ -190,18 +196,24 @@ export function OverviewView({
           value={activeWorkflows}
           tone="text-sky-600 dark:text-sky-400"
           hint={`of ${all.length} total · excludes done / failed / cancelled`}
+          infoTitle="Active runs"
+          info="Workflows still occupying the pipeline — intake, planning, running, review, blocked or paused. Terminal runs (done, failed, cancelled) are excluded."
         />
         <Kpi
           label="Running tasks"
           value={runningTasks}
           tone="text-indigo-600 dark:text-indigo-400"
           hint="tasks with status running right now"
+          infoTitle="Running tasks"
+          info="Tasks an executor is actively working on right now (status = running)."
         />
         <Kpi
           label="Gated success rate"
           value={Number.isFinite(rate) ? `${rate}%` : '—'}
           tone={rateColor(data.success_rate)}
           hint="finished tasks only · counted after the evidence gate"
+          infoTitle="Gated success rate"
+          info="Share of finished tasks that passed the evidence gate. Counted only after verification, not on self-reported success."
         />
         <Kpi
           label="Open alerts"
@@ -212,11 +224,17 @@ export function OverviewView({
               : 'text-emerald-600 dark:text-emerald-400'
           }
           hint={`${(data.alerts ?? []).length} alerts returned by the probe loop`}
+          infoTitle="Open alerts"
+          info="Unacknowledged alerts raised by the probe loop. Acknowledge them from the Activity screen."
         />
       </div>
 
       {/* ------------------------------------------------- recent workflows */}
       <Card>
+        <InfoPanel
+          title="Active runs"
+          description="Currently non-terminal workflows grouped by owner/repository, newest activity first. Select a row to open the run."
+        />
         <SectionTitle
           right={
             <span className="text-xs text-slate-400">
@@ -252,6 +270,10 @@ export function OverviewView({
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {/* ----------------------------------------------------- executors */}
         <Card>
+          <InfoPanel
+            title="Executors"
+            description="Registered executors and their last heartbeat. A heartbeat under 60s means the executor is live and can receive tasks."
+          />
           <SectionTitle
             right={
               <span className="text-xs text-slate-400">heartbeat &lt; 60s = live</span>
@@ -300,6 +322,10 @@ export function OverviewView({
 
         {/* -------------------------------------------------------- alerts */}
         <Card>
+          <InfoPanel
+            title="Latest alerts"
+            description="Most recent probe alerts with severity and status. Open the Activity screen to acknowledge or filter them."
+          />
           <SectionTitle
             right={
               <span className="text-xs text-slate-400">
@@ -339,6 +365,10 @@ export function OverviewView({
 
       {/* --------------------------------------------------------- outbox */}
       <Card>
+        <InfoPanel
+          title="Outbox"
+          description="Outbound messages queued for delivery to GitHub and other integrations, with delivery-status counts."
+        />
         <SectionTitle right={outboxLink}>Outbox</SectionTitle>
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3">
           <div>

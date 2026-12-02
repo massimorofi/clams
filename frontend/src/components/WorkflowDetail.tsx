@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api, fmtServerUtc, serverAge } from '../api';
 import { Badge, Card, Empty, ErrorNote, Loading, SectionTitle, shortId } from './ui';
+import { InfoPanel } from './InfoPanel';
 import { DagGraph, statusHex } from './DagGraph';
 import { TaskDrawer } from './TaskDrawer';
 import { useCommand } from '../commands';
@@ -393,7 +394,11 @@ export function WorkflowDetailView({
       )}
 
       <Card className="p-4">
-        <h1 className="text-lg font-semibold text-slate-800 dark:text-slate-100">{data.goal}</h1>
+        <InfoPanel
+          title="Workflow"
+          description="Goal, identity and timestamps for this run. Use the header buttons to replan, retry or cancel."
+        />
+        <h1 className="pr-8 text-lg font-semibold text-slate-800 dark:text-slate-100">{data.goal}</h1>
         <div className="mt-1 break-all font-mono text-xs text-slate-500 dark:text-slate-400">
           workflow id {id}
         </div>
@@ -434,6 +439,10 @@ export function WorkflowDetailView({
       </Card>
 
       <Card>
+        <InfoPanel
+          title="Task graph"
+          description="The plan as a directed graph of tasks and their dependencies. Select a node to open the task drawer."
+        />
         <SectionTitle>Task graph</SectionTitle>
         {tasks.length === 0 ? (
           <Empty>No tasks yet.</Empty>
@@ -445,6 +454,10 @@ export function WorkflowDetailView({
       </Card>
 
       <Card>
+        <InfoPanel
+          title="Tasks"
+          description="Every task in sequence order with status, dependencies and attempt count. Select a row to open the task drawer; recoverable tasks can be retried here."
+        />
         <SectionTitle right={<span className="text-xs text-slate-400">{tasks.length} tasks</span>}>
           Tasks
         </SectionTitle>

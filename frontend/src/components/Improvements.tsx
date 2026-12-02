@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type { ImprovementDecision, ImprovementProposal } from '../types';
 import { Badge, Card, Empty, ErrorNote, Loading, shortId, timeAgo } from './ui';
+import { InfoPanel } from './InfoPanel';
 
 /** Proposal target -> the human name the section shows. */
 const TARGET_LABEL: Record<string, string> = { clams: 'Clams', claudio: 'Claudio' };
@@ -35,7 +36,11 @@ function ProposalRow({
 
   return (
     <Card className="p-4">
-      <label className="flex cursor-pointer items-start gap-3">
+      <InfoPanel
+        title="Proposal"
+        description="One self-improvement proposal. Select it and use Accept or Refuse in the header: accepting files a GitHub backlog issue, refusing deletes it."
+      />
+      <label className="flex cursor-pointer items-start gap-3 pr-8">
         <input
           type="checkbox"
           className="mt-1 h-4 w-4 shrink-0 accent-emerald-600"
@@ -154,7 +159,11 @@ export function ImprovementsView({
   return (
     <div className="space-y-3">
       <Card className="p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <InfoPanel
+          title="Self-improvement"
+          description="Proposals raised by the postmortem and feedback loop on finished workflows. Accept files a GitHub backlog issue; refuse deletes the proposal."
+        />
+        <div className="flex flex-wrap items-center justify-between gap-3 pr-10">
           <div>
             <h2 className="text-sm font-semibold text-slate-700 dark:text-slate-200">
               Self-improvement

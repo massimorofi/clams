@@ -9,7 +9,7 @@ export function Card({
 }) {
   return (
     <div
-      className={`rounded-lg border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900 ${className}`}
+      className={`relative rounded-lg border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900 ${className}`}
     >
       {children}
     </div>
@@ -24,7 +24,7 @@ export function SectionTitle({
   right?: ReactNode;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+    <div className="flex items-center justify-between gap-3 border-b border-slate-200 py-3 pl-4 pr-9 dark:border-slate-800">
       <h2 className="text-sm font-semibold text-slate-700 dark:text-slate-200">{children}</h2>
       {right}
     </div>

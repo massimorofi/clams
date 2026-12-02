@@ -13,6 +13,7 @@ import {
   Spinner,
   statusClass,
 } from './ui';
+import { InfoPanel } from './InfoPanel';
 
 /**
  * Activity & alerts (UI v2, spec Section 7 "Activity").
@@ -168,6 +169,10 @@ function AlertsTab({ alerts, loading, error }: { alerts: Alert[]; loading: boole
 
   return (
     <Card>
+      <InfoPanel
+        title="Alerts"
+        description="Probe alerts with severity and status. Acknowledgement is read-only here: alerts clear themselves when the watchdog probe passes again."
+      />
       <SectionTitle
         right={
           <span className="text-xs text-slate-400">
@@ -481,6 +486,10 @@ function OutboxTab({
   return (
     <>
       <Card>
+        <InfoPanel
+          title="Outbox messages"
+          description="Outbound messages queued for delivery, newest first and capped at 20 rows. Select a row to open the full payload."
+        />
         <SectionTitle
           right={
             <span className="flex items-center gap-2 text-xs text-slate-400">
