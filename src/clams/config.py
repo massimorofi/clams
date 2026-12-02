@@ -424,6 +424,7 @@ SETTINGS_GROUPS: dict[str, str] = {
     "mem0_url": "workflow context", "graphiti_url": "workflow context",
     "context_retention_days": "retention",
     "retry_keep_dirty": "executor", "workspace_lock_timeout_s": "executor",
+    "improvements_analysis_enabled": "planner loop",
     "role": "misc",
 }
 
