@@ -131,9 +131,7 @@ subcommands (`clamsctl exec planner clams workflow context wf-1 --json`).
 Both subcommands are implemented in the `clams.cli` **package** under
 `src/clams/cli/` (`_cli.py` holds the parser and the command bodies;
 `src/clams/cli/__init__.py` re-exports `main`, which is what the `clams` console
-script points at). The package takes precedence over the older single-module
-`src/clams/cli/`, so all CLI changes for this feature are authored under
-`src/clams/cli/`.
+script points at). All CLI changes are authored under `src/clams/cli/`.
 
 ### `workflow context`
 

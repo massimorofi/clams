@@ -75,7 +75,7 @@ What each address exposes (per `docker-compose.yml`):
 | `:1073` | `claudio-executor` :8100 | **Claudio-E agent HTTP API** — same surface, headless executor | whole LAN — debugging the executor agent |
 | `:1076` | `claudio-ui` :8080 | **Claudio web UI** — one instance, backend switchable between Planner and Executor | whole LAN — supervising planning & execution |
 | *(internal)* `redis:6379` | redis | Redis Streams `clams:tasks` / `clams:events` / `clams:dlq` | docker network only — **never published** |
-| *(internal)* `planner`, `executor-runner` | — | no published ports; they only *call* the services above | docker network only |
+| *(internal)* `planner`, `executor-runner`, `gortex` | — | no published ports; `gortex` is the executor's MCP daemon on `:7411` | docker network only |
 
 **Claudio web UI (1076) — backend URL:** by default **leave the URL empty**
 (or clear it in the UI's backend settings). Empty = *same origin*: requests go
@@ -90,12 +90,15 @@ Inside the `clams` docker network, services address each other by name
 (`http://claudio-planner:8100`, `redis://redis:6379/0`) — this is wired in the
 compose `environment:` block, which overrides `.env` inside containers.
 
-The Clams API endpoints: `GET /api/v1/overview|workflows|workflows/{id}|tasks/{id}|tasks/{id}/transcript|questions|projects|config|prompts|commands/{id}|events(SSE)`,
-`POST /api/v1/commands`, `GET /healthz|/readyz`.
+The Clams API endpoints: `GET /api/v1/overview|workflows|workflows/{id}|workflows/{id}/context|tasks/{id}|tasks/{id}/transcript|tasks/{id}/progress|questions|projects|handoffs|handoffs/{id}|outbox|outbox/{id}|github_events|ops|config|prompts|commands/{id}|events(SSE)`,
+`POST /api/v1/commands`, `POST /api/v1/handoffs/{id}/dispose`,
+`POST /api/v1/workflows/{id}/context/reset`, `POST /api/v1/ops/run`,
+`POST /webhooks/github`, `GET /healthz|/readyz`.
 
 ## 4. Tokens
 
-Four independent credentials — do not mix them up:
+Four Clams credentials plus the deployment-only GitHub webhook secret — do not
+mix them up:
 
 ### 4.1 Clams API token (`CLAMS_API_TOKEN`) — the UI token
 
@@ -134,6 +137,12 @@ Set in `config/agents/planner/config.yaml` / `config/agents/executor/config.yaml
 under `llm:`
 (`base_url`, `api_key`, `model`) — these win over `.env.claudio-*`.
 For a local endpoint an empty/`local` key is fine.
+
+### 4.5 GitHub webhook secret (`CLAMS_GITHUB_WEBHOOK_SECRET`)
+
+Optional; only needed for `POST /webhooks/github`. It is a plain property read
+from the deployment environment, never serialized. See
+[GitHub webhook intake](github-webhook-intake.md).
 
 ## 5. First run & verify
 
@@ -176,3 +185,5 @@ this mode.
   procedures), [clamsctl reference](clamsctl.md), [GitHub setup](github.md).
 - A workflow is stuck in `blocked`/`failed`? One command recovers it:
   [Workflow recovery runbook](workflow-recovery.md).
+- Tune workflow context and session reuse (`per_task` vs `per_workflow`):
+  [Workflow memory](workflow-memory.md).

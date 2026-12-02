@@ -8,8 +8,7 @@ answer two related questions:
 2. Why does the Python `executor` call a separate Claudio executor agent?
 
 The Compose file is the source of truth for service names, ports, networks, and
-mounts. Some older deployment notes describe a smaller stack; use this guide
-for the current Compose topology.
+mounts.
 
 ## 1. The short answer: two executor layers
 
@@ -49,7 +48,7 @@ The normal Compose deployment has eight service containers:
 | `claudio-executor` | `${CLAUDIO_EXECUTOR_IMAGE}` (default `claudio/agent-exec:latest`) | Claudio agent backend used by Python executor-runners to do task work. |
 | `claudio-ui` | `${CLAUDIO_WEB_IMAGE}` (default `claudio/web:latest`) | Separate Claudio web UI on port 1076; its default backend is the planner agent. |
 | `planner` | `clams:local`, `clams planner` | Singleton workflow coordinator and sole writer of Clams domain state. |
-| `executor-runner` | `clams:local`, `clams executor` | Python task runner, consumer identity `executor-1`. |
+| `executor-runner` | `clams:local`, `clams executor` | Python task runner, consumer identity `1.1`. |
 | `api` | `clams:local`, `clams api` | Clams REST API, SSE event feed, and embedded Clams SPA. |
 | `gortex` | `claudio/gortex:latest` | Code-intelligence MCP daemon on `:7411` (internal only, no published port); indexes the clams checkout and the task worktrees for the executor agent. |
 
@@ -82,7 +81,7 @@ flowchart TB
         subgraph CLAMS_NET["Docker network: clams"]
             API["api<br/>Clams REST + SSE + SPA<br/>container :8200"]
             PL["planner<br/>Python coordinator"]
-            R1["executor-runner<br/>Python consumer: executor-1"]
+            R1["executor-runner<br/>Python consumer: 1.1"]
             REDIS[("redis<br/>Redis Streams :6379")]
             CP["claudio-planner<br/>agent API :8100"]
             CE["claudio-executor<br/>agent API :8100"]
@@ -136,10 +135,10 @@ flowchart TB
 ```
 
 In the diagram, external endpoints are shown alongside the Docker host for
-context; GitHub and the model endpoint are not Compose containers. The two
-executor-runner services share one Claudio-E backend and the same `/work`
-volume. Each runner processes one task at a time; the two distinct runner
-identities provide two consumer slots in this deployment.
+context; GitHub and the model endpoint are not Compose containers. The current
+deployment has one executor-runner (`1.1`) feeding Claudio-E; each runner
+processes one task at a time, and adding runners (with unique IDs) adds
+consumer slots.
 
 ## 3. Responsibilities and trust boundaries
 
@@ -168,15 +167,17 @@ The Python runner does not open SQLite. For each task dispatch it:
 
 1. Parses and validates the message; handles unsupported or poison messages
    and sends over-retried messages to the dead-letter stream.
-2. Creates or reuses a repository clone and an isolated Git worktree/branch
-   for that task attempt under `/work`. Before branching a *new* tree the
-   runner fetches and fast-forwards the clone's checked-out base branch onto
-   its remote tip — `fetch` never updates a checked-out branch, so without
-   this every worktree would be cut from the clone-time snapshot and fixes
-   already merged to `main` could never reach a retried task.
+2. Creates or reuses a repository clone and, in the default `per_task` mode,
+   an isolated Git worktree/branch for that task attempt under `/work`
+   (`per_workflow` mode reuses one workspace and session for the whole
+   workflow). Before branching a *new* tree the runner fetches and
+   fast-forwards the clone's checked-out base branch onto its remote tip —
+   `fetch` never updates a checked-out branch, so without this every worktree
+   would be cut from the clone-time snapshot and fixes already merged to
+   `main` could never reach a retried task.
 3. Emits `task.started`, then calls Claudio-E's `POST /api/v1/chat` with the
-   rendered task prompt, a unique session ID, `approval_mode=off`, and the
-   worktree path as the workspace.
+   rendered task prompt, the task/workflow session for the configured mode,
+   `approval_mode=off`, and the workspace path.
 4. Emits heartbeats while the call is running. It also emits an executor
    liveness event independently of the active task.
 5. If the agent requests human input, emits `task.question`. Otherwise, runs
@@ -342,9 +343,9 @@ container URLs are different from host-published ports used by a browser.
 - The planner remains a singleton because it is the SQLite domain-state
   writer.
 - Each executor-runner handles work sequentially. The current deployment has
-  one runner (consumer identity `executor-1`) sharing Redis, `/work`, and
-  Claudio-E. `executor_capacity` controls how many messages are prefetched; it
-  does not make one runner execute tasks concurrently.
+  one runner (consumer identity `1.1`) sharing Redis, `/work`, and Claudio-E.
+  `executor_capacity` controls how many messages are prefetched; it does not
+  make one runner execute tasks concurrently.
 - More independent capacity requires additional runner consumers and enough
   capacity at the model/agent endpoint. A runner should have its own unique
   `CLAMS_EXECUTOR_ID`.

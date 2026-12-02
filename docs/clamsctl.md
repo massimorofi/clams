@@ -12,7 +12,7 @@ Prerequisites checked by every command: Docker daemon running, Compose v2,
 |---|---|---|
 | `clamsctl start` | — | `up -d --wait` — start the stack and block until healthchecks pass; prints the UI URL |
 | `clamsctl stop` | — | `stop` — stop containers, keep everything |
-| `clamsctl restart` | `[service]` | restart all services or one (`planner`, `executor-runner`, `api`, `redis`, `claudio-planner`, `claudio-executor`, `claudio-ui`) |
+| `clamsctl restart` | `[service]` | restart all services or one (`planner`, `executor-runner`, `api`, `redis`, `claudio-planner`, `claudio-executor`, `claudio-ui`, `gortex`) |
 | `clamsctl rebuild` | — | `pull --ignore-buildable` (best-effort) → `build --pull` (rebuilds `clams:local` from the current source) → `up -d --wait --force-recreate` (recreates everything, so Claudio containers pick up a newer `claudio/agent:latest`) |
 | `clamsctl status` | — | `docker compose ps` + `clams status` inside the planner container — a human-readable report (planner heartbeat, pause state, schema version, workflow/task/outbox counts split into in-flight vs terminal, executor online/offline, open alerts). `clams status --json` for the machine-readable snapshot |
 | `clamsctl logs` | `[service]` | `logs -f --tail=200` for one service or all |
@@ -31,7 +31,8 @@ Prerequisites checked by every command: Docker daemon running, Compose v2,
 - **`CLAUDIO_IMAGE`** (in `.env`) — which Claudio agent image the Claudio
   services use; `clamsctl rebuild` picks up a newly built image automatically.
 - Service names accepted by `restart`/`logs`: `redis`, `claudio-planner`,
-  `claudio-executor`, `claudio-ui`, `planner`, `executor-runner`, `api`.
+  `claudio-executor`, `claudio-ui`, `planner`, `executor-runner`, `api`,
+  `gortex`.
 
 ## The `clams` CLI (inside any container, or from the venv)
 

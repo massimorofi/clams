@@ -117,10 +117,3 @@ commands. `tests/unit/test_handoffs.py` asserts the task's
 `title/objective/acceptance/brief_json` are byte-identical across recording,
 ingestion and disposition, and statically guards the new modules against any
 write to `tasks`.
-
-## Known pre-existing failures (not touched by this change)
-
-* `tests/unit/test_db_repos.py::test_migrations_apply_once` and two
-  `tests/unit/test_cli.py` tests hardcode `schema_version == 8`; they already
-  failed at `11` before this change and now report `12`.
-* `tests/unit/test_bus.py::test_redis_bus_roundtrip` needs a live Redis.

@@ -26,6 +26,7 @@ documents): [docs/index.md](docs/index.md).
 | [Deployment & state machines](docs/deployment.md) | Docker topology, services, volumes, healthchecks, scaling, **workflow & task state machines**, leases, watchdog, worktree + merged task branch cleanup, operations |
 | [GitHub setup](docs/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules, pushed task branches and merged task branch deletion |
 | [Workflow recovery runbook](docs/workflow-recovery.md) | Recovering a blocked/failed workflow with one `recover` command: orphan + stale-success sweeps, replan from the last successful step, idempotency & audit trail |
+| [Workflow memory](docs/workflow-memory.md) | Two-tier workflow context, `per_task`/`per_workflow` sessions and workspaces, budget accounting and project memory |
 
 ## Architecture at a glance
 
@@ -99,18 +100,21 @@ config/
   agents/planner/          Claudio-P config dir (bind-mounted over its image config)
   agents/executor/         Claudio-E config dir (approval_mode off, /work root)
   clams-gitconfig          git config (credential helper) for task-branch pushes
-migrations/                schema SQL 001_init … 019_outbox_routing
+migrations/                schema SQL 001_init … 023_commands_integrate_kind
 src/clams/
-  config.py contracts.py bus.py outbox.py claudio_client.py prompts.py cli.py
+  config.py contracts.py commands.py bus.py outbox.py claudio_client.py prompts.py
+  cli/       console entry point (parser + command bodies)
   db/        conn + repositories (single-writer SQLite)
-  github/    client · intake · projection
+  context/   workflow session/context layer (providers, capsule, events)
+  github/    client · intake · projection · webhooks
   planner/   loop · plan · dispatch · review · reaper · commands · watchdog
   executor/  runner · worktree · evidence · scope
-  api/       app · sse · auth
+  api/       app · sse · auth · context_api
 frontend/    Vite + React + TS + Tailwind + TanStack Query · e2e/ Playwright
 scripts/     gen_env_example.py (.env.example parity)
 docker/      claudio-exec/Dockerfile (executor agent image with pytest)
 tests/       unit · contract · integration · chaos
 docs/        index · quickstart · clamsctl · deployment · github ·
-             system_architecture · workflow-recovery · clams-admin · admin-tui-spec
+             system_architecture · workflow-recovery · workflow-memory ·
+             clams-admin · executors-topology · feature docs · archive
 ```

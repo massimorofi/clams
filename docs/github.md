@@ -148,7 +148,8 @@ Projection details:
   `clams:task` + `status:In Progress`; task state changes move their labels
   (success→`status:Done`, failed→`status:Blocked`, waiting_input→`status:Review`).
   A successful task also **closes** its sub-issue via `gh_close` (the work is
-  merged; an open `status:Done` child under a closed parent is clutter).
+  integrated into the workflow ref; an open `status:Done` child under a closed
+  parent is clutter).
   Replan-superseded tasks get the same close with a "Superseded" comment.
 - **Comments** (question asked, workflow done/blocked) embed an
   `<!-- gh:…:idempotency-key -->` marker so a relay crash between the GitHub
@@ -157,33 +158,10 @@ Projection details:
 - **Budget**: intake polls every 12 planner cycles (60 s); at most 3 planning
   LLM calls per cycle.
 
-### Replan and sub-issue idempotency
-
-**Replan.** When any task of a plan fails review the planner discards the
-remaining plan and emits a **fresh plan that replaces the old tasks**
-(`review → planning` in the diagram above, guarded by
-`replans < CLAMS_MAX_REPLANS`). The budget is enforced in Clams, not
-in GitHub. Exhausting it — or an operator invoking the replan command explicitly
-after a `blocked` workflow — re-enters planning; a workflow that has already
-exhausted its replans moves to `blocked`, raises an alert and its card goes to
-`In review` (the board has no `Blocked` column). Replanning never reuses a task
-id, so the sub-issue idempotency key below always identifies exactly one task.
-
-**Sub-issue idempotency.** Every projection is keyed so a replayed command
-cannot create a second artefact:
-
-- task sub-issues are created with `idempotency-key: clams-task-<task-id>`; a
-  duplicate response is resolved by searching
-  `repo:owner/repo in:comments clams-task-<task-id>` and reading the issue
-  number out of the result URL;
-- the workflow issue uses `idempotency-key: clams-workflow-<workflow-id>`;
-- a board card is looked up before `gh project item-add`, so a re-run does not
-  add a second card;
-- comments carry a `<!-- gh:…:idempotency-key -->` marker;
-- task sub-issues are labelled `clams:task` and are **never** re-decomposed —
-  `clams:task` is excluded from intake polling;
-- all of it runs through the idempotent outbox relay, so a redelivered command
-  is a no-op rather than a duplicate comment, label or card.
+Replan and sub-issue idempotency are covered in
+[§7](#7-replan-and-sub-issue-idempotency): a replan reconciles by `plan_key`,
+keeps task ids for unchanged work, and every projection is keyed so a replay is
+a no-op.
 
 ## 6. Failure modes & verification
 
@@ -238,19 +216,10 @@ Guarantees this buys:
 Enforced by `tests/unit/test_replan_no_duplicate_issues.py` (regression test for
 issue #133, where a parent issue accumulated ~27 mostly-duplicated children).
 
-### Retired manual recipe
-
-The old hand procedure for a stuck workflow — list the open `clams:task` children,
-close the orphans and the stale-success ones one by one with `gh issue close`
-(claudio#58: 8 orphans + 1 stale success), then `POST` a `replan` command — is
-**no longer the supported path**. It is retired: it was manual, unaudited and easy
-to half-do.
-
-One `recover` command now does the orphan sweep, the stale-success sweep and the
-replan through `reconcile` in a single idempotent transaction, and the workflow
-moves to `planning`. Runbook:
-**[Workflow recovery runbook](workflow-recovery.md)**.
-See `reports/replan_duplicate_issues_fix.md`.
+The old hand procedure for a stuck workflow is retired. One `recover` command
+now performs the orphan sweep, the stale-success sweep and the replan through
+`reconcile` in one idempotent transaction. Runbook:
+**[Workflow recovery](workflow-recovery.md)**.
 
 ## 8. Delivery: pushed task branches and merged branch cleanup
 
@@ -270,22 +239,21 @@ What delivery looks like today:
 |---|---|---|
 | Gate passes, branch pushed | `src/clams/executor/runner.py` → `wt.push()` in `src/clams/executor/worktree.py` | `clams/<task_id>-a<attempt>` lands on `origin` with the task's commits; the branch name and head SHA travel in the `task.result` event |
 | Review + projection | `src/clams/planner/review.py` → `src/clams/github/projection.py` | all tasks terminal → workflow `review` → `done`; the card moves to `Done` and the workflow issue gets the idempotent "workflow complete" comment |
-| Integration, then cleanup | `src/clams/executor/worktree.py` | once the task branch has been integrated (its PR merged, i.e. the workflow is terminal) the **merged task branch is deleted after integration**: the worktree goes first (`git worktree remove --force`) and the local `clams/<task_id>-a<attempt>` branch is deleted from the base clone with it, while the periodic `git fetch --all --prune` drops the stale remote-tracking ref |
+| Integration, then cleanup | `src/clams/executor/runner.py` → `src/clams/executor/worktree.py` | when the workflow reaches `done`, `WorkflowIntegrate` merges the workflow integration ref into `origin/<base_ref>` (`merge_to_base`); after a successful merge `cleanup_merged_branches` deletes the pushed `origin` task branches (`clams/<task_id>-a<attempt>`) that are ancestors of the merged SHA. The task worktree was already removed on success, and `git fetch --all --prune` drops the stale remote-tracking ref |
 
 Why the cleanup matters operationally:
 
-* Without it the base clone under `<work_root>/<project_slug>/repo` accumulates
-  one branch per attempt forever, and `git branch --list 'clams/*'` stops being
-  readable.
+* Without it `origin` accumulates one task branch per attempt forever, and
+  `git branch --list 'clams/*'` stops being readable.
 * A retry must never be seeded from a branch that is already merged — the
   executor seeds attempt N from attempt N-1's branch only while that branch is
   still live work (see
   [deployment.md](deployment.md#worktree-and-merged-task-branch-cleanup)).
 * Deleting a merged task branch is **best-effort**: a failure is logged as a
   warning and never fails the task.
-* A branch that is **not** merged is never touched. A task whose PR is still
-  under review keeps its branch, and a failed attempt's worktree is kept for
-  `keep_failed_worktree_hours` (24) so an operator can inspect it.
+* A branch that is **not** fully merged is never touched, and a failed attempt's
+  worktree is kept for `keep_failed_worktree_hours` (24) so an operator can
+  inspect it.
 
 How the workflow's work itself lands on the base branch: when the workflow
 reaches `done`, the planner enqueues a `WorkflowIntegrate` request

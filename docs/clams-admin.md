@@ -17,7 +17,7 @@ runtime-editable fields go through the audited `settings_patch` command
 (API-first, direct-DB fallback), env-only fields are written into `.env` in
 place with an offered `docker compose up -d`. Secrets are always masked and
 dead `.env` keys are surfaced in a drift panel. Needs the `tui` extra
-(`pip install -e '.[tui]'`). Spec: `admin-tui-spec.md`.
+(`pip install -e '.[tui]'`). Spec and decisions: [§12](#12-tui-spec-and-decisions).
 
 The generator subcommands below are for greenfield provisioning from a
 deployment document; they do **not** inspect a running stack.
@@ -403,3 +403,51 @@ from the generated Compose and from `preview` / `validate` stdout.
 
 Because every test passes `--root <tmp_path>`, the tracked
 `docker-compose.yml` in the repository is never written to.
+
+---
+
+## 12. TUI spec and decisions
+
+Status: approved & implemented (2026-11-29).
+
+**Goal.** `./clams-admin` with no arguments opens a Textual TUI that shows the
+complete current configuration with the source of every value, validates edits
+with the same rules the planner enforces, and applies each change through the
+correct path — live command for runtime-editable settings, `.env` + restart for
+the rest — with confirmation and audit.
+
+**Read model.** `effective = default ← .env ← settings_overrides`, matching the
+API/planner:
+
+| Layer | Source | Read via |
+| --- | --- | --- |
+| defaults | `Settings.model_fields` | `clams.config` |
+| labels/bounds | `EDITABLE_SETTINGS` | `clams.config` |
+| env values | root `.env` (comments preserved) | `clams_admin.envfile.EnvFile` |
+| runtime overrides | `GET /api/v1/config` → `overrides` | httpx |
+| liveness | `GET /api/v1/overview` | httpx |
+
+**Screens.** Status bar (API url, running/paused, live executors, override count,
+staged count) · left group list (`SETTINGS_GROUPS`, plus drift panel) · table
+(Field | Value | Source | Edit | staged) · edit modal (validates; secrets never
+prefilled) · diff modal (one confirmation) · restart offer after env writes.
+Keys: enter edit, x unstage, a apply, d diff, r reload, q quit.
+
+**Apply paths.** Runtime-editable: `coerce_setting` then a `settings_patch`
+command (`issued_by="clams-admin-tui"`), API-first with direct
+`repo_commands.insert_command` fallback on `CLAMS_ADMIN_DB_PATH`, then poll the
+command to `applied`/`rejected`. Env-only: `EnvFile.set` in place, then offer
+`docker compose up -d`. Drift: unknown `CLAMS_*` keys are listed.
+
+**Safety.** The only DB write is a `commands` row (the planner stays the sole
+state writer); reads are read-only; secrets are masked; every apply is confirmed
+and auditable.
+
+**Entry points and tests.** `./clams-admin` → TUI; with args → generator
+subcommands unchanged. `python -m clams_admin.tui`. `textual` is the optional
+`tui` extra. Tests: `tests/unit/test_tui_model.py`, `test_tui_apply.py`,
+`test_tui_app.py`.
+
+**Decisions.** Textual (optional `clams[tui]` extra); keep the generator for
+greenfield; API-first apply with direct-DB fallback; env edits offer a
+confirmed `docker compose up -d`.

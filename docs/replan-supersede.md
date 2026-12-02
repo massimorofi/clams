@@ -36,8 +36,8 @@ Nothing is ever `DELETE`d by `reconcile_plan` — that is what keeps
 
 Production entry point: `planner.reconcile.apply_replanned_plan`, which wraps
 `reconcile_plan` in one transaction and writes the audit events described
-below. `commands._apply_plan` and `plan.plan_workflow` still use the older
-delete-and-reinsert swap, where the row disappears instead of being cancelled.
+below. `commands._apply_plan` and `plan.plan_workflow` use it too, so operator
+replans, `apply_plan` and planner replans all preserve task identity.
 
 ### 2. `workflow_outcome` ignores rows outside the current plan
 
@@ -101,7 +101,7 @@ copied out before the flip and is never deleted by a replan:
 | `events` (workflow scope) | `blocked: replans exhausted`, `replan budget reset`, `replan requested by <issuer>`, and the `replan: reused N, created M, cancelled K` summary carrying `superseded_terminal` ids + count. |
 | `tasks.error_log` | the tail of the failing attempt's log. `reconcile_plan` writes `status` and `updated_at` only, so `error_log` survives the flip to `cancelled` untouched. |
 | `tasks.result_json` | the full per-attempt result payload (outcome, evidence, commit_sha, branch, changed_files, log_tail, session_ref). |
-| attempt counters | there is **no separate attempts table** in this schema: `tasks.attempt` / `tasks.max_attempts` are the attempt record, and `reconcile_plan` never writes them for a superseded row, so the exhausted count (`attempt == max_attempts`) is still readable after the row is `cancelled`. |
+| attempt counters | `tasks.attempt` / `tasks.max_attempts` remain on the row, and the append-only `task_attempts` table (migration `011_task_attempts.sql`) keeps every attempt's record. `reconcile_plan` never writes them for a superseded row, so the exhausted count (`attempt == max_attempts`) is still readable after the row is `cancelled`. |
 
 So a `cancelled` row is bookkeeping, not a cover-up: the timeline still shows
 which attempt failed and why.

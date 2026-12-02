@@ -1,13 +1,11 @@
 # Deployment & state machines
 
-> **Current deployment topology:** see [System architecture](system_architecture.md)
-> for the current Compose service inventory, networks, mounts, and
-> communication paths. Some topology details in this page describe an earlier
-> deployment revision; use the architecture guide and `docker-compose.yml` as
-> authoritative for the current stack.
+> **Topology:** see [System architecture](system_architecture.md) for the Compose
+> service inventory, networks, mounts, and communication paths. This page covers
+> healthchecks, scaling, state machines, leases, the watchdog and operations.
 
 - [1. Topology](#1-topology)
-- [2. Services, volumes, healthchecks](#2-services-volumes-healthchecks)
+- [2. Services and healthchecks](#2-services-and-healthchecks)
 - [3. Scaling](#3-scaling)
 - [4. Task state machine](#4-task-state-machine)
 - [5. Workflow state machine](#5-workflow-state-machine)
@@ -21,74 +19,19 @@
 
 ## 1. Topology
 
-Eight containers on two docker networks (`clams`, plus `ui-planner` for the
-Claudio web UI), seven named volumes. The
-**planner is the only process that writes domain tables**; the API writes only
-the `commands` inbox; executors are stateless and DB-less.
-
-```mermaid
-flowchart TB
-    subgraph HOST["Docker host"]
-        subgraph NET["docker network: clams"]
-            REDIS[("redis:6379<br/>redis:7-alpine<br/>AOF everysec")]
-            CP["claudio-planner:8100<br/>claudio/agent:latest<br/>approval_mode on_request"]
-            CE["claudio-executor:8100<br/>claudio/agent-exec:latest<br/>approval_mode off"]
-            PL["planner<br/>clams:local · clams planner"]
-            EX["executor-runner<br/>clams:local · clams executor"]
-            API["api<br/>clams:local · clams api"]
-            GX["gortex:7411<br/>claudio/gortex:latest<br/>code-intelligence MCP"]
-        end
-        subgraph NET2["docker network: ui-planner"]
-            UI["claudio-ui:8080<br/>claudio/web:latest<br/>(alias claudio-agent → planner)"]
-        end
-        DB[("volume clams-db<br/>/data/clams.db WAL")]
-        WT[("volume worktrees<br/>/work/&lt;project&gt;/…")]
-        SS[("volume claudio-sessions<br/>/sessions")]
-        RD[("volume redis-data<br/>/data")]
-        CFG[("bind config/agents/planner +<br/>config/agents/executor<br/>over image config dir")]
-        WS[("bind clams checkout<br/>/workspace")]
-        GDX[("volume gortex-data<br/>/home/gortex/.gortex")]
-        BR["Browser"]
-    end
-    GH["GitHub API<br/>(REST + GraphQL)"]
-    LLM["LLM endpoint<br/>(OpenAI-compatible)"]
-
-    DB --- PL
-    DB -. "ro" .- API
-    WT --- EX
-    WT --- CE
-    SS --- CP
-    SS --- CE
-    SS -.- API
-    RD --- REDIS
-    CFG --- CP
-    CFG --- CE
-    WS --- GX
-    GDX --- GX
-    WT --- GX
-    CE -->|"MCP :7411"| GX
-    PL <--> REDIS
-    EX <--> REDIS
-    PL <--> CP
-    EX <--> CE
-    PL <--> GH
-    API --- BR
-    CP --- LLM
-    CE --- LLM
-
-    BR ---|"http://127.0.0.1:1075"| API
-    BR ---|"http://127.0.0.1:1076"| UI
-    UI --- CP
-    DBG1["debug Claudio-P<br/>127.0.0.1:1072"] --- CP
-    DBG2["debug Claudio-E<br/>127.0.0.1:1073"] --- CE
-```
+The Compose topology — services, images, networks, mounts and communication
+paths — is documented in [System architecture](system_architecture.md), which is
+authoritative for the current stack. This page covers healthchecks, scaling,
+state machines, leases, the watchdog and operator procedures. The planner is the
+only process that writes domain tables; the API writes only the `commands` inbox;
+executors are stateless and DB-less.
 
 Streams: `clams:tasks` (planner → executors, group `executors`),
 `clams:events` (executors → planner, group `planner`), plus an auxiliary
 `clams:dlq` dead-letter stream. Losing Redis loses no work: on planner restart
 `rebuild_dispatch()` re-enqueues everything from the DB.
 
-## 2. Services, volumes, healthchecks
+## 2. Services and healthchecks
 
 | Service | Image | Healthcheck | Depends on |
 |---|---|---|---|
@@ -101,24 +44,20 @@ Streams: `clams:tasks` (planner → executors, group `executors`),
 | `api` | clams:local | — (compose `depends_on` planner healthy) | planner healthy |
 | `gortex` | `claudio/gortex:latest` | `curl :7411/mcp` | — |
 
-Volumes: `clams-db` (SQLite, planner-owned; API mounts rw for command and
-webhook intake), `worktrees` (shared between executor-runners and claudio-executor
-— this is how the agent sees the worktrees), `claudio-sessions` (agent session
-state), `redis-data` (AOF), `claudio-planner-data` / `claudio-executor-data`
-(session transcripts + agent state — without these a rebuild wipes every
-session), `gortex-data` (gortex index store). Bind mounts: the directories `config/agents/planner` and
-`config/agents/executor` over each container's image config dir (the YAML
-wins over `CLAUDIO__*` env vars; directory, not file, so UI config edits can
-`rename()` over `config.yaml` — a file bind mount fails EBUSY).
+Volumes and bind mounts are listed in
+[System architecture §5](system_architecture.md#5-storage-mounts-and-durable-state).
+Healthchecks and `depends_on` are deployment concerns and stay in the table
+above.
 
 ## 3. Scaling
 
-Each executor-runner handles one task at a time; the current deployment has
-two runner containers with distinct executor IDs sharing the same Claudio-E
+Each executor-runner handles one task at a time. The current deployment has one
+runner (`executor-runner`, consumer identity `1.1`) sharing the Claudio-E
 backend and worktree volume. Add runner consumers with unique IDs to increase
-runner concurrency, and ensure the shared agent/model endpoint can serve the
-additional requests. The planner is a singleton by design (single writer).
-The API is stateless; run more replicas behind a proxy if needed.
+runner concurrency (see [Executor topology](executors-topology.md)), and ensure
+the shared agent/model endpoint can serve the additional requests. The planner
+is a singleton by design (single writer). The API is stateless; run more
+replicas behind a proxy if needed.
 
 ## 4. Task state machine
 
@@ -127,10 +66,10 @@ events are fenced on `(task_id, attempt, lease_token)` so a dead executor can
 never corrupt state.
 
 **No task-duration timeouts.** A running task is never killed for taking long:
-heartbeats extend the lease without an upper bound, and death is detected by
-*heartbeat silence* (the runner's heartbeat thread dies with the process), not
-by elapsed time. Work is bounded by the agent's own turn budget
-(`agent.max_turns` in the Claudio config).
+the watchdog renews its lease from session liveness evidence without an upper
+bound, and death is detected when that evidence disappears, not by elapsed time.
+Heartbeats are metrics only — they do not extend the lease. Work is bounded by
+the agent's own turn budget (`agent.max_turns` in the Claudio config).
 A dispatched-but-unclaimed task simply waits in Redis (PEL + XAUTOCLAIM
 redeliver it when an executor returns) — a backlog or a dead executor never
 burns its attempts. An *alive but stuck* agent (heartbeats, no turn progress)
@@ -180,18 +119,24 @@ unparseable check ⇒ FAIL.
 Retries are **additive**, never destructive. The task contract is unchanged
 across attempts, and `src/clams/executor/runner.py` seeds attempt N from attempt
 N-1's branch (`_retry_base()` → `ref_exists()`), so committed work from a partial
-attempt is kept and the agent fixes only what failed. The retry brief carries a
-single `prior_failure` block (the previous attempt's gate-failure summary) —
-this schema has no separate attempt-history table. Scope is then measured from
-the **seed ref**, not the workflow base: on retry work reuse the branch already
-carries the previous attempt's files, and charging them to this attempt would
-make the gate unsatisfiable. Proved by `tests/unit/test_retry_reuse.py`.
+attempt is kept and the agent fixes only what failed. Each attempt is also
+appended to `task_attempts` (migration `011_task_attempts.sql`,
+`src/clams/db/repo_attempts.py`), and the retry brief's `prior_failure` block
+carries the bounded **cumulative** retry summary rather than only the latest
+result. Scope is then measured from the **seed ref**, not the workflow base: on
+retry work reuse the branch already carries the previous attempt's files, and
+charging them to this attempt would make the gate unsatisfiable. Proved by
+`tests/unit/test_retry_reuse.py` and `tests/unit/test_attempt_history.py`.
 
 ### Worktree and merged task branch cleanup
 
-One worktree per attempt: `<work_root>/<project_slug>/<task_id>-a<attempt>`, on
-branch `clams/<task_id>-a<attempt>`, cut from the base clone at
-`<work_root>/<project_slug>/repo` (`src/clams/executor/worktree.py`).
+In the default `per_task` mode, one worktree per attempt:
+`<work_root>/<project_slug>/<task_id>-a<attempt>`, on branch
+`clams/<task_id>-a<attempt>`, cut from the base clone at
+`<work_root>/<project_slug>/repo` (`src/clams/executor/worktree.py`). In
+`per_workflow` mode (`CLAMS_WORKFLOW_SESSION_MODE=per_workflow`) the workflow
+shares one workspace and one session instead; that workspace is not removed on
+task success. See [Workflow memory](workflow-memory.md).
 
 * **Success** (gate PASS → branch pushed → result emitted): the runner removes
   the worktree immediately.
@@ -199,16 +144,17 @@ branch `clams/<task_id>-a<attempt>`, cut from the base clone at
 * **Failure**: the worktree is kept for `keep_failed_worktree_hours` (24) so an
   operator can inspect it, then removed by the runner-side `reap_old_failures()`
   sweep.
-* **Merged task branches are deleted after integration.** Once a task branch has
-  been integrated — its PR merged, i.e. the workflow reached a terminal state —
-  the merged task branch is deleted from the base clone together with its
-  worktree (`git worktree remove --force`, then `git branch -D
-  clams/<task_id>-a<attempt>`), and the periodic `git fetch --all --prune` drops
-  the stale remote-tracking ref. Without this the base clone accumulates one
-  branch per attempt forever and a later retry can be seeded from a branch that
-  is already merged. Deleting a merged task branch is best-effort: a failure is
-  logged as a warning and never fails the task. A branch that is **not** merged
-  is never touched — a task whose PR is still under review keeps its branch.
+* **Merged task branches are deleted after workflow integration.** When a
+  workflow reaches `done`, the planner enqueues a `WorkflowIntegrate` request
+  and the runner merges the workflow integration ref into `origin/<base_ref>`
+  (`merge_to_base`). After a successful merge the runner calls
+  `cleanup_merged_branches`, which deletes the pushed `origin` task branches
+  (`clams/<task_id>-a<attempt>`) whose tips are ancestors of the merged SHA.
+  This is independent of any PR: Clams does not open PRs. The task worktree was
+  already removed on success (above); the periodic `git fetch --all --prune`
+  drops the stale remote-tracking ref. Deleting a merged task branch is
+  best-effort: a failure is logged as a warning and never fails the task. A
+  branch that is **not** fully merged is never touched.
 * `wt.add()` also force-deletes any stale local branch of the same name before
   creating the worktree, so a crashed attempt cannot poison the next one.
 
@@ -222,7 +168,7 @@ stateDiagram-v2
     planning --> blocked : plan invalid after ONE repair retry (+alert)
     running --> review : all tasks terminal (success/failed/cancelled/blocked)
     review --> done : all tasks success
-    review --> planning : any failed → replan if replans < CLAMS_MAX_REPLANS (fresh plan replaces old tasks)
+    review --> planning : any failed → replan if replans < CLAMS_MAX_REPLANS (reconcile by plan_key)
     review --> blocked : replans exhausted (+alert, board → In review)
     review --> cancelled : all tasks cancelled
     intake --> cancelled : cancel command / card moved to Backlog
@@ -332,14 +278,18 @@ The suites listed in `pyproject.toml` (`testpaths`: `tests/unit`,
 from the repo root; `-o addopts=''` on a single-file run keeps the project's
 default `-q` from hiding per-test output.
 
-| Gate | Command | Recorded result |
-|---|---|---|
-| Full offline suite | `make test` | **249 passed, 6 skipped, 2 failed** in ~10 s. The two failures are the `redis`-marked tests (`tests/unit/test_bus.py::test_redis_bus_roundtrip`, `tests/chaos/test_chaos.py::test_real_redis_roundtrip`): they need a local Redis and the `redis` package, so run them with `make test-redis`. The 6 skips are the `live`-marked contract tests (`make test-live`). |
-| Executor retry work reuse | `PYTHONPATH=src python3 -m pytest tests/unit/test_retry_reuse.py -o addopts=''` | passed — attempt N seeds from attempt N-1's branch |
-| Evidence gate + scope | `PYTHONPATH=src python3 -m pytest tests/unit/test_scope_evidence.py -o addopts=''` | passed — ≥1 commit, writable/forbidden globs, clean tree |
-| Schema + repositories | `PYTHONPATH=src python3 -m pytest tests/unit/test_db_repos.py -o addopts=''` | passed — migrations `001_init.sql` … `019_outbox_routing.sql` applied in order, single-writer repositories |
-| The three above in one run | `PYTHONPATH=src python3 -m pytest tests/unit/test_retry_reuse.py tests/unit/test_scope_evidence.py tests/unit/test_db_repos.py -o addopts=''` | **62 passed** in ~3 s |
-| Frontend | `cd frontend && npm run build` | SPA typecheck + bundle |
+| Gate | Command |
+|---|---|
+| Full offline suite | `make test` (the two `redis`-marked tests need `make test-redis`; the `live`-marked contract tests need `make test-live`) |
+| Executor retry work reuse | `PYTHONPATH=src python3 -m pytest tests/unit/test_retry_reuse.py -o addopts=''` |
+| Attempt history | `PYTHONPATH=src python3 -m pytest tests/unit/test_attempt_history.py -o addopts=''` |
+| Evidence gate + scope | `PYTHONPATH=src python3 -m pytest tests/unit/test_scope_evidence.py -o addopts=''` |
+| Schema + repositories | `PYTHONPATH=src python3 -m pytest tests/unit/test_db_repos.py -o addopts=''` (migrations `001_init.sql` … `023_commands_integrate_kind.sql` applied in order) |
+| Docs integrity | `PYTHONPATH=src python3 -m pytest tests/unit/test_docs_integrity.py -o addopts=''` |
+| Frontend | `cd frontend && npm run build` |
+
+Recorded counts are deliberately omitted here: they drift with every change.
+Run the commands to get the current result.
 
 Deferred criteria that no gate covers yet are recorded where they belong:
 intake policy modes in

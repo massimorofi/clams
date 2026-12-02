@@ -70,15 +70,11 @@ ledger row, one command, ever. A duplicate answers `200 {"status":"duplicate"}`.
 `src/clams/config.py`:
 
 * `github_webhook_secret` — `CLAMS_GITHUB_WEBHOOK_SECRET`, **deployment env
-  only**. It is a `computed_field`, not a Settings field, so it cannot be
-  echoed by `.env.example` parity tooling or by a `model_dump()` of settings,
-  and it is never logged: rejections report only the reason.
+  only**, exposed as a plain `@property` (not a `Settings` field and not a
+  `computed_field`), so `model_dump()` / `model_dump_json()` and `.env.example`
+  parity tooling cannot echo it. Rejections report only the reason.
 * `github_allowed_repos` — `CLAMS_GITHUB_ALLOWED_REPOS`, comma-separated
-  `owner/repo` or `owner/*`.
-
-They are computed fields rather than plain fields also because `.env.example`
-is out of bounds for this change and `tests/unit/test_env_parity.py` requires
-the two to match exactly.
+  `owner/repo` or `owner/*`, also a plain property.
 
 ## Migration note
 
@@ -89,56 +85,12 @@ same table-rebuild pattern as 004/007/008/012) — the DB CHECK, not
 is deliberate: the ledger and the command kind are one indivisible intake
 contract, and a separate `014` would fall outside this change's scope.
 
-## Remaining work
+## Consumption
 
-* Planner-side handling of `kind='github_event'` is not implemented here
-  (`src/clams/planner/**` is out of scope). Until it lands, the planner drains
-  the command and marks it `rejected (unknown command kind)` — visible, and no
-  work is started.
-* Nothing yet prunes old `github_events` rows; hook it into the retention pass.
-* `GET /api/v1/github_events` is read-only visibility; a `processed_state`
-  drain belongs with the planner consumer.
-
-## Test suite status
-
-`tests/unit/test_gh_webhooks.py` — 57 tests, all green, stdlib-only, no FastAPI
-import.
-
-Four tests in the wider unit suite fail **before and after** this change and are
-not fixable from the files in scope:
-
-* `test_db_repos.py::test_migrations_apply_once`, `test_cli.py::test_status_json`
-  and `test_cli.py::test_migrate_then_status` assert `schema_version == 8`
-  (`# 001..008`) while the tree already shipped migrations up to `012` before
-  this change — they were failing at `12 != 8` and now read `14 != 8`.
-* `test_bus.py::test_redis_bus_roundtrip` needs a live Redis.
-
-The correct fix is to make those three assertions derive from the migration
-directory (e.g. `max(int(f.name.split('_')[0]) for f in MIGRATIONS_DIR.glob('*.sql'))`)
-rather than hard-code a version; that belongs in a test-maintenance change, not
-here.
-
-
-## Secret handling: plain property, not `computed_field`
-
-`github_webhook_secret` and `github_allowed_repos` are read from the deployment
-environment (`CLAMS_GITHUB_WEBHOOK_SECRET`, `CLAMS_GITHUB_ALLOWED_REPOS`) and
-exposed as **plain `@property`** members of `Settings`.
-
-This is deliberate and load-bearing. A pydantic `computed_field` is emitted by
-`model_dump()` / `model_dump_json()`, so any settings serialization - a debug
-log line, a planner payload, a future `/config` echo - would carry the secret
-verbatim. A plain property is reachable as `settings.github_webhook_secret`
-while being invisible to serialization, and it is absent from `model_fields`,
-so `.env.example` parity tooling never gains a key for it.
-
-`tests/unit/test_gh_webhooks.py` guards both halves:
-
-* `test_webhook_settings_are_plain_properties_not_computed_fields` - AST check
-  that neither member is decorated with `computed_field` (stdlib-only).
-* `test_secret_never_appears_in_settings_dump` - runtime proof that attribute
-  access returns the secret while `model_dump()` and `model_dump_json()` do
-  not contain it.
+The planner side is implemented in `src/clams/planner/github_feedback.py`:
+a delivery is correlated to a task only through an explicit `pr_links` row and
+may influence state only when the verdict is `matched`. See
+[GitHub feedback route](github-feedback-route.md).
 
 ## What happens next (the planner side)
 
