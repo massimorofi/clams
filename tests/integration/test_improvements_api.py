@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from clams.api import create_app, repo_improvements
 from clams.config import Settings
-from clams.db import connect, migrate
+from clams.db import connect, migrate, repo_learnings
 
 TOKEN = "test-token"
 
@@ -159,6 +159,41 @@ def test_decision_requires_auth(app_db):
         r = anon.post("/api/improvements/decisions",
                       json={"ids": [1], "decision": "accept"})
         assert r.status_code == 401
+
+
+# ------------------------------------------------- Claudio learnings aggregation
+def test_improvements_api_aggregates_executor_and_planner_learnings(client):
+    """Regression: the improvements data source must aggregate *all* Claudio
+    learnings from both agents, not return none (reported case: 6 executor +
+    4 planner learnings, listing empty). Every item exposes id, source
+    (executor|planner), text and status (pending|done)."""
+    c, conn = client
+    repo_learnings.ensure_schema(conn)
+    for i in range(6):
+        repo_learnings.insert_learning(
+            conn, "executor", f"executor learning {i}",
+            status="pending" if i < 5 else "done",
+            created_at=f"2026-02-0{i + 1}T00:00:00.000Z")
+    for i in range(4):
+        repo_learnings.insert_learning(
+            conn, "planner", f"planner learning {i}",
+            status="pending" if i < 3 else "done",
+            created_at=f"2026-02-1{i}T00:00:00.000Z")
+
+    body = c.get("/api/improvements?status=all").json()
+    assert len(body) == 10
+    assert sum(1 for row in body if row["source"] == "executor") == 6
+    assert sum(1 for row in body if row["source"] == "planner") == 4
+    for row in body:
+        assert {"id", "source", "text", "status"} <= set(row)
+        assert row["source"] in ("executor", "planner")
+        assert row["status"] in ("pending", "done")
+        assert row["text"]
+
+    # the default (pending) view keeps the status filter meaningful
+    pending_only = c.get("/api/improvements").json()
+    assert len(pending_only) == 8
+    assert all(row["status"] == "pending" for row in pending_only)
 
 
 # -------------------------------------------------------------- UI refresh

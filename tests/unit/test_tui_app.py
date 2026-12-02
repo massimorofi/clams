@@ -1,7 +1,11 @@
 """Headless smoke test of the Textual app (offline mode, no real API)."""
 from __future__ import annotations
 
-from textual.widgets import DataTable
+import pytest
+
+pytest.importorskip("textual", reason="optional [tui] extra not installed")
+
+from textual.widgets import DataTable  # noqa: E402
 
 from clams_admin.tui.app import ConfigTui
 from clams_admin.tui.client import Client

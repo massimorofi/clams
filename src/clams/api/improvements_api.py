@@ -7,7 +7,12 @@ Mounted by :func:`clams.api.app.create_app` so it reuses the app's auth helper
 Routes
 ------
 ``GET  /api/improvements?status=pending``
-    The queue, newest first. ``status=all`` returns decided rows too.
+    The queue, newest first. ``status=all`` returns decided rows too. The
+    listing is the improvements *data source*: it aggregates the queued
+    proposals *and* every Claudio learning from both agents (the Claudio
+    Executor and the Claudio Planner), each learning exposing ``id``,
+    ``source`` (``executor`` | ``planner``), ``text`` and ``status``
+    (``pending`` | ``done``).
 ``POST /api/improvements/decisions``
     ``{"ids": [...], "decision": "accept"|"refuse"}`` — accept marks the rows
     ``accepted``, refuse deletes them. An unknown decision is a 422 and
@@ -27,7 +32,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from ..db import repo_events
+from ..db import repo_events, repo_learnings
 from ..db.conn import connect
 from . import repo_improvements as repo
 from .auth import check_auth
@@ -61,7 +66,11 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
         if err is not None:
             return err
         want = None if str(status).lower() in ALL_STATUSES else status
-        return repo.list_proposals(ro, want)
+        items = repo.list_proposals(ro, want)
+        items += repo_learnings.aggregate_improvements(ro, want)
+        items.sort(key=lambda d: (str(d.get("created_at") or ""), int(d["id"])),
+                   reverse=True)
+        return items
 
     @app.post("/api/improvements/decisions")
     def decide_improvements(request: Request, body: DecisionBody,
@@ -106,6 +115,7 @@ def _ensure_queue(settings) -> None:
         conn = connect(settings.db_path, check_same_thread=False)
         try:
             repo.ensure_schema(conn)
+            repo_learnings.ensure_schema(conn)
         finally:
             conn.close()
     except Exception as exc:  # a broken DB must not stop the API from booting

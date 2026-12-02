@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import pytest
 
+pytest.importorskip("textual", reason="optional [tui] extra not installed")
+
 from clams.db import connect, migrate
 from clams_admin.tui.app import validate_input
 from clams_admin.tui.client import Client
