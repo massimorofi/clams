@@ -11,8 +11,7 @@ export type ViewId =
   | 'activity'
   | 'claudio-ui'
   | 'cli-runner'
-  | 'config'
-  | 'agents';
+  | 'config';
 
 export interface NavItem {
   id: ViewId;
@@ -31,7 +30,6 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'claudio-ui', label: 'Claudio UI', icon: 'claudioUi', hint: 'Open the agent console' },
   { id: 'cli-runner', label: 'CLI runner', icon: 'cli', hint: 'Allowlisted operator commands' },
   { id: 'config', label: 'Configuration', icon: 'config', hint: 'Runtime settings and prompts' },
-  { id: 'agents', label: 'Agents & health', icon: 'agents', hint: 'Executors, heartbeats, probes' },
 ];
 
 export interface SidebarProps {

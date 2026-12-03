@@ -7,7 +7,6 @@ import { OverviewView } from './components/Overview';
 import { WorkflowsView } from './components/Workflows';
 import { WorkflowDetailView } from './components/WorkflowDetail';
 import { QuestionsView } from './components/Questions';
-import { AgentsView } from './components/Agents';
 import { ImprovementsView } from './components/Improvements';
 import { MemoryView } from './components/Memory';
 import { ConfigView } from './components/Configuration';
@@ -216,7 +215,6 @@ export default function App() {
           {view === 'claudio-ui' && <ClaudioFrameView />}
           {view === 'cli-runner' && <CliRunnerView />}
           {view === 'config' && <ConfigView />}
-          {view === 'agents' && <AgentsView />}
           </ErrorBoundary>
         </main>
       </div>

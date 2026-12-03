@@ -14,7 +14,7 @@ x-clams-env: &clams-env
   CLAMS_API_HOST: 0.0.0.0
   CLAMS_CLAUDIO_PLANNER_URL: http://claudio-planner:8100
   CLAMS_CLAUDIO_EXECUTOR_URL: http://claudio-executor:8100
-  # Server-side target for the Agents & Health panel's claudio-ui probe;
+  # Server-side target for the deployment service health panel's claudio-ui probe;
   # the api reaches this DNS name because it joins the ui-planner network
   # (see services.api.networks). Deliberately not CLAMS_CLAUDIO_UI_URL —
   # that one is the browser-facing link and must stay the public address
