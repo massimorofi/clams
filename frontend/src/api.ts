@@ -3,8 +3,11 @@ import type {
   Command,
   CommandAck,
   CommandRequest,
+  ImprovementAction,
+  ImprovementActionResult,
   ImprovementDecision,
   ImprovementDecisionResult,
+  ImprovementProject,
   ImprovementProposal,
   MemoryCompactRequest,
   MemoryCompactResponse,
@@ -249,6 +252,20 @@ export const api = {
     requestAbsolute<ImprovementDecisionResult>('/api/improvements/decisions', {
       method: 'POST',
       body: JSON.stringify({ ids, decision }),
+    }),
+
+  /**
+   * Action one synced learning: create the skill or the issue in the target
+   * project, then the server marks it done (POST /api/improvements/actions).
+   */
+  improvementAction: (
+    id: number,
+    action: ImprovementAction,
+    project: ImprovementProject,
+  ) =>
+    requestAbsolute<ImprovementActionResult>('/api/improvements/actions', {
+      method: 'POST',
+      body: JSON.stringify({ id, action, project }),
     }),
 
   // ------------------------------------------------------- memory management

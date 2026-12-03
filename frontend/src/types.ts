@@ -384,6 +384,44 @@ export interface ImprovementProposal {
   issue_url?: string | null;
 }
 
+/**
+ * One learning recorded by a Claudio agent and synced into the improvements
+ * listing. It shares the listing with :class:`ImprovementProposal` but has a
+ * different shape: ``text`` instead of ``title``/``detail``, no ``kind`` and
+ * no ``target`` — the UI must discriminate on it, never assume proposal
+ * fields are present (that crash blanked the whole page once).
+ */
+export interface ImprovementLearning {
+  id: number;
+  /** Which agent recorded it. */
+  source: 'executor' | 'planner' | string;
+  /** The learning id on the Claudio side (dedupe key). */
+  external_id?: string | null;
+  text: string;
+  status: 'pending' | 'done' | string;
+  created_at: string | null;
+}
+
+/** One entry of GET /api/improvements: a queued proposal or a learning. */
+export type ImprovementItem = ImprovementProposal | ImprovementLearning;
+
+/** The two actions an operator can take on a pending learning. */
+export type ImprovementAction = 'create_skill' | 'create_issue';
+
+/** GitHub projects the action can target. */
+export type ImprovementProject = 'Claudio' | 'Clams';
+
+/** Response of POST /api/improvements/actions. */
+export interface ImprovementActionResult {
+  id: number;
+  action: ImprovementAction;
+  project: string;
+  repo: string;
+  status: string;
+  result: Record<string, unknown>;
+  event_id: number | string | null;
+}
+
 /** Response of POST /api/improvements/decisions. */
 export interface ImprovementDecisionResult {
   decision: ImprovementDecision;

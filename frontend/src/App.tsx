@@ -15,6 +15,7 @@ import { ActivityView } from './components/Activity';
 import { ClaudioFrameView } from './components/ClaudioFrame';
 import { CliRunnerView } from './components/CliRunner';
 import { TaskDrawer } from './components/TaskDrawer';
+import { ErrorBoundary } from './components/ui';
 import { AdhocModal } from './components/AdhocModal';
 import { Header } from './components/Header';
 import { NAV_ITEMS, Sidebar, type ViewId } from './components/Sidebar';
@@ -181,6 +182,7 @@ export default function App() {
         />
 
         <main className="w-full flex-1 px-4 py-5">
+          <ErrorBoundary key={view} label="This view">
           {view === 'overview' && <OverviewView />}
           {view === 'workflows' &&
             (workflowId ? (
@@ -215,6 +217,7 @@ export default function App() {
           {view === 'cli-runner' && <CliRunnerView />}
           {view === 'config' && <ConfigView />}
           {view === 'agents' && <AgentsView />}
+          </ErrorBoundary>
         </main>
       </div>
 

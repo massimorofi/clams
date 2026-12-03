@@ -84,6 +84,37 @@ test.describe('Clams v2 SPA smoke', () => {
                                                      { timeout: 15_000 });
   });
 
+  test('improvements page renders learning items without crashing', async ({ page }) => {
+    // The listing merges proposals (title/kind) with synced Claudio
+    // learnings (text/source). A learning-shaped item used to crash the
+    // render (kind undefined) and blank the whole SPA — this stubs the API
+    // so the regression is caught regardless of DB contents.
+    await page.route('**/api/improvements*', async (route) => {
+      const body = [{
+        id: 901, source: 'executor', external_id: '901',
+        text: 'Synthetic learning for the smoke test',
+        status: 'pending', created_at: new Date().toISOString(),
+      }];
+      await route.fulfill({ contentType: 'application/json',
+                            body: JSON.stringify(body) });
+    });
+    // Load the hash route directly: the SPA reads #/improvements on mount.
+    // (A hash-only page.goto after '/' is unreliable — the app's own
+    // writeHash effect can race it back to the stored view.)
+    await page.addInitScript(([token]) => {
+      try { localStorage.setItem('clams_api_token', token); } catch { /* */ }
+    }, [TOKEN]);
+    await page.goto('/#/improvements');
+    await expect(page.getByRole('heading', { name: 'Self-improvement' }))
+      .toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText('Synthetic learning for the smoke test'))
+      .toBeVisible();
+    await expect(page.getByRole('button', { name: 'Create skill' }))
+      .toBeVisible();
+    await expect(page.getByRole('button', { name: 'Create issue' }))
+      .toBeVisible();
+  });
+
   test('pause and resume round-trip', async ({ page }) => {
     await authedPage(page);
     const pauseBtn = page.getByRole('button', { name: 'Pause', exact: true });

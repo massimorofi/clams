@@ -1,4 +1,48 @@
-import type { ReactNode } from 'react';
+import { Component, type ReactNode } from 'react';
+
+/**
+ * Catches render errors in a view so one broken panel cannot blank the whole
+ * app (an uncaught throw in React unmounts the entire tree, and the page is
+ * unrecoverable without a code fix). Shows the error with a retry button.
+ */
+export class ErrorBoundary extends Component<
+  { children: ReactNode; label?: string },
+  { error: unknown }
+> {
+  state: { error: unknown } = { error: null };
+
+  static getDerivedStateFromError(error: unknown) {
+    return { error };
+  }
+
+  componentDidCatch(error: unknown) {
+    console.error('clams-ui: view failed to render', error);
+  }
+
+  render() {
+    if (this.state.error) {
+      const message =
+        String((this.state.error as Error | null)?.message ?? this.state.error);
+      return (
+        <Card className="p-6">
+          <div className="text-sm font-semibold text-rose-700 dark:text-rose-300">
+            {this.props.label ?? 'This view'} failed to render
+          </div>
+          <p className="mt-1 break-words text-xs text-slate-500 dark:text-slate-400">
+            {message}
+          </p>
+          <button
+            className="mt-3 rounded-md bg-slate-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800"
+            onClick={() => this.setState({ error: null })}
+          >
+            Retry view
+          </button>
+        </Card>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export function Card({
   children,
