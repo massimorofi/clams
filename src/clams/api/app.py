@@ -32,6 +32,7 @@ from . import service_probe
 from .auth import check_auth
 from .context_api import context_payload, reset_session
 from .improvements_api import register_improvements_routes
+from .memory_api import register_memory_routes
 from .sse import event_stream
 
 API_PREFIX = "/api/v1"
@@ -572,6 +573,12 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
         return StreamingResponse(gen(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
+
+    # ------------------------------------------------------- memory management
+    # /api/v1/memory/*: reads on ro_dep, mutations on writer_dep, dry-run-first
+    # and audited with scope="memory". Backed by clams.memory (store + decay);
+    # nothing here re-implements SQL or the decay rule.
+    register_memory_routes(app, settings, ro_dep=ro_dep, writer_dep=writer_dep)
 
     # --------------------------------------------------- improvement queue
     # Registered before the SPA catch-all so /api/improvements is not swallowed

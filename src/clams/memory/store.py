@@ -29,15 +29,18 @@ from .decay import col, ensure_schema, epoch_to_s, evaluate
 
 __all__ = [
     "DEFAULT_LIST_LIMIT",
+    "DEFAULT_PURGE_OLDER_THAN_DAYS",
     "MAX_LIST_LIMIT",
     "MemoryConflict",
     "MemoryNotFound",
+    "dedupe",
     "get",
     "hard_delete",
     "learn",
     "list_memories",
     "pin",
     "project_stats",
+    "purge_tombstones",
     "release",
     "restore",
     "unpin",
@@ -46,6 +49,9 @@ __all__ = [
 #: ``limit`` default / ceiling for list views (spec: default 100, max 500).
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 500
+
+#: ``purge_tombstones`` default retention for tombstones (spec: 30 days).
+DEFAULT_PURGE_OLDER_THAN_DAYS = 30
 
 
 class MemoryNotFound(KeyError):
@@ -363,3 +369,120 @@ def hard_delete(conn: sqlite3.Connection, memory_id: int, *,
         conn.execute("DELETE FROM project_memories WHERE id=?", (memory_id,))
     return {"deleted": True, "id": memory_id, "reason": reason,
             "tokens_freed": tokens_freed}
+
+
+# ------------------------------------------------------------------ compact
+def _normalize_value(value: Any) -> str:
+    """Whitespace-collapsed, case-folded ``value``: the dedupe collision key."""
+    return " ".join(str(value or "").split()).casefold()
+
+
+def dedupe(conn: sqlite3.Connection, project: Optional[str] = None, *,
+           dry_run: bool = False, actor: str = "compact:dedupe",
+           now: Optional[float] = None) -> dict[str, Any]:
+    """Release duplicate values within one ``(project_key, kind)``.
+
+    Rows whose normalized ``value`` (whitespace/case-folded) collides form a
+    group; the **newest by ``updated_at``** is kept (ties break on ``id``) and
+    the rest are released (tombstoned) with ``release_reason="dedupe:<kept_id>"``.
+    Live rows only; pinned rows are not exempt (a duplicate is a duplicate).
+    Deterministic: groups are visited in sorted key order, so a dry run and
+    the applied run over the same state report identical ids.
+    """
+    ensure_schema(conn)
+    ts = _now_s(now)
+    where = ["released_at IS NULL"]
+    params: list[Any] = []
+    if project and project != "*":
+        where.insert(0, "project_key=?")
+        params.append(project)
+    rows = conn.execute(
+        "SELECT * FROM project_memories WHERE " + " AND ".join(where) +
+        " ORDER BY project_key, kind, updated_at DESC, id DESC",
+        params).fetchall()
+    groups: dict[tuple, list] = {}
+    for row in rows:
+        groups.setdefault((row["project_key"], row["kind"],
+                           _normalize_value(row["value"])), []).append(row)
+
+    kept: list[dict[str, Any]] = []
+    released: list[dict[str, Any]] = []
+    with immediate(conn):
+        for group_key in sorted(groups):
+            members = groups[group_key]
+            if len(members) < 2:
+                continue
+            keep = members[0]
+            kept.append({"id": keep["id"], "project_key": keep["project_key"],
+                         "kind": keep["kind"], "key": keep["key"],
+                         "tokens": int(keep["tokens"] or 0)})
+            for dup in members[1:]:
+                entry = {"id": dup["id"], "kept_id": keep["id"],
+                         "project_key": dup["project_key"],
+                         "kind": dup["kind"], "key": dup["key"],
+                         "workflow_id": dup["workflow_id"],
+                         "tokens": int(dup["tokens"] or 0)}
+                released.append(entry)
+                if not dry_run:
+                    conn.execute(
+                        "UPDATE project_memories SET released_at=?, "
+                        " released_by=?, release_reason=? WHERE id=?",
+                        (ts, actor, f"dedupe:{keep['id']}", dup["id"]))
+    return {
+        "dry_run": dry_run,
+        "tombstone": True,
+        "groups": len(kept),
+        "kept": [k["id"] for k in kept],
+        "released": [r["id"] for r in released],
+        "entries": released,
+        "count": len(released),
+        "tokens": sum(r["tokens"] for r in released),
+    }
+
+
+def purge_tombstones(conn: sqlite3.Connection, project: Optional[str] = None,
+                     *, older_than_days: int = DEFAULT_PURGE_OLDER_THAN_DAYS,
+                     dry_run: bool = False,
+                     now: Optional[float] = None) -> dict[str, Any]:
+    """Hard-delete tombstones released more than ``older_than_days`` ago.
+
+    The only compact op that deletes rows; reports ``rows_deleted``,
+    ``tokens_freed`` and ``bytes_freed`` (``LENGTH(value)`` of the gone rows).
+    Deterministic (ordered by ``released_at``, then ``id``), and ``dry_run``
+    computes the identical report without writing.
+    """
+    ensure_schema(conn)
+    older_than_days = int(older_than_days)
+    if older_than_days < 0:
+        raise ValueError("older_than_days must be >= 0")
+    cutoff = epoch_to_s(_now_epoch(now) - older_than_days * 86400)
+    where = ["released_at IS NOT NULL", "released_at < ?"]
+    params: list[Any] = [cutoff]
+    if project and project != "*":
+        where.insert(0, "project_key=?")
+        params.insert(0, project)
+    rows = conn.execute(
+        "SELECT id, project_key, kind, key, workflow_id, tokens,"
+        " LENGTH(value) AS value_bytes FROM project_memories WHERE "
+        + " AND ".join(where) + " ORDER BY released_at, id",
+        params).fetchall()
+    entries = [{"id": r["id"], "project_key": r["project_key"],
+                "kind": r["kind"], "key": r["key"],
+                "workflow_id": r["workflow_id"],
+                "tokens": int(r["tokens"] or 0),
+                "bytes": int(r["value_bytes"] or 0)} for r in rows]
+    if not dry_run:
+        with immediate(conn):
+            for r in rows:
+                conn.execute("DELETE FROM project_memories WHERE id=?",
+                             (r["id"],))
+    return {
+        "dry_run": dry_run,
+        "older_than_days": older_than_days,
+        "cutoff": cutoff,
+        "ids": [e["id"] for e in entries],
+        "entries": entries,
+        "rows_deleted": len(entries),
+        "tokens_freed": sum(e["tokens"] for e in entries),
+        "bytes_freed": sum(e["bytes"] for e in entries),
+    }
