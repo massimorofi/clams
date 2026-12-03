@@ -1,9 +1,11 @@
 # Workflow memory
 
 Clams keeps the context of a running workflow in two tiers, plus a promoted
-project-level memory. This page documents the context endpoints, the `clams`
-(`clamsctl`) subcommands that read them, the `CLAMS_*` settings that govern the
-behaviour, and the `per_task` / `per_workflow` session rollback.
+project-level memory. This page documents the write path that fills them
+(`ContextService.record_result` and `promote_workflow_memory`), the context
+endpoints, the `clams` (`clamsctl`) subcommands that read them, the `CLAMS_*`
+settings that govern the behaviour, and the `per_task` / `per_workflow`
+session rollback.
 
 | Tier | Where | What it is |
 | --- | --- | --- |
@@ -11,6 +13,67 @@ behaviour, and the `per_task` / `per_workflow` session rollback.
 | tier 2 | `workflows.session_ref` / `session_gen` / `checkpoint_sha` / `context_summary` / `context_tokens` | the rolling cache the planner ships to the next task |
 | rollup | `context_usage` (migration 022) | per-workflow budget accounting written by the planner |
 | memory | `project_memories` (migration 022) | durable facts promoted out of a finished workflow, keyed by project |
+
+## The write path
+
+Both tiers are written from the planner's event application, and the promoted
+memory layer is written at the terminal transition. `CLAMS_MEMORY_PROMOTE`
+gates the promotion **and** the durable recall that reads it back (see
+Settings below).
+
+### `ContextService.record_result` — every finished task
+
+When `apply_event` (`src/clams/planner/review.py`) applies a `task.result`
+message, it calls `ContextService.record_result(workflow_id, result)` after
+the apply transaction commits. That is the single writer of the tier-1
+`context_events_v2` log and the tier-2 cache on the `workflows` row:
+
+* a **success** appends a `change` event and advances `checkpoint_sha` to the
+  task's commit (plus a `checkpoint` event);
+* a **failure** appends a `failure` event and leaves `checkpoint_sha` exactly
+  where it was — a failed attempt's commit is never presented as "where we
+  are";
+* either way the capsule cache (`context_summary` / `context_tokens`) is
+  refreshed from tier 1.
+
+The builtin provider's `ensure_schema` runs on this path, so
+`context_events_v2` exists before the first task completes without a
+migration. The whole call is wrapped best-effort (catch, log, move on — the
+same convention as the improvements analyzer): a context failure can never
+break event application.
+
+### `promote_workflow_memory` — the terminal transition
+
+`clams.context.promote.promote_workflow_memory(conn, workflow_id, settings)`
+(`src/clams/context/promote.py`) is called by `review_workflow` exactly on the
+non-terminal → terminal transition, alongside `analyze_on_terminal`. It
+returns silently when `settings.memory_promote` is off; otherwise it builds
+one `ContextEvent` per small durable fact and writes each through
+`BuiltinContextProvider.learn(project_key, event)`:
+
+* the goal and its outcome (`kind=objective`),
+* every `convention` / `decision` read back from the workflow's own tier-1 log,
+* the last consistent checkpoint sha (`kind=checkpoint`) — the tier-2 cache
+  when set, else the newest successful task's `tasks.commit_sha`, because the
+  hook runs inside the apply transaction *before* `record_result` has advanced
+  the cache,
+* the repo/base ref the work lands on (`kind=decision`).
+
+`learn` upserts on `(project_key, kind, key)` with deterministic keys
+(workflow id + fact), so re-running the terminal hook updates the rows instead
+of duplicating them. A reentrancy-safe connection facade swallows the
+provider's `BEGIN`/`COMMIT` inside `apply_event`'s open transaction — the same
+no-commit discipline `clams.db.repo_improvements` uses — and the function never
+raises: a promotion failure is logged and forgotten, never propagated to the
+planner.
+
+### Recall reads what promotion wrote
+
+`BuiltinContextProvider.recall` is the read side of the same flag: with
+`memory_promote` off it returns `[]` (a disabled promotion reads as "nothing
+to recall", never as an error); with it on, recall returns the promoted
+`project_memories` rows for the workflow's project, optionally narrowed by a
+`query`.
 
 ## The two event logs
 
@@ -208,7 +271,7 @@ Every field maps to `CLAMS_<FIELD_UPPER>` (see `src/clams/config.py`).
 | `CLAMS_SESSION_MAX_TOKENS` | `120000` | hard ceiling: above it the session is rebuilt from the checkpoint |
 | `CLAMS_RETRY_KEEP_DIRTY` | `true` | on retry, reuse the dirty worktree + session instead of starting clean |
 | `CLAMS_WORKSPACE_LOCK_TIMEOUT_S` | `120` | how long a task waits for its workflow's workspace lock |
-| `CLAMS_MEMORY_PROMOTE` | `true` | promote durable facts from a finished workflow into `project_memories` |
+| `CLAMS_MEMORY_PROMOTE` | `true` | gates the promoted-memory path end to end: on a workflow's terminal transition `promote_workflow_memory` promotes durable facts into `project_memories` (write side), and `BuiltinContextProvider.recall` only returns them when it is on (read side) |
 | `CLAMS_MEM0_URL` / `CLAMS_GRAPHITI_URL` | `""` | external memory providers (`""` = disabled) |
 | `CLAMS_DB_PATH` | — | the SQLite database the CLI and API read |
 | `CLAMS_API_TOKEN` | — | bearer token required by every `/api/v1/**` route |
@@ -257,3 +320,12 @@ bad — the reset changes only session bookkeeping, never the event log.
 `tests/integration/test_context_api.py` covers the endpoint pair and the CLI
 against an in-process `TestClient` and a migrated temp database — no live
 service, no network.
+
+The write path is covered by `tests/test_context_write_path.py` (the
+`record_result` hook on the production `apply_event` path: table creation,
+capsule refresh, failure events without checkpoint advance, a raising
+`record_result`, fenced results) and `tests/test_memory_promotion.py`
+(`promote_workflow_memory` driven through `apply_event` only: row creation,
+conventions, disabled-promotion zero rows + empty recall, idempotent re-run,
+failed terminal without checkpoint, a raising `learn` that breaks neither
+review nor the cycle).
