@@ -1,0 +1,97 @@
+{
+  "tasks": [
+    {
+      "title": "Inventory Gortex coupling points",
+      "objective": "Enumerate every module that imports or calls Gortex APIs so the decoupling surface is fully mapped before any code moves.",
+      "acceptance": "A coupling report lists each import site, the API used and the owning subsystem; no direct Gortex import remains unaccounted for.",
+      "run": [
+        "python3 -m gortex_analyze --export-coupling reports/gortex_coupling.json",
+        "grep -rn 'import gortex' src/ | tee reports/gortex_imports.txt"
+      ],
+      "writable": [
+        "reports/gortex_coupling.json",
+        "reports/gortex_imports.txt"
+      ],
+      "forbidden": [
+        "src/",
+        "migrations/"
+      ],
+      "depends_on": []
+    },
+    {
+      "title": "Introduce a Gortex adapter interface",
+      "objective": "Define a thin internal adapter layer that exposes only the Gortex capabilities the codebase actually needs.",
+      "acceptance": "src/clams/gortex_adapter.py defines the interface, has unit tests, and no other module imports Gortex directly after the seam lands.",
+      "run": [
+        "python3 -m pytest tests/test_gortex_adapter.py"
+      ],
+      "writable": [
+        "src/clams/gortex_adapter.py",
+        "tests/test_gortex_adapter.py"
+      ],
+      "forbidden": [
+        "migrations/",
+        "docker-compose.yml"
+      ],
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "title": "Migrate call sites behind the adapter",
+      "objective": "Rewrite every inventoried call site to go through the adapter instead of touching Gortex APIs directly.",
+      "acceptance": "All call sites from the coupling report use the adapter; the full test suite passes with no direct Gortex imports outside the adapter.",
+      "run": [
+        "python3 -m pytest tests/",
+        "grep -rn 'import gortex' src/ | grep -v 'gortex_adapter' && exit 1 || true"
+      ],
+      "writable": [
+        "src/"
+      ],
+      "forbidden": [
+        "migrations/",
+        ".env",
+        "docker-compose.yml"
+      ],
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "title": "Remove direct Gortex dependencies",
+      "objective": "Drop Gortex from runtime dependencies of the core package so it is an optional extra wired only through the adapter.",
+      "acceptance": "pyproject.toml lists Gortex only under an optional extra; the core test suite passes with Gortex uninstalled.",
+      "run": [
+        "python3 -m pytest tests/ -m 'not gortex'"
+      ],
+      "writable": [
+        "pyproject.toml"
+      ],
+      "forbidden": [
+        "src/",
+        "migrations/"
+      ],
+      "depends_on": [
+        3
+      ]
+    },
+    {
+      "title": "Add a decoupling regression guard",
+      "objective": "Prevent regressions by failing CI when a direct Gortex import reappears outside the adapter module.",
+      "acceptance": "A guard script exits non-zero on any new direct Gortex import and is wired into the pre-commit checks.",
+      "run": [
+        "python3 scripts/check_gortex_decoupling.py"
+      ],
+      "writable": [
+        "scripts/check_gortex_decoupling.py"
+      ],
+      "forbidden": [
+        "src/",
+        "migrations/"
+      ],
+      "depends_on": [
+        4
+      ]
+    }
+  ]
+}
