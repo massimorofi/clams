@@ -34,6 +34,11 @@ function activityMs(w: Workflow): number {
 }
 
 function WorkflowRow({ w, onOpen }: { w: Workflow; onOpen: (id: string) => void }) {
+  // Same URL shape the backend uses for issue links (src/clams/outbox.py).
+  const issueUrl =
+    w.gh_issue_number && w.repository
+      ? `https://github.com/${w.repository}/issues/${w.gh_issue_number}`
+      : null;
   return (
     <tr
       onClick={() => onOpen(w.workflow_id)}
@@ -47,7 +52,27 @@ function WorkflowRow({ w, onOpen }: { w: Workflow; onOpen: (id: string) => void 
         </div>
         <div className="mt-0.5 text-[11px] text-slate-400">
           {w.source}
-          {w.gh_issue_number ? ` · issue #${w.gh_issue_number}` : ''}
+          {w.gh_issue_number ? (
+            <>
+              {' · '}
+              {issueUrl ? (
+                <a
+                  href={issueUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="Open issue on GitHub"
+                  onClick={(e) => e.stopPropagation()}
+                  className="cursor-pointer text-slate-500 underline-offset-2 hover:text-sky-600 hover:underline dark:text-slate-400 dark:hover:text-sky-300"
+                >
+                  issue #{w.gh_issue_number}
+                </a>
+              ) : (
+                `issue #${w.gh_issue_number}`
+              )}
+            </>
+          ) : (
+            ''
+          )}
           {w.replans ? ` · ${w.replans} replans` : ''}
         </div>
       </td>
