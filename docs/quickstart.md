@@ -53,7 +53,9 @@ Three config layers, in order of precedence:
 3. **`.env`** — Clams' own settings (`CLAMS_*`), parity-checked against
    `.env.example` by `tests/unit/test_env_parity.py`.
 
-Key `.env` settings (full list in `.env.example`):
+Key `.env` settings (the complete reference — every variable, defaults,
+precedence rules and examples — is in
+[Environment variables](environment-variables.md)):
 
 | Variable | Default | Notes |
 |---|---|---|
@@ -181,6 +183,8 @@ this mode.
 
 ## 7. Next steps
 
+- Every environment variable, how to set it, runtime-editable settings and
+  worked examples: [Environment variables](environment-variables.md).
 - Operate the stack: [Deployment & state machines](deployment.md) (§8 operational
   procedures), [clamsctl reference](clamsctl.md), [GitHub setup](github.md).
 - A workflow is stuck in `blocked`/`failed`? One command recovers it:
