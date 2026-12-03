@@ -155,7 +155,7 @@ editable at runtime (§5); everything else needs a `.env` edit + restart.
 | `CLAMS_CONTEXT_RETENTION_DAYS` | `30` | age after which `context_events` are pruned |
 | `CLAMS_SESSION_SOFT_MSGS` / `CLAMS_SESSION_SOFT_TOKENS` | `60` / `40000` | at either mark the planner compacts the session |
 | `CLAMS_SESSION_MAX_TOKENS` | `120000` | hard ceiling; above it the session is rebuilt from the checkpoint |
-| `CLAMS_MEMORY_PROMOTE` | `True` | promote durable facts from a finished workflow into `project_memories` |
+| `CLAMS_MEMORY_PROMOTE` | `True` | **gated write-side promotion**: on a workflow's terminal transition `promote_workflow_memory` (`src/clams/context/promote.py`) promotes its durable facts into `project_memories`; the same flag gates durable recall — off means nothing is promoted and recall returns nothing. See [workflow-memory.md](workflow-memory.md) |
 | `CLAMS_MEM0_URL` / `CLAMS_GRAPHITI_URL` | *(empty)* | external memory providers; empty = disabled |
 
 ### Planner loop
