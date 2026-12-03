@@ -135,6 +135,9 @@ class PlannerLoop:
         # retention: prune events / sent outbox / processed_events (daily)
         self._maybe_prune()
 
+        # learnings ingest: pull both agents' learning feeds (interval)
+        self._maybe_sync_learnings()
+
         # 9. watchdog
         wd = self.watchdog.maybe_probe(self.conn)
         if wd:
@@ -247,6 +250,29 @@ class PlannerLoop:
             if gone:
                 log.info("retention: pruned %d stale executor(s)", gone)
             set_runtime_state(self.conn, "retention_last_prune",
+                              str(int(time.time())))
+
+    def _maybe_sync_learnings(self) -> None:
+        """Pull both agents' learning feeds into claudio_learnings on a
+        time-based cadence (same runtime-state gate as _maybe_prune). The
+        stamp records the last *successful* sync, so a crash retries next
+        cycle; and the whole call is fenced: a sync failure is logged, it
+        must never propagate into (or wedge) the cycle."""
+        from ..db.conn import get_runtime_state, set_runtime_state
+        from ..improvements import ingest
+        interval = float(getattr(self.s, "planner_learnings_sync_interval_s",
+                                 300))
+        last = get_runtime_state(self.conn, "learnings_sync_last")
+        if last and time.time() - float(last) < interval:
+            return
+        try:
+            ingest.sync_learnings(self.conn, {"planner": self.cp,
+                                              "executor": self.ce})
+        except Exception as exc:  # noqa: BLE001 - sync must not kill the loop
+            log.warning("learnings sync failed: %s", exc)
+            return
+        with immediate(self.conn):
+            set_runtime_state(self.conn, "learnings_sync_last",
                               str(int(time.time())))
 
     def _repo_for(self, wf) -> str:
