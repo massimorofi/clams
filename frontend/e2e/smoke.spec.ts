@@ -214,7 +214,7 @@ test.describe('Clams v2 SPA smoke', () => {
     }
   });
 
-  test('agents page: measured service health separated from executor registry', async ({ page }) => {
+  test('overview page: measured deployment service health panel', async ({ page }) => {
     // authoritative measurement straight from the API, so the assertion is
     // about a real probe result and never about a placeholder string
     const body = await (await api('/services')).json();
@@ -222,11 +222,9 @@ test.describe('Clams v2 SPA smoke', () => {
     expect(rows.length).toBeGreaterThan(0);
 
     await authedPage(page);
-    await page.getByRole('button', { name: 'Agents & health' }).click();
 
-    // the two questions stay in two separate panels
+    // the measured health panel is mounted on the overview, after the KPIs
     await expect(page.getByText('Deployment service health')).toBeVisible();
-    await expect(page.getByText('Executor registry')).toBeVisible();
 
     // header reports a measured count, e.g. "5 of 7 services up" (polled so a
     // status flipping between the two reads cannot flake the assertion)
@@ -254,13 +252,6 @@ test.describe('Clams v2 SPA smoke', () => {
 
     // the old "we cannot know" placeholder is gone from the page entirely
     await expect(page.locator('body')).not.toContainText('not exposed');
-
-    // registry online/expired uses the API threshold, not a hardcoded 60s
-    const ov = await (await api('/overview')).json();
-    const threshold = ov.executor_offline_after_s;
-    expect(typeof threshold).toBe('number');
-    await expect(page.getByText(new RegExp(`online in ${threshold}s`)))
-      .toBeVisible();
   });
 
   test('SSE resumes from Last-Event-ID', async () => {

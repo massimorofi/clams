@@ -15,7 +15,7 @@ import { InfoPanel } from './InfoPanel';
 /**
  * "Is the container up?" — the deployment service health panel.
  *
- * Relocated from the Agents & health screen to the Overview so deployment
+ * Relocated to the Overview so deployment
  * liveness is visible at a glance, next to the pipeline KPIs.
  *
  * The rows are measured server-side by GET /api/v1/services: the API probes
@@ -23,8 +23,8 @@ import { InfoPanel } from './InfoPanel';
  * redis PING, Claudio /healthz, plain HTTP GET) and reports
  * up | stale | down | unconfigured. Nothing here is guessed in the browser.
  *
- * Whether an executor has *registered* is a different question and stays on
- * the Agents & health screen: a container can be up with no executor
+ * Whether an executor has *registered* is a different question and is answered
+ * by the Executors card on this screen: a container can be up with no executor
  * registered, and a registered executor says nothing about redis.
  */
 
@@ -107,7 +107,7 @@ export function DeploymentServiceHealthPanel() {
     <Card>
       <InfoPanel
         title="Deployment service health"
-        description="Whether each container in the compose deployment is up, measured server-side by the API on GET /api/v1/services. Whether an executor has registered is a separate question, answered on the Agents & health screen."
+        description="Whether each container in the compose deployment is up, measured server-side by the API on GET /api/v1/services. Whether an executor has registered is a separate question, answered by the Executors card below."
       />
       <SectionTitle
         right={
@@ -125,8 +125,8 @@ export function DeploymentServiceHealthPanel() {
         </code>
         . This is a different question from &quot;is an executor registered&quot;: a
         container can be up with no executor registered, and a registered executor says
-        nothing about redis. The executor registry lives on the Agents &amp; health
-        screen.
+        nothing about redis. The executor registry lives in the Executors card on
+        this screen.
       </p>
       {serviceError ? (
         <div className="p-4">

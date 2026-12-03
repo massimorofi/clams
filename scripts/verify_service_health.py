@@ -31,10 +31,10 @@ timing fields is passed explicitly. The timing fields are pinned to the values
 ``executor_offline_after_s == 90`` assertion measures the shipped default.
 
 Usage:
-    python3 scripts/verify_agents_health.py
-    python3 scripts/verify_agents_health.py --base-url http://localhost:8200 \
+    python3 scripts/verify_service_health.py
+    python3 scripts/verify_service_health.py --base-url http://localhost:8200 \
         --token "$CLAMS_API_TOKEN"
-    python3 scripts/verify_agents_health.py --self-test
+    python3 scripts/verify_service_health.py --self-test
 """
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ EXPECTED_NAMES = ["api", "planner", "executor-runner", "redis",
 #: the shipped offline threshold (3 x executor_alive_interval_s = 3 x 30)
 EXPECTED_OFFLINE_AFTER_S = 90
 
-TOKEN = "verify-agents-health-token"
+TOKEN = "verify-service-health-token"
 
 # stub targets: unresolvable on purpose, so a leak would be visible as a
 # connection error instead of silently probing a real container

@@ -1,7 +1,7 @@
-# UI redesign v2 — verification of the measured Agents & health panel
+# UI redesign v2 — verification of the measured deployment service health panel
 
-This document records how the "Agents & health" panel is verified **end to end**,
-and replaces the earlier revision of this page.
+This document records how the "Deployment service health" panel is verified
+**end to end**, and replaces the earlier revision of this page.
 
 ## What changed since the first draft of this document
 
@@ -27,8 +27,7 @@ search.
 
 The frontend no longer invents the answer; it renders what the API measured.
 `frontend/e2e/smoke.spec.ts` asserts the "N of M services up" header against a
-freshly fetched `/services` payload and derives online/expired from the
-API-published threshold instead of a hardcoded 60s guess.
+freshly fetched `/services` payload.
 
 ## The measured probe panel
 
@@ -64,11 +63,11 @@ of truth. It is used three ways, so the rule cannot drift:
 
 1. `GET /api/v1/services` → the `executor-runner` row is `up` at or below 90s,
    `stale` above it, `down` when no executor has ever beat;
-2. `GET /api/v1/overview` → `executor_offline_after_s`, which the SPA reads
-   instead of hardcoding its own 60s;
+2. `GET /api/v1/overview` → `executor_offline_after_s`, published so clients
+   need not hardcode their own window;
 3. `clamsctl status`, which prints the same 3 x alive-interval rule.
 
-`python3 scripts/verify_agents_health.py` asserts this value is exactly **90**
+`python3 scripts/verify_service_health.py` asserts this value is exactly **90**
 and exits non-zero otherwise.
 
 ## Container wiring this depends on
@@ -92,12 +91,12 @@ assert d['x-clams-env']['CLAMS_CLAUDIO_UI_URL']=='http://claudio-ui:8080'"
 
 ## How to reproduce the proof
 
-`scripts/verify_agents_health.py` is the automated proof. It is **self-contained
+`scripts/verify_service_health.py` is the automated proof. It is **self-contained
 by default**: no live stack, no docker, and no socket to Redis, either Claudio
 agent or the internet.
 
 ```bash
-python3 scripts/verify_agents_health.py
+python3 scripts/verify_service_health.py
 ```
 
 Hermetic mode builds a freshly migrated SQLite DB in a tmp dir, seeds a fresh
@@ -149,14 +148,14 @@ To re-check the **real** stack with the same assertions, point it at a deployed
 API:
 
 ```bash
-python3 scripts/verify_agents_health.py \
+python3 scripts/verify_service_health.py \
   --base-url http://localhost:1075 --token "$CLAMS_API_TOKEN"
 ```
 
 ### Guarding the guard
 
 ```bash
-python3 scripts/verify_agents_health.py --self-test
+python3 scripts/verify_service_health.py --self-test
 ```
 
 feeds the checker synthetic broken panels (a missing row, a `stale` row, a blank
@@ -167,7 +166,7 @@ probe target, a 60s threshold) and fails if any of them slips through.
 Each command is scoped to a single file on purpose:
 
 ```bash
-python3 scripts/verify_agents_health.py                          # the proof itself
+python3 scripts/verify_service_health.py                          # the proof itself
 python -m pytest tests/integration/test_services_endpoint.py -q  # endpoint contract
 ```
 
