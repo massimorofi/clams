@@ -35,14 +35,21 @@ STATUS_PENDING = "pending"
 STATUS_DONE = "done"
 STATUSES = (STATUS_PENDING, STATUS_DONE)
 
+#: Kept verbatim in sync with ``migrations/026_learnings_external_id.sql``.
+#: ``UNIQUE(source, external_id)`` is the dedupe guard for externally-sourced
+#: learnings; SQLite UNIQUE treats NULLs as distinct, so rows with a NULL
+#: ``external_id`` (every row predating the column, and any internal learning)
+#: are never deduped against each other.
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    source     TEXT NOT NULL CHECK (source IN ('{SOURCE_EXECUTOR}', '{SOURCE_PLANNER}')),
-    text       TEXT NOT NULL,
-    status     TEXT NOT NULL DEFAULT '{STATUS_PENDING}'
-               CHECK (status IN ('{STATUS_PENDING}', '{STATUS_DONE}')),
-    created_at TEXT NOT NULL
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    source      TEXT NOT NULL CHECK (source IN ('{SOURCE_EXECUTOR}', '{SOURCE_PLANNER}')),
+    external_id TEXT,
+    text        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT '{STATUS_PENDING}'
+                CHECK (status IN ('{STATUS_PENDING}', '{STATUS_DONE}')),
+    created_at  TEXT NOT NULL,
+    UNIQUE(source, external_id)
 )
 """
 
@@ -68,10 +75,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute(ddl)
 
 
-def insert_learning(conn: sqlite3.Connection, source: str, text: str,
-                    status: str = STATUS_PENDING,
-                    created_at: Optional[str] = None) -> int:
-    """Record one learning from one of the two Claudio agents; returns its id."""
+def _validate(source: str, status: str, text: str) -> tuple[str, str, str]:
     source = str(source or "").strip().lower()
     if source not in SOURCES:
         raise ValueError(f"unknown learning source {source!r}: "
@@ -83,17 +87,61 @@ def insert_learning(conn: sqlite3.Connection, source: str, text: str,
     text = str(text or "").strip()
     if not text:
         raise ValueError("learning text must not be empty")
+    return source, status, text
+
+
+def _norm_external_id(external_id: Optional[str]) -> Optional[str]:
+    external_id = str(external_id).strip() if external_id is not None else ""
+    return external_id or None
+
+
+def insert_learning(conn: sqlite3.Connection, source: str, text: str,
+                    status: str = STATUS_PENDING,
+                    created_at: Optional[str] = None,
+                    external_id: Optional[str] = None) -> int:
+    """Record one learning from one of the two Claudio agents; returns its id.
+
+    ``external_id`` is the caller's external dedupe key: a repeat of the same
+    ``(source, external_id)`` pair raises ``sqlite3.IntegrityError`` (the
+    ``UNIQUE(source, external_id)`` constraint). A NULL/empty ``external_id``
+    never conflicts, so internal learnings stay undeduped.
+    """
+    source, status, text = _validate(source, status, text)
     cur = conn.execute(
-        f"INSERT INTO {TABLE}(source, text, status, created_at)"
-        " VALUES(?,?,?,?)",
-        (source, text, status, created_at or now_s()))
+        f"INSERT INTO {TABLE}(source, external_id, text, status, created_at)"
+        " VALUES(?,?,?,?,?)",
+        (source, _norm_external_id(external_id), text, status,
+         created_at or now_s()))
     return int(cur.lastrowid)
+
+
+def insert_learning_once(conn: sqlite3.Connection, source: str, text: str,
+                         external_id: str, status: str = STATUS_PENDING,
+                         created_at: Optional[str] = None) -> Optional[int]:
+    """Deduplicated insert: ``ON CONFLICT(source, external_id) DO NOTHING``.
+
+    Returns the new row's id, or ``None`` when a learning with the same
+    ``(source, external_id)`` already exists (nothing was inserted).
+    ``external_id`` is required: NULL external ids never conflict, so a
+    dedupe insert without one would silently degrade to a plain insert.
+    """
+    source, status, text = _validate(source, status, text)
+    external_id = _norm_external_id(external_id)
+    if external_id is None:
+        raise ValueError("external_id is required for a deduplicated insert")
+    cur = conn.execute(
+        f"INSERT INTO {TABLE}(source, external_id, text, status, created_at)"
+        " VALUES(?,?,?,?,?)"
+        " ON CONFLICT(source, external_id) DO NOTHING",
+        (source, external_id, text, status, created_at or now_s()))
+    return int(cur.lastrowid) if cur.rowcount else None
 
 
 def get_learning(conn: sqlite3.Connection, learning_id: int) -> Optional[dict]:
     """One learning by id, or ``None`` when it does not exist."""
     row = conn.execute(
-        f"SELECT id, source, text, status, created_at FROM {TABLE} WHERE id=?",
+        f"SELECT id, source, external_id, text, status, created_at"
+        f" FROM {TABLE} WHERE id=?",
         (int(learning_id),)).fetchone()
     return dict(row) if row is not None else None
 
@@ -114,7 +162,8 @@ def list_learnings(conn: sqlite3.Connection, status: Optional[str] = None,
                    source: Optional[str] = None,
                    limit: Optional[int] = None) -> list[dict]:
     """Learnings newest first; ``status``/``source`` ``None`` means no filter."""
-    sql = f"SELECT id, source, text, status, created_at FROM {TABLE}"
+    sql = f"SELECT id, source, external_id, text, status, created_at" \
+          f" FROM {TABLE}"
     clauses: list[str] = []
     params: list[object] = []
     if status:
