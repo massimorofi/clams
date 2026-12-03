@@ -395,3 +395,154 @@ export interface ImprovementDecisionResult {
   not_found: number[];
   event_id: number | string | null;
 }
+
+// ------------------------------------------------------------- memory panel
+// Durable project memory (`project_memories`) over /api/v1/memory/*.
+// Spec: todo/memory_management_specs.md; the decay numbers come from the
+// shared clams.memory.decay module, so the table can never drift from the
+// CLI's `--list` preview.
+
+/** One memory row with its decay-preview fields (GET /memory/list). */
+export interface MemoryRow {
+  id: number;
+  project_key: string;
+  kind: string;
+  key: string;
+  value: string;
+  tokens: number;
+  workflow_id: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  confidence: number;
+  last_decay?: string | null;
+  /** Tombstone state: non-null released_at means released (soft-deleted). */
+  released_at?: string | null;
+  released_by?: string | null;
+  release_reason?: string | null;
+  pinned?: number | boolean;
+  pinned_at?: string | null;
+  pinned_by?: string | null;
+  /** Present when include_decay_preview=true (the default). */
+  decayed_confidence?: number;
+  days_untouched?: number;
+  periods_applied?: number;
+  would_drop?: boolean;
+}
+
+/** Envelope of GET /memory/list. */
+export interface MemoryListResponse {
+  memories: MemoryRow[];
+  count: number;
+  project: string;
+  kind: string | null;
+  q: string | null;
+  include_released: boolean;
+  include_decay_preview: boolean;
+  sort: string | null;
+  limit: number;
+  offset: number;
+}
+
+/** One project row of GET /memory/projects. */
+export interface MemoryProjectStat {
+  project_key: string;
+  live: number;
+  tombstoned: number;
+  pinned: number;
+  tokens: number;
+  first_updated: string | null;
+  last_updated: string | null;
+}
+
+export interface MemoryProjectsResponse {
+  projects: MemoryProjectStat[];
+  total: { live: number; tombstoned: number; pinned: number; tokens: number };
+}
+
+/** Global rollup of GET /memory/stats. */
+export interface MemoryStatsResponse {
+  totals: {
+    rows: number;
+    live: number;
+    tombstoned: number;
+    pinned: number;
+    tokens: number;
+    tokens_live: number;
+    tokens_tombstoned: number;
+    tokens_pinned: number;
+    bytes: number;
+  };
+  by_project: MemoryProjectsResponse;
+  by_kind: { kind: string; rows: number; live: number; tokens: number; bytes: number }[];
+  space: {
+    memory_bytes: number;
+    value_bytes: number;
+    row_overhead_bytes: number;
+    rows: number;
+    db_bytes: number | null;
+    /** Fraction (0..1) of the DB the memory table occupies; null if unknown. */
+    share: number | null;
+    growth?: { week_start: string; week_end: string; count: number }[];
+  };
+  decay_rule: { factor: number; every_days: number; drop_below: number };
+  mirror: { provider: string | null };
+}
+
+/** Body of POST /memory/release (dry_run defaults to true server-side). */
+export interface MemoryReleaseRequest {
+  ids: number[];
+  reason?: string;
+  dry_run?: boolean;
+}
+
+/** Response of POST /memory/release. */
+export interface MemoryReleaseResponse {
+  dry_run: boolean;
+  count: number;
+  released: number[];
+  already: number[];
+  not_found: number[];
+  tokens?: number;
+  audit_event_id?: number | string | null;
+}
+
+/** Per-op params of POST /memory/compact (rule defaults when omitted). */
+export interface MemoryCompactParams {
+  factor?: number;
+  every_days?: number;
+  drop_below?: number;
+  older_than_days?: number;
+}
+
+/** Body of POST /memory/compact (dry_run defaults to true server-side). */
+export interface MemoryCompactRequest {
+  ops?: string[];
+  dry_run?: boolean;
+  project?: string | null;
+  params?: MemoryCompactParams;
+}
+
+/** One compact entry as reported per op (id + human labels). */
+export interface MemoryCompactEntry {
+  id: number;
+  kind?: string;
+  key?: string;
+  tokens?: number;
+  confidence?: number;
+  decayed_confidence?: number;
+  dropped?: boolean;
+  kept_id?: number;
+  bytes?: number;
+}
+
+/** Response of POST /memory/compact, dry run or applied. */
+export interface MemoryCompactResponse {
+  dry_run: boolean;
+  ops: string[];
+  project: string | null;
+  reports: Record<string, Record<string, unknown>>;
+  /** Per-op affected ids; the Undo of an applied run restores these. */
+  ids: Record<string, number[]>;
+  freed: { tokens: number; bytes: number };
+  audit_event_id: number | string | null;
+}

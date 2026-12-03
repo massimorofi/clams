@@ -6,10 +6,10 @@ import pytest
 
 pytest.importorskip("textual", reason="optional [tui] extra not installed")
 
-from clams.db import connect, migrate
-from clams_admin.tui.app import validate_input
-from clams_admin.tui.client import Client
-from clams_admin.tui.model import build_model
+from clams.db import connect, migrate  # noqa: E402
+from clams_admin.tui.app import validate_input  # noqa: E402
+from clams_admin.tui.client import Client  # noqa: E402
+from clams_admin.tui.model import build_model  # noqa: E402
 
 
 @pytest.fixture()

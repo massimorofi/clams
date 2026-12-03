@@ -7,8 +7,8 @@ pytest.importorskip("textual", reason="optional [tui] extra not installed")
 
 from textual.widgets import DataTable  # noqa: E402
 
-from clams_admin.tui.app import ConfigTui
-from clams_admin.tui.client import Client
+from clams_admin.tui.app import ConfigTui  # noqa: E402
+from clams_admin.tui.client import Client  # noqa: E402
 
 
 async def test_app_boots_offline_and_fills_table(tmp_path, monkeypatch):
