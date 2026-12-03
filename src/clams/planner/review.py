@@ -184,13 +184,21 @@ TERMINAL_WORKFLOW = ("done", "failed", "blocked", "cancelled")
 
 def review_workflow(conn, workflow_id: str, settings,
                     *, gh_enabled: bool = False) -> None:
-    """Review a workflow, then analyse it once if it just became terminal.
+    """Review a workflow, then run the terminal hooks once if it just became
+    terminal.
 
-    The self-improvement analysis is the only thing added here: it fires on the
-    non-terminal -> terminal transition and on nothing else, so a workflow is
-    analysed exactly once however many times the review path runs over it (the
-    core review below also returns early for an already-terminal workflow). It
-    is gated by ``improvements_analysis_enabled`` and never raises.
+    Two things fire on the non-terminal -> terminal transition and on nothing
+    else, so each runs exactly once however many times the review path runs
+    over a workflow (the core review below also returns early for an
+    already-terminal workflow):
+
+    * the self-improvement analysis, gated by ``improvements_analysis_enabled``;
+    * durable memory promotion (``settings.memory_promote``), which feeds the
+      finished workflow's small facts into ``project_memories`` through
+      :func:`clams.context.promote.promote_workflow_memory`.
+
+    Both are best-effort: they never raise and can never change a workflow's
+    outcome.
     """
     before = repo_workflows.get_workflow(conn, workflow_id)
     was_terminal = before is not None and before["status"] in TERMINAL_WORKFLOW
@@ -202,6 +210,11 @@ def review_workflow(conn, workflow_id: str, settings,
         return
     from ..improvements.analyzer import analyze_on_terminal
     analyze_on_terminal(conn, workflow_id, settings)
+    try:
+        from ..context.promote import promote_workflow_memory
+        promote_workflow_memory(conn, workflow_id, settings)
+    except Exception:  # noqa: BLE001 - promotion must never break review
+        log.exception("memory promotion failed for workflow %s", workflow_id)
 
 
 def _review_workflow(conn, workflow_id: str, settings,
