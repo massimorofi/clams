@@ -4,6 +4,7 @@ import { api, fmtServerUtc, parseServerTime, serverAge, withinSeconds } from '..
 import type { Alert, Workflow } from '../types';
 import { Badge, Card, Empty, ErrorNote, Loading, SectionTitle } from './ui';
 import { InfoPanel } from './InfoPanel';
+import { DeploymentServiceHealthPanel } from './DeploymentServiceHealth';
 
 /**
  * Workflow statuses that still occupy the pipeline. Anything else (done,
@@ -228,6 +229,9 @@ export function OverviewView({
           info="Unacknowledged alerts raised by the probe loop. Acknowledge them from the Activity screen."
         />
       </div>
+
+      {/* ------------------------------------------ deployment service health */}
+      <DeploymentServiceHealthPanel />
 
       {/* ------------------------------------------------- recent workflows */}
       <Card>
