@@ -6,6 +6,7 @@ Contract (WP0-verified live against ``claudio/agent:latest``, port 8100):
                     -> {run_id, session_id, final_output, usage}
   POST /api/v1/chat/runs/{run_id}/cancel -> {cancelled: true}
   GET  /api/v1/sessions/{session_id}/messages?limit=N -> {messages: [...]}
+  GET  /api/v1/learning?limit=N -> {learnings: [...]}
 Errors: {"error": {"code", "message", "retryable", "details"}}.
 Auth: ``Authorization: Bearer <token>`` (server.auth_token).
 approval_mode values: off | on_request | always.
@@ -232,3 +233,26 @@ class ClaudioClient:
                 return data.get("messages", data if isinstance(data, list) else [])
         except httpx.HTTPError as exc:
             raise ClaudioUnavailable(f"claudio session fetch failed: {exc}") from exc
+
+    def learning(self, limit: int = 200) -> list[dict]:
+        """Improvement learnings recorded by the agent, newest first.
+
+        GET /api/v1/learning?limit=N with the standard Bearer auth. Each item
+        carries id, created_at, category, title, error_description, root_cause,
+        fix_applied, validated, critical, recurrence_count, status,
+        promoted_skill and raw_excerpt. Non-2xx or transport failure raises
+        ClaudioError (ClaudioUnavailable for transport), like the other methods.
+        """
+        try:
+            with self._client(timeout=15.0) as c:
+                r = c.get("/api/v1/learning", params={"limit": limit})
+        except httpx.TimeoutException as exc:
+            raise ClaudioUnavailable(f"claudio learning timed out: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise ClaudioUnavailable(f"claudio learning unreachable: {exc}") from exc
+        if r.status_code >= 400:
+            raise ClaudioError(
+                f"claudio learning failed {r.status_code}: {r.text[:300]}",
+                status=r.status_code, payload=r.text[:2000])
+        data = r.json()
+        return data.get("learnings", []) if isinstance(data, dict) else []
