@@ -9,6 +9,7 @@ import { WorkflowDetailView } from './components/WorkflowDetail';
 import { QuestionsView } from './components/Questions';
 import { AgentsView } from './components/Agents';
 import { ImprovementsView } from './components/Improvements';
+import { MemoryView } from './components/Memory';
 import { ConfigView } from './components/Configuration';
 import { ActivityView } from './components/Activity';
 import { ClaudioFrameView } from './components/ClaudioFrame';
@@ -44,7 +45,25 @@ function initialTheme(): 'light' | 'dark' {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
+/** The hash route (`#/memory` -> 'memory'), or null when the hash is unknown. */
+function viewFromHash(): ViewId | null {
+  const m = /^#\/([a-z0-9-]+)/i.exec(window.location.hash ?? '');
+  if (!m) return null;
+  const id = m[1] as ViewId;
+  return NAV_ITEMS.some((n) => n.id === id) ? id : null;
+}
+
+/** Write the hash route so the current view is linkable and back/forward works. */
+function writeHash(view: ViewId): void {
+  const next = `#/${view}`;
+  if (window.location.hash !== next) {
+    window.location.hash = next;
+  }
+}
+
 function initialView(): ViewId {
+  const fromHash = viewFromHash();
+  if (fromHash) return fromHash;
   const stored = readStored(VIEW_KEY) as ViewId | null;
   return stored && NAV_ITEMS.some((n) => n.id === stored) ? stored : 'overview';
 }
@@ -90,7 +109,18 @@ export default function App() {
 
   useEffect(() => {
     writeStored(VIEW_KEY, view);
+    writeHash(view);
   }, [view]);
+
+  // Back/forward and hand-typed `#/memory` links drive the view too.
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = viewFromHash();
+      if (next) setView(next);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   function toggleTheme() {
     const next = theme === 'dark' ? 'light' : 'dark';
@@ -171,6 +201,7 @@ export default function App() {
               }}
             />
           )}
+          {view === 'memory' && <MemoryView />}
           {view === 'activity' && (
             <ActivityView
               onOpenWorkflow={(id) => {

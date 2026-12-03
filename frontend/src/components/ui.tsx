@@ -238,6 +238,12 @@ const ICON_PATHS: Record<string, ReactNode> = {
       <path d="M18.5 3.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z" />
     </>
   ),
+  memory: (
+    <>
+      <path d="M12 5a3 3 0 0 0-2.8 4.1A3 3 0 0 0 7 12a3 3 0 0 0 2 2.8A3 3 0 0 0 12 19a3 3 0 0 0 3-4.2A3 3 0 0 0 17 12a3 3 0 0 0-2.2-2.9A3 3 0 0 0 12 5z" />
+      <path d="M12 5v14" />
+    </>
+  ),
   menu: <path d="M4 6h16M4 12h16M4 18h16" />,
   close: <path d="M6 6l12 12M18 6L6 18" />,
   chevronLeft: <path d="M15 6l-6 6 6 6" />,
@@ -289,6 +295,7 @@ export type IconName =
   | 'config'
   | 'agents'
   | 'improvements'
+  | 'memory'
   | 'menu'
   | 'close'
   | 'chevronLeft'

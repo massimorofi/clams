@@ -6,6 +6,14 @@ import type {
   ImprovementDecision,
   ImprovementDecisionResult,
   ImprovementProposal,
+  MemoryCompactRequest,
+  MemoryCompactResponse,
+  MemoryListResponse,
+  MemoryProjectsResponse,
+  MemoryReleaseRequest,
+  MemoryReleaseResponse,
+  MemoryRow,
+  MemoryStatsResponse,
   OpsCatalog,
   OpsRunResult,
   OutboxDetail,
@@ -242,4 +250,72 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ids, decision }),
     }),
+
+  // ------------------------------------------------------- memory management
+  // /api/v1/memory/* (spec: todo/memory_management_specs.md). Reads are plain
+  // GETs; release/compact are dry-run-first — the UI previews (dry_run=true)
+  // and only sends dry_run=false to write. Pin/unpin/restore are per-id.
+
+  /** One row per project: live/tombstoned/pinned counts, tokens, span. */
+  memoryProjects: () => request<MemoryProjectsResponse>('/memory/projects'),
+
+  /** Global rollup: totals, space accounting (DB share), decay rule, mirror. */
+  memoryStats: () => request<MemoryStatsResponse>('/memory/stats'),
+
+  /** Filtered + sorted memory list (decay preview included by default). */
+  memoryList: (params: {
+    project?: string;
+    kind?: string;
+    q?: string;
+    include_released?: boolean;
+    sort?: 'confidence' | 'size' | 'age';
+    limit?: number;
+    offset?: number;
+  } = {}) => {
+    const qs = new URLSearchParams();
+    qs.set('project', params.project ?? '*');
+    if (params.kind) qs.set('kind', params.kind);
+    if (params.q) qs.set('q', params.q);
+    if (params.include_released) qs.set('include_released', 'true');
+    if (params.sort) qs.set('sort', params.sort);
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params.offset !== undefined) qs.set('offset', String(params.offset));
+    return request<MemoryListResponse>(`/memory/list?${qs.toString()}`);
+  },
+
+  /** One memory row + its decay evaluation. */
+  memoryGet: (id: number) => request<MemoryRow>(`/memory/${encodeURIComponent(String(id))}`),
+
+  /** Soft-delete (tombstone) ids; dry_run defaults to true server-side. */
+  memoryRelease: (body: MemoryReleaseRequest) =>
+    request<MemoryReleaseResponse>('/memory/release', {
+      method: 'POST',
+      body: JSON.stringify({ dry_run: true, ...body }),
+    }),
+
+  /** Compact ops (decay_prune / dedupe / purge_tombstones); dry-run by default. */
+  memoryCompact: (body: MemoryCompactRequest) =>
+    request<MemoryCompactResponse>('/memory/compact', {
+      method: 'POST',
+      body: JSON.stringify({ dry_run: true, ...body }),
+    }),
+
+  memoryPin: (id: number) =>
+    request<{ id: number; pinned: boolean; changed: boolean }>(
+      `/memory/${encodeURIComponent(String(id))}/pin`,
+      { method: 'POST' },
+    ),
+
+  memoryUnpin: (id: number) =>
+    request<{ id: number; pinned: boolean; changed: boolean }>(
+      `/memory/${encodeURIComponent(String(id))}/unpin`,
+      { method: 'POST' },
+    ),
+
+  /** Restore a released memory (fresh decay window). */
+  memoryRestore: (id: number) =>
+    request<{ id: number; restored: boolean; changed: boolean }>(
+      `/memory/${encodeURIComponent(String(id))}/restore`,
+      { method: 'POST' },
+    ),
 };
