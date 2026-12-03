@@ -261,7 +261,7 @@ export const api = {
   improvementAction: (
     id: number,
     action: ImprovementAction,
-    project: ImprovementProject,
+    project?: ImprovementProject,
   ) =>
     requestAbsolute<ImprovementActionResult>('/api/improvements/actions', {
       method: 'POST',

@@ -113,6 +113,9 @@ test.describe('Clams v2 SPA smoke', () => {
       .toBeVisible();
     await expect(page.getByRole('button', { name: 'Create issue' }))
       .toBeVisible();
+    // selectable like proposals: header select-all + one checkbox for the row
+    await expect(page.locator('input[type=checkbox]'))
+      .toHaveCount(2);
   });
 
   test('pause and resume round-trip', async ({ page }) => {

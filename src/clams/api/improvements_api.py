@@ -18,12 +18,14 @@ Routes
     ``accepted``, refuse deletes them. An unknown decision is a 422 and
     touches nothing.
 ``POST /api/improvements/actions``
-    ``{"id": 1, "action": "create_skill"|"create_issue", "project": "Claudio"|"Clams"}``
+    ``{"id": 1, "action": "create_skill"|"create_issue"|"dismiss", "project": "Claudio"|"Clams"}``
     — the action flow over the aggregated learnings: create the skill or the
     GitHub issue in the target project, and only once that exists mark the
-    improvement ``done`` so it leaves the pending listing. A failed creation
-    answers 502 and leaves the improvement ``pending``; an unknown id is 404
-    and an already-actioned one is 409.
+    improvement ``done`` so it leaves the pending listing. ``dismiss`` marks
+    the learning ``done`` without creating anything (the bulk Refuse flow)
+    and needs no ``project``. A failed creation answers 502 and leaves the
+    improvement ``pending``; an unknown id is 404 and an already-actioned
+    one is 409.
 
 Every applied decision appends a domain event to ``events`` exactly as the
 planner does for workflows, tasks and questions; that table is what the SSE

@@ -140,8 +140,12 @@ function ProposalRow({
  */
 function LearningRow({
   learning,
+  checked,
+  onToggle,
 }: {
   learning: ImprovementLearning;
+  checked: boolean;
+  onToggle: (id: number, next: boolean) => void;
 }) {
   const qc = useQueryClient();
   const [project, setProject] = useState<ImprovementProject>('Claudio');
@@ -176,6 +180,13 @@ function LearningRow({
         description="A learning recorded by the Claudio Executor or Planner. Create a skill from it, or file it as an issue in the target project; the learning is marked done only once the artifact exists."
       />
       <div className="flex flex-wrap items-start justify-between gap-3 pr-8">
+        <input
+          type="checkbox"
+          className="mt-1 h-4 w-4 shrink-0 accent-emerald-600"
+          checked={checked}
+          onChange={(e) => onToggle(id, e.target.checked)}
+          aria-label={`Select learning ${id}`}
+        />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200">
@@ -236,6 +247,8 @@ export function ImprovementsView({
 }) {
   const qc = useQueryClient();
   const [checkedIds, setCheckedIds] = useState<Set<number>>(new Set());
+  const [checkedLearningIds, setCheckedLearningIds] = useState<Set<number>>(new Set());
+  const [bulkProject, setBulkProject] = useState<ImprovementProject>('Claudio');
   const [busy, setBusy] = useState<ImprovementDecision | null>(null);
   const [error, setError] = useState<unknown>(null);
 
@@ -249,11 +262,16 @@ export function ImprovementsView({
   const proposals = useMemo(() => items.filter(isProposal), [items]);
   const learnings = useMemo(() => items.filter(isLearning), [items]);
 
-  // Selection (accept/refuse) is a proposal flow only: decisions act on the
-  // proposal queue, never on synced learnings.
+  // Selection spans both kinds. Accept/refuse mean: proposals -> the decision
+  // queue (file an issue / delete); learnings -> create an issue in the
+  // chosen project (accept) or dismiss without an artifact (refuse).
   const ids = useMemo(() => proposals.map((p) => Number(p.id)), [proposals]);
+  const learningIds = useMemo(() => learnings.map((l) => Number(l.id)), [learnings]);
   const selected = ids.filter((id) => checkedIds.has(id));
-  const allChecked = ids.length > 0 && selected.length === ids.length;
+  const selectedLearnings = learningIds.filter((id) => checkedLearningIds.has(id));
+  const selectedCount = selected.length + selectedLearnings.length;
+  const totalCount = ids.length + learningIds.length;
+  const allChecked = totalCount > 0 && selectedCount === totalCount;
 
   function toggle(id: number, next: boolean) {
     setCheckedIds((prev) => {
@@ -264,21 +282,60 @@ export function ImprovementsView({
     });
   }
 
+  function toggleLearning(id: number, next: boolean) {
+    setCheckedLearningIds((prev) => {
+      const copy = new Set(prev);
+      if (next) copy.add(id);
+      else copy.delete(id);
+      return copy;
+    });
+  }
+
   function toggleAll(next: boolean) {
     setCheckedIds(next ? new Set(ids) : new Set());
+    setCheckedLearningIds(next ? new Set(learningIds) : new Set());
   }
 
   /** Send the checked ids to POST /api/improvements/decisions, then refresh. */
+  /**
+   * Bulk accept/refuse over the selection. Proposals go through the decision
+   * queue (accept files a GitHub issue, refuse deletes). Learnings map onto
+   * the action endpoint: accept creates an issue in ``bulkProject``, refuse
+   * dismisses without an artifact. Per-item failures are collected so one bad
+   * id never blocks the rest; successes always leave the selection.
+   */
   async function decide(decision: ImprovementDecision) {
-    if (busy || selected.length === 0) return;
+    if (busy || selectedCount === 0) return;
     setBusy(decision);
     setError(null);
+    const failures: string[] = [];
     try {
-      await api.improvementDecisions(selected, decision);
+      if (selected.length > 0) {
+        try {
+          await api.improvementDecisions(selected, decision);
+        } catch (e) {
+          failures.push(`proposals: ${String((e as Error)?.message ?? e)}`);
+        }
+      }
+      for (const id of selectedLearnings) {
+        try {
+          await api.improvementAction(
+            id,
+            decision === 'accept' ? 'create_issue' : 'dismiss',
+            decision === 'accept' ? bulkProject : undefined,
+          );
+        } catch (e) {
+          failures.push(`learning ${id}: ${String((e as Error)?.message ?? e)}`);
+        }
+      }
       setCheckedIds(new Set());
+      setCheckedLearningIds(new Set());
       await qc.invalidateQueries({ queryKey: ['improvements'] });
-    } catch (e) {
-      setError(e);
+      if (failures.length > 0) {
+        setError(new Error(
+          `${decision}: ${selectedCount - failures.length}/${selectedCount} ok — ` +
+          failures.join('; ')));
+      }
     } finally {
       setBusy(null);
     }
@@ -295,7 +352,7 @@ export function ImprovementsView({
       <Card className="p-4">
         <InfoPanel
           title="Self-improvement"
-          description="Proposals raised by the postmortem and feedback loop on finished workflows. Accept files a GitHub backlog issue; refuse deletes the proposal."
+          description="Proposals from the postmortem loop and learnings synced from the Claudio agents. Select any of them: Accept files a GitHub issue (proposals in their target, learnings in the chosen project); Refuse deletes a proposal or dismisses a learning."
         />
         <div className="flex flex-wrap items-center justify-between gap-3 pr-10">
           <div>
@@ -303,9 +360,9 @@ export function ImprovementsView({
               Self-improvement
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Proposals raised by the postmortem + feedback loop on finished
-              workflows. Accept files a GitHub backlog issue; refuse deletes the
-              proposal.
+              Proposals from the postmortem + feedback loop and learnings
+              synced from the Claudio agents. Accept files a GitHub issue;
+              refuse deletes the proposal or dismisses the learning.
             </p>
           </div>
 
@@ -317,21 +374,37 @@ export function ImprovementsView({
                 checked={allChecked}
                 onChange={(e) => toggleAll(e.target.checked)}
               />
-              select all ({selected.length}/{ids.length})
+              select all ({selectedCount}/{totalCount})
             </label>
+            {selectedLearnings.length > 0 && (
+              <label className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                accept into{' '}
+                <select
+                  value={bulkProject}
+                  onChange={(e) => setBulkProject(e.target.value as ImprovementProject)}
+                  className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  {PROJECTS.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <button
               onClick={() => void decide('accept')}
-              disabled={selected.length === 0 || busy !== null}
+              disabled={selectedCount === 0 || busy !== null}
               className={`${btn} bg-emerald-600 hover:bg-emerald-700`}
             >
-              {busy === 'accept' ? 'Accepting…' : `Accept (${selected.length})`}
+              {busy === 'accept' ? 'Accepting…' : `Accept (${selectedCount})`}
             </button>
             <button
               onClick={() => void decide('refuse')}
-              disabled={selected.length === 0 || busy !== null}
+              disabled={selectedCount === 0 || busy !== null}
               className={`${btn} bg-rose-600 hover:bg-rose-700`}
             >
-              {busy === 'refuse' ? 'Refusing…' : `Refuse (${selected.length})`}
+              {busy === 'refuse' ? 'Refusing…' : `Refuse (${selectedCount})`}
             </button>
           </div>
         </div>
@@ -363,7 +436,12 @@ export function ImprovementsView({
         </div>
       )}
       {learnings.map((l) => (
-        <LearningRow key={`learning-${String(l.id)}`} learning={l} />
+        <LearningRow
+          key={`learning-${String(l.id)}`}
+          learning={l}
+          checked={checkedLearningIds.has(Number(l.id))}
+          onToggle={toggleLearning}
+        />
       ))}
     </div>
   );

@@ -13,6 +13,10 @@ An action is ``(improvement id, action type, target GitHub project)``:
     the GitHub contents API.
 ``create_issue``
     Open a ``self-improvement`` issue in the target project's repository.
+``dismiss``
+    Close the learning out without creating anything (bulk Refuse): it goes
+    to ``done`` so the next sync does not resurrect it, and no GitHub call
+    is made.
 
 The two projects are ``Claudio`` and ``Clams``; they resolve through the same
 target -> repository map the planner's ``file_improvements`` command uses, so
@@ -40,10 +44,14 @@ from ..db import repo_events, repo_learnings
 
 log = logging.getLogger("clams.improvements.actions")
 
-#: The two things an operator can do with a pending improvement.
+#: What an operator can do with a pending improvement. The first two create
+#: a GitHub artifact; ``dismiss`` closes the learning out without one (the
+#: bulk Refuse flow — the learning must not resurrect on the next sync, so it
+#: goes to ``done`` rather than being deleted).
 ACTION_CREATE_SKILL = "create_skill"
 ACTION_CREATE_ISSUE = "create_issue"
-ACTIONS = (ACTION_CREATE_SKILL, ACTION_CREATE_ISSUE)
+ACTION_DISMISS = "dismiss"
+ACTIONS = (ACTION_CREATE_SKILL, ACTION_CREATE_ISSUE, ACTION_DISMISS)
 
 #: The two GitHub projects an improvement can be actioned against.
 PROJECT_CLAUDIO = "claudio"
@@ -231,9 +239,13 @@ def apply_action(conn, settings: Any, learning_id: int, action: Any,
     Raises :class:`ActionError`: 404 unknown improvement, 409 already done,
     503 no configured client, 502 the creation call failed. In every failure
     case the learning is left ``pending`` and nothing was closed.
+
+    ``dismiss`` needs no project and no GitHub client: it only marks the
+    learning done, so it short-circuits before any external call.
     """
     action_type = normalize_action(action)
-    project_key = normalize_project(project)
+    project_key = (None if action_type == ACTION_DISMISS
+                   else normalize_project(project))
 
     repo_learnings.ensure_schema(conn)
     learning = repo_learnings.get_learning(conn, int(learning_id))
@@ -242,6 +254,21 @@ def apply_action(conn, settings: Any, learning_id: int, action: Any,
     if learning.get("status") == repo_learnings.STATUS_DONE:
         raise ActionError(f"improvement {learning_id} is already done",
                           status=409)
+
+    if action_type == ACTION_DISMISS:
+        if not repo_learnings.set_status(conn, int(learning_id),
+                                         repo_learnings.STATUS_DONE):
+            raise ActionError(f"improvement {learning_id} could not be marked "
+                              "done", status=500)
+        event_id = repo_events.append_event(
+            conn, "improvement", str(int(learning_id)), "info",
+            f"improvement {learning_id} dismissed",
+            {"action": ACTION_DISMISS})
+        log.info("improvement %s dismissed", learning_id)
+        return {"id": int(learning_id), "action": ACTION_DISMISS,
+                "project": None, "repo": None,
+                "status": repo_learnings.STATUS_DONE,
+                "result": {"dismissed": True}, "event_id": event_id}
 
     client = build_client(settings)
     if client is None:

@@ -405,8 +405,9 @@ export interface ImprovementLearning {
 /** One entry of GET /api/improvements: a queued proposal or a learning. */
 export type ImprovementItem = ImprovementProposal | ImprovementLearning;
 
-/** The two actions an operator can take on a pending learning. */
-export type ImprovementAction = 'create_skill' | 'create_issue';
+/** Actions an operator can take on a pending learning. ``dismiss`` closes
+ *  it out without creating a GitHub artifact (bulk Refuse). */
+export type ImprovementAction = 'create_skill' | 'create_issue' | 'dismiss';
 
 /** GitHub projects the action can target. */
 export type ImprovementProject = 'Claudio' | 'Clams';

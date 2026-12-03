@@ -338,3 +338,38 @@ def test_improvements_action_requires_auth(tmp_path):
                       json={"id": 1, "action": "create_issue",
                             "project": "Claudio"})
         assert r.status_code == 401
+
+
+# ------------------------------------------------------- dismiss (bulk refuse)
+def test_improvements_dismiss_marks_done_without_github(env):
+    """dismiss closes a learning out with no GitHub call and no project."""
+    client, conn, fake = env
+    learning_id = _seed(conn)
+
+    r = client.post("/api/improvements/actions",
+                    json={"id": learning_id, "action": "dismiss"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["action"] == "dismiss"
+    assert body["status"] == "done"
+    assert body["result"] == {"dismissed": True}
+    assert fake.issues == [] and fake.files == []
+
+    row = repo_learnings.get_learning(conn, learning_id)
+    assert row["status"] == "done"
+    assert learning_id not in _pending_ids(client)
+
+
+def test_improvements_dismiss_already_done_is_409(env):
+    client, conn, _fake = env
+    learning_id = _seed(conn, status="done")
+    r = client.post("/api/improvements/actions",
+                    json={"id": learning_id, "action": "dismiss"})
+    assert r.status_code == 409
+
+
+def test_improvements_dismiss_unknown_is_404(env):
+    client, _conn, _fake = env
+    r = client.post("/api/improvements/actions",
+                    json={"id": 9999, "action": "dismiss"})
+    assert r.status_code == 404
