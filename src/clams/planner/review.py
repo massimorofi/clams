@@ -24,7 +24,37 @@ def apply_event(conn, msg, msg_id: str, settings, *, gh_enabled: bool = False) -
             return "dup"
         status = _apply(conn, msg, settings, gh_enabled=gh_enabled)
         re_.mark_processed(conn, msg_id)
-        return status
+    if status == "applied" and msg.type == "task.result":
+        _record_context_result(conn, msg, settings)
+    return status
+
+
+def _record_context_result(conn, msg, settings) -> None:
+    """Feed one finished task result into the workflow's context store.
+
+    Appends the change/failure (and checkpoint) events to the tier-1
+    ``context_events_v2`` log and refreshes the tier-2 capsule cache on the
+    ``workflows`` row, through the single writer :class:`ContextService`.
+    Runs after the apply transaction commits — the service owns its own
+    ``BEGIN IMMEDIATE`` blocks — so a context failure can never roll back or
+    break event application: same convention as the improvements analyzer
+    (catch everything, log, move on).
+
+    ``ensure_schema`` is called here (the planner's first production touch of
+    the table) so ``context_events_v2`` exists before the first task result
+    is recorded, without a migration or any manual seeding.
+    """
+    try:
+        task = repo_tasks.get_task(conn, msg.task_id)
+        if task is None:
+            return
+        from ..context.providers.builtin import ensure_schema
+        from ..context.service import ContextService
+        ensure_schema(conn)
+        ContextService(conn, settings=settings).record_result(
+            task["workflow_id"], msg)
+    except Exception:  # noqa: BLE001 - context must never break apply
+        log.exception("context recording failed for task %s", msg.task_id)
 
 
 def _apply(conn, msg, settings, *, gh_enabled: bool) -> str:
