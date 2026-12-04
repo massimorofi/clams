@@ -15,8 +15,10 @@ Routes
     (``pending`` | ``done``).
 ``POST /api/improvements/decisions``
     ``{"ids": [...], "decision": "accept"|"refuse"}`` — accept marks the rows
-    ``accepted``, refuse deletes them. An unknown decision is a 422 and
-    touches nothing.
+    ``accepted`` and opens a GitHub issue for each one routed by its type
+    (a ``clams`` proposal files in the Clams repository, a ``claudio`` one in
+    the Claudio repository, populated from the suggestion); refuse deletes them.
+    An unknown decision is a 422 and touches nothing.
 ``POST /api/improvements/actions``
     ``{"id": 1, "action": "create_skill"|"create_issue"|"dismiss", "project": "Claudio"|"Clams"}``
     — the action flow over the aggregated learnings: create the skill or the
@@ -66,6 +68,83 @@ class ActionBody(BaseModel):
     project: str = ""
 
 
+# ------------------------------------------------- accept flow -> GitHub issue
+
+def render_proposal_issue_body(proposal: dict) -> str:
+    """Issue body for an accepted proposal: its detail plus provenance."""
+    detail = str(proposal.get("detail") or "").strip()
+    title = str(proposal.get("title") or "").strip()
+    target = str(proposal.get("target") or "").strip().lower()
+    lines = [detail or title, "", "---",
+             f"Improvement proposal #{proposal.get('id')} "
+             f"({proposal.get('kind') or 'improvement'}) for "
+             f"{actions.PROJECT_LABELS.get(target, target)}."]
+    workflow_id = proposal.get("workflow_id") or ""
+    if workflow_id:
+        lines.append(f"Raised from workflow `{workflow_id}`.")
+    return "\n".join(lines).strip()
+
+
+def file_accepted_issue(client, settings, proposal: dict) -> dict:
+    """Open one GitHub issue for an accepted proposal, routed by its type.
+
+    A ``clams`` proposal opens in the Clams repository and a ``claudio`` one in
+    the Claudio repository (the same target -> repository map the action flow
+    uses, overridable through ``settings.improvement_repos``). The issue title
+    and body are populated from the accepted suggestion itself.
+    """
+    target = str(proposal.get("target") or "").strip().lower()
+    repo_name = actions.resolve_repo(target, settings)
+    title = actions.title_of(proposal.get("title") or "")
+    body = render_proposal_issue_body(proposal)
+    response = client.create_issue(repo_name, title, body,
+                                   [actions.ISSUE_LABEL]) or {}
+    number = response.get("number")
+    return {"kind": "issue", "target": target, "repo": repo_name,
+            "number": number, "title": title,
+            "url": response.get("html_url")
+            or (f"https://github.com/{repo_name}/issues/{number}"
+                if number else "")}
+
+
+def file_accepted_proposals(conn, settings, proposal_ids) -> List[dict]:
+    """Create one GitHub issue per accepted proposal whose type is recognised.
+
+    Driven by the accept handler right after proposals move to ``accepted``:
+    a Clams-type suggestion opens an issue in the Clams repository, a
+    Claudio-type one in the Claudio repository, each populated from the
+    suggestion. Best-effort and non-fatal: an unrecognised target is skipped, a
+    missing GitHub client skips the whole pass (the planner's
+    ``file_improvements`` command stays the fallback), and a failure on one
+    proposal never aborts the others or the accept itself. A proposal whose
+    issue was created is marked ``filed`` so the planner command does not file
+    it a second time. Returns the created issue results.
+    """
+    client = actions.build_client(settings)
+    if client is None:
+        log.info("no GitHub client configured; accepted proposals left for "
+                 "the file_improvements command")
+        return []
+
+    filed: List[dict] = []
+    for raw in proposal_ids or []:
+        pid = int(raw)
+        proposal = repo.get_proposal(conn, pid)
+        if proposal is None:
+            continue
+        target = str(proposal.get("target") or "").strip().lower()
+        if target not in actions.PROJECTS:
+            continue
+        try:
+            result = file_accepted_issue(client, settings, proposal)
+        except Exception as exc:  # one bad proposal must not sink the accept
+            log.warning("could not file accepted proposal %s: %s", pid, exc)
+            continue
+        repo.mark_filed(conn, pid, result.get("url") or "")
+        filed.append(result)
+    return filed
+
+
 def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
                                  writer_dep) -> None:
     """Add the ``/api/improvements`` routes to ``app``.
@@ -106,6 +185,16 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
         outcome = (repo.mark_accepted(writer, ids) if decision == "accept"
                    else repo.delete_proposals(writer, ids))
 
+        # Accepting a suggestion opens a GitHub issue in the repository that
+        # matches its type: a Clams-type proposal files in the Clams repo, a
+        # Claudio-type one in the Claudio repo, using the existing client. The
+        # planner's file_improvements command remains the fallback when no
+        # client is configured, so this is best-effort and never fails the accept.
+        filed: list = []
+        if decision == "accept" and outcome["changed"]:
+            filed = file_accepted_proposals(
+                writer, settings, outcome["changed_ids"])
+
         event_id = None
         if outcome["changed"]:
             event_id = repo_events.append_event(
@@ -113,7 +202,8 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
                 ",".join(str(i) for i in outcome["changed_ids"]), "info",
                 f"{outcome['changed']} improvement proposal(s) {decision}ed",
                 {"decision": decision, "ids": outcome["changed_ids"],
-                 "not_found": outcome["not_found"]})
+                 "not_found": outcome["not_found"],
+                 "filed": [f["url"] for f in filed]})
 
         return {"decision": decision,
                 "requested": outcome["requested"],
@@ -122,6 +212,7 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
                 "changed": outcome["changed"],
                 "changed_ids": outcome["changed_ids"],
                 "not_found": outcome["not_found"],
+                "filed": filed,
                 "event_id": event_id}
 
     @app.post("/api/improvements/actions")
