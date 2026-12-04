@@ -14,11 +14,16 @@ Routes
     ``source`` (``executor`` | ``planner``), ``text`` and ``status``
     (``pending`` | ``done``).
 ``POST /api/improvements/decisions``
-    ``{"ids": [...], "decision": "accept"|"refuse"}`` — accept marks the rows
-    ``accepted`` and opens a GitHub issue for each one routed by its type
-    (a ``clams`` proposal files in the Clams repository, a ``claudio`` one in
-    the Claudio repository, populated from the suggestion); refuse deletes them.
-    An unknown decision is a 422 and touches nothing.
+    ``{"ids": [...], "decision": "accept"|"refuse"}`` — accepting is atomic
+    per suggestion: the GitHub issue is created *first* (routed by type: a
+    ``clams`` proposal files in the Clams repository, a ``claudio`` one in the
+    Claudio repository, populated from the suggestion) and only a suggestion
+    whose issue exists is marked ``accepted`` and leaves the pending queue. A
+    creation failure answers 502 and leaves that suggestion ``pending`` so the
+    operator can retry it; refuse deletes them. With no GitHub client
+    configured the decision is recorded and the planner's ``file_improvements``
+    command files through the outbox relay. An unknown decision is a 422 and
+    touches nothing.
 ``POST /api/improvements/actions``
     ``{"id": 1, "action": "create_skill"|"create_issue"|"dismiss", "project": "Claudio"|"Clams"}``
     — the action flow over the aggregated learnings: create the skill or the
@@ -107,42 +112,51 @@ def file_accepted_issue(client, settings, proposal: dict) -> dict:
                 if number else "")}
 
 
-def file_accepted_proposals(conn, settings, proposal_ids) -> List[dict]:
-    """Create one GitHub issue per accepted proposal whose type is recognised.
+def accept_atomically(conn, settings, client, proposal_ids) -> dict:
+    """Accept each proposal only after its GitHub issue actually exists.
 
-    Driven by the accept handler right after proposals move to ``accepted``:
-    a Clams-type suggestion opens an issue in the Clams repository, a
-    Claudio-type one in the Claudio repository, each populated from the
-    suggestion. Best-effort and non-fatal: an unrecognised target is skipped, a
-    missing GitHub client skips the whole pass (the planner's
-    ``file_improvements`` command stays the fallback), and a failure on one
-    proposal never aborts the others or the accept itself. A proposal whose
-    issue was created is marked ``filed`` so the planner command does not file
-    it a second time. Returns the created issue results.
+    The order is fixed: create the issue first, and only once GitHub returned
+    it move the proposal to ``accepted`` and then ``filed`` (so the planner's
+    ``file_improvements`` command does not file it a second time). A proposal
+    whose creation failed — a GitHub error, an unrecognised target, or a
+    response without an issue — is left ``pending`` and reported in
+    ``errors``; the other proposals still land, so one bad suggestion never
+    sinks the batch. Returns ``{"outcome", "filed", "errors"}`` where
+    ``outcome`` has the same shape as the repository write helpers.
     """
-    client = actions.build_client(settings)
-    if client is None:
-        log.info("no GitHub client configured; accepted proposals left for "
-                 "the file_improvements command")
-        return []
-
+    requested = list(dict.fromkeys(int(i) for i in (proposal_ids or [])))
+    changed: List[int] = []
     filed: List[dict] = []
-    for raw in proposal_ids or []:
-        pid = int(raw)
+    errors: List[dict] = []
+    missing: List[int] = []
+    for pid in requested:
         proposal = repo.get_proposal(conn, pid)
         if proposal is None:
+            missing.append(pid)
             continue
         target = str(proposal.get("target") or "").strip().lower()
         if target not in actions.PROJECTS:
+            errors.append({"id": pid,
+                           "error": f"no GitHub repository for target "
+                                    f"{target!r}: left pending"})
             continue
         try:
             result = file_accepted_issue(client, settings, proposal)
-        except Exception as exc:  # one bad proposal must not sink the accept
+        except Exception as exc:  # the issue does not exist -> stay pending
             log.warning("could not file accepted proposal %s: %s", pid, exc)
+            errors.append({"id": pid, "error": str(exc)})
             continue
+        if not (result.get("number") or result.get("url")):
+            errors.append({"id": pid,
+                           "error": "GitHub returned no issue: left pending"})
+            continue
+        repo.mark_accepted(conn, [pid])
         repo.mark_filed(conn, pid, result.get("url") or "")
+        changed.append(pid)
         filed.append(result)
-    return filed
+    outcome = {"requested": len(requested), "changed": len(changed),
+               "changed_ids": changed, "not_found": missing}
+    return {"outcome": outcome, "filed": filed, "errors": errors}
 
 
 def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
@@ -182,18 +196,26 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
                 status_code=422)
 
         ids = [int(i) for i in (body.ids or [])]
-        outcome = (repo.mark_accepted(writer, ids) if decision == "accept"
-                   else repo.delete_proposals(writer, ids))
-
-        # Accepting a suggestion opens a GitHub issue in the repository that
-        # matches its type: a Clams-type proposal files in the Clams repo, a
-        # Claudio-type one in the Claudio repo, using the existing client. The
-        # planner's file_improvements command remains the fallback when no
-        # client is configured, so this is best-effort and never fails the accept.
         filed: list = []
-        if decision == "accept" and outcome["changed"]:
-            filed = file_accepted_proposals(
-                writer, settings, outcome["changed_ids"])
+        errors: list = []
+        if decision == "accept":
+            client = actions.build_client(settings)
+            if client is None:
+                # No GitHub credentials configured: record the decision and
+                # let the planner's file_improvements command file the issues
+                # through the outbox relay (the only path to GitHub there).
+                log.info("no GitHub client configured; accepted proposals "
+                         "left for the file_improvements command")
+                outcome = repo.mark_accepted(writer, ids)
+            else:
+                # Acceptance is atomic per suggestion: the issue is created
+                # first and only a suggestion whose issue exists leaves the
+                # pending queue; a failure answers 502 and stays pending.
+                result = accept_atomically(writer, settings, client, ids)
+                outcome, filed, errors = (result["outcome"], result["filed"],
+                                          result["errors"])
+        else:
+            outcome = repo.delete_proposals(writer, ids)
 
         event_id = None
         if outcome["changed"]:
@@ -204,6 +226,25 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
                 {"decision": decision, "ids": outcome["changed_ids"],
                  "not_found": outcome["not_found"],
                  "filed": [f["url"] for f in filed]})
+
+        if errors:
+            message = (f"issue creation failed for {len(errors)} of "
+                       f"{outcome['requested']} proposal(s); they remain "
+                       f"pending: "
+                       + "; ".join(f"#{e['id']}: {e['error']}" for e in errors))
+            return JSONResponse(
+                {"error": message, "detail": message,
+                 "decision": decision,
+                 "requested": outcome["requested"],
+                 "accepted": outcome["changed"],
+                 "refused": 0,
+                 "changed": outcome["changed"],
+                 "changed_ids": outcome["changed_ids"],
+                 "not_found": outcome["not_found"],
+                 "filed": filed,
+                 "failed": errors,
+                 "event_id": event_id},
+                status_code=502)
 
         return {"decision": decision,
                 "requested": outcome["requested"],

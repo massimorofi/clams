@@ -7,6 +7,10 @@ in the repository that matches the suggestion's type: a Clams-type proposal
 (``target="claudio"``) in the Claudio repository, with the issue title and body
 populated from the accepted suggestion. The GitHub client is the existing one,
 injected through ``actions.client_factory`` so no network is touched.
+
+Acceptance is atomic: the issue is created first and the suggestion only
+becomes accepted (and leaves the pending listing) once the issue exists; a
+simulated GitHub failure answers 502 and leaves the suggestion pending.
 """
 from __future__ import annotations
 
@@ -36,6 +40,22 @@ class RecordingGitHub:
         self.issues.append({"repo": repo, "title": title, "body": body,
                             "labels": list(labels), "html_url": url})
         return {"number": number, "html_url": url}
+
+
+class FailingGitHub(RecordingGitHub):
+    """Simulates a GitHub failure. ``fail_titles=None`` fails every call,
+    otherwise only the calls whose issue title is listed."""
+
+    def __init__(self, fail_titles=None):
+        super().__init__()
+        self.fail_titles = fail_titles
+        self.attempts: list[str] = []
+
+    def create_issue(self, repo, title, body, labels):
+        self.attempts.append(title)
+        if self.fail_titles is None or title in self.fail_titles:
+            raise RuntimeError("GitHub is unavailable (simulated 502)")
+        return super().create_issue(repo, title, body, labels)
 
 
 @pytest.fixture()
@@ -145,3 +165,101 @@ def test_improvement_accept_without_a_client_creates_no_issue(tmp_path,
     assert body["filed"] == []
     assert repo_improvements.get_proposal(conn, pid)["status"] == "accepted"
     conn.close()
+
+
+# ------------------------------------------------------- atomic acceptance
+
+def test_improvement_accept_github_failure_returns_error_and_leaves_pending(
+        tmp_path, monkeypatch):
+    """A simulated GitHub failure answers 502 and leaves the suggestion
+    unaccepted: acceptance is recorded only once the issue actually exists."""
+    gh = FailingGitHub()
+    path = str(tmp_path / "accept-fail.db")
+    conn = connect(path)
+    migrate(conn)
+    monkeypatch.setattr(actions, "client_factory", lambda settings: gh)
+    settings = Settings(_env_file=None, db_path=path, api_token=TOKEN)
+    pid = _seed(conn, "clams", "Cannot file me", "GitHub is down right now.")
+
+    with TestClient(create_app(settings)) as client:
+        client.headers["Authorization"] = f"Bearer {TOKEN}"
+        r = client.post("/api/improvements/decisions",
+                        json={"ids": [pid], "decision": "accept"})
+        assert r.status_code == 502
+        body = r.json()
+        assert body["accepted"] == 0
+        assert body["changed_ids"] == []
+        assert [f["id"] for f in body["failed"]] == [pid]
+        assert "GitHub is unavailable" in body["error"]
+        # unaccepted: still pending and still listed in the actionable queue
+        assert repo_improvements.get_proposal(conn, pid)["status"] == "pending"
+        assert [row["id"] for row in client.get("/api/improvements").json()] \
+            == [pid]
+
+    assert gh.attempts == ["Cannot file me"]
+    conn.close()
+
+
+def test_improvement_accept_success_marks_accepted_and_hides_it(env):
+    """The mirror of the failure: once the issue exists the suggestion is
+    accepted and leaves the pending listing (the UI hides it)."""
+    client, conn = env["client"], env["conn"]
+    pid = _seed(conn, "clams", "File me now", "The issue must exist first.")
+
+    r = client.post("/api/improvements/decisions",
+                    json={"ids": [pid], "decision": "accept"})
+    assert r.status_code == 200
+    assert r.json()["accepted"] == 1
+
+    pending = {row["id"] for row in client.get("/api/improvements").json()}
+    assert pid not in pending
+    all_rows = {row["id"]: row for row in
+                client.get("/api/improvements?status=all").json()}
+    assert all_rows[pid]["status"] in ("accepted", "filed")
+
+
+def test_improvement_accept_partial_failure_only_keeps_the_bad_one_pending(
+        tmp_path, monkeypatch):
+    """One failing creation does not sink the batch: the suggestion whose
+    issue was created is accepted and hidden; the failed one answers 502 and
+    stays pending for a retry."""
+    gh = FailingGitHub(fail_titles={"Broken one"})
+    path = str(tmp_path / "accept-partial.db")
+    conn = connect(path)
+    migrate(conn)
+    monkeypatch.setattr(actions, "client_factory", lambda settings: gh)
+    settings = Settings(_env_file=None, db_path=path, api_token=TOKEN)
+    good = _seed(conn, "clams", "Good one", "files fine.")
+    bad = _seed(conn, "claudio", "Broken one", "GitHub refuses this one.")
+
+    with TestClient(create_app(settings)) as client:
+        client.headers["Authorization"] = f"Bearer {TOKEN}"
+        r = client.post("/api/improvements/decisions",
+                        json={"ids": [good, bad], "decision": "accept"})
+        assert r.status_code == 502
+        body = r.json()
+        assert body["accepted"] == 1
+        assert body["changed_ids"] == [good]
+        assert [f["id"] for f in body["failed"]] == [bad]
+        assert repo_improvements.get_proposal(conn, good)["status"] == "filed"
+        assert repo_improvements.get_proposal(conn, bad)["status"] == "pending"
+        pending = {row["id"] for row in client.get("/api/improvements").json()}
+        assert pending == {bad}
+    conn.close()
+
+
+def test_improvement_accept_unknown_target_returns_error_and_leaves_pending(env):
+    """With a client configured, a suggestion whose target routes to no
+    repository cannot get an issue: the accept answers 502 and the row stays
+    pending instead of silently disappearing as accepted."""
+    client, conn, gh = env["client"], env["conn"], env["gh"]
+    pid = _seed(conn, "o/r", "Nowhere to file", "No repository for this target.")
+
+    r = client.post("/api/improvements/decisions",
+                    json={"ids": [pid], "decision": "accept"})
+    assert r.status_code == 502
+    body = r.json()
+    assert body["accepted"] == 0
+    assert [f["id"] for f in body["failed"]] == [pid]
+    assert gh.issues == []
+    assert repo_improvements.get_proposal(conn, pid)["status"] == "pending"
