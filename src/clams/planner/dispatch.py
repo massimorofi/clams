@@ -122,6 +122,17 @@ def build_dispatch_brief(conn, claimed, settings) -> dict:
     if override:
         brief["prompt_template"] = override
     brief = inject_workflow_context(conn, brief, claimed, settings)
+    # Recorded Learnings: a task that patches existing working code carries the
+    # executor learnings recorded so far. The executor is bus-only, so the
+    # section is rendered here and rides the dispatch (like the prompt override
+    # and the capsule); a greenfield task, or a store with nothing recorded,
+    # ships nothing and the prompt is unchanged.
+    if not brief.get("learnings_block"):
+        from ..commands import learnings_for_prompt
+        block = learnings_for_prompt(conn, brief,
+                                      workspace=brief.get("workspace"))
+        if block:
+            brief["learnings_block"] = block
     # retry work reuse: tell attempt N>1 exactly why attempt N-1 failed the
     # gate, as the capsule's titled *Previous failure* section rather than the
     # bare prior_failure blob, so the agent orients on a heading it recognises

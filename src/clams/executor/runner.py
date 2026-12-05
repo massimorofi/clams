@@ -89,6 +89,15 @@ def context_block(brief: contracts.Brief) -> str:
             "this session — do not redo it):\n" + capsule + "\n")
 
 
+def learnings_block(brief: contracts.Brief) -> str:
+    """The Recorded Learnings section the planner shipped, already rendered.
+
+    Empty when the task is not a patch or the learnings store had nothing to
+    say, so the prompt stays byte-identical to the pre-feature one.
+    """
+    return str(getattr(brief, "learnings_block", None) or "")
+
+
 def build_prompt(brief: contracts.Brief) -> str:
     # the planner may ship an operator-edited template on the brief;
     # otherwise the built-in default from clams.prompts is rendered
@@ -101,6 +110,10 @@ def build_prompt(brief: contracts.Brief) -> str:
     block = context_block(brief)
     if block and block.strip() not in text:
         text = f"{text}\n\n{block}"
+    # same discipline for the recorded learnings the planner injected
+    learnings = learnings_block(brief)
+    if learnings and learnings.strip() not in text:
+        text = f"{text}\n\n{learnings}"
     return text
 
 

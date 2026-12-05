@@ -16,19 +16,27 @@ a live Claudio agent (the runner calls them from its NEEDS_INPUT branch):
 It also owns the retry prompt's *Previous failure* block: the capsule's
 ``Previous failure`` section is shipped as a titled section instead of the
 bare ``prior_failure`` blob, so the agent sees a heading it can orient on.
+
+Finally it owns **Recorded Learnings injection**: a task that patches existing
+working code gets the executor learnings previously recorded in
+``claudio_learnings`` appended to its prompt as a labelled section, so a lesson
+once learned (e.g. "keep the diff minimal") is applied to the next patch
+instead of being re-learned. A greenfield task gets nothing, and an empty
+learnings store leaves the prompt byte-identical to what it was before.
 """
 from __future__ import annotations
 
 import json
 import logging
 import re
+import sqlite3
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 from . import contracts, prompts
-from .db import repo_events, repo_tasks, repo_workflows
+from .db import repo_events, repo_learnings, repo_tasks, repo_workflows
 from .db.conn import immediate, utcnow_s
 
 log = logging.getLogger("clams.commands")
@@ -131,8 +139,15 @@ def ship_capsule(capsule: Optional[str], limit: int, *,
     return None, f"ctx:{workflow_id or 'workflow'}"
 
 
-def build_task_prompt(conn, brief: contracts.Brief) -> str:
-    """Render the executor prompt for ``brief`` (operator override honoured)."""
+def build_task_prompt(conn, brief: contracts.Brief, *,
+                      workspace: Optional[str] = None,
+                      learnings: Optional[list] = None) -> str:
+    """Render the executor prompt for ``brief`` (operator override honoured).
+
+    A *patch* task (see :func:`is_patch_task`) additionally carries a labelled
+    *Recorded Learnings* section built from the learnings store; anything else
+    renders exactly as it did before the section existed.
+    """
     vars_ = {
         "objective": brief.objective,
         "acceptance": brief.acceptance,
@@ -148,12 +163,147 @@ def build_task_prompt(conn, brief: contracts.Brief) -> str:
                          f"{brief.answer}\n" if brief.answer else ""),
     }
     try:
-        return prompts.render(conn, "executor_task", **vars_)
+        text = prompts.render(conn, "executor_task", **vars_)
     except Exception:  # noqa: BLE001 - a broken override must not lose the task
         log.exception("prompt render failed; using plain fallback")
-        return "\n".join([str(brief.objective), str(brief.acceptance),
+        text = "\n".join([str(brief.objective), str(brief.acceptance),
                           str(brief.prior_failure or ""),
                           str(brief.answer or "")])
+    block = learnings_for_prompt(conn, brief, workspace=workspace,
+                                 learnings=learnings)
+    if block and block.strip() not in text:
+        text = f"{text}\n\n{block}"
+    return text
+
+
+# ---------------------------------------------------------- recorded learnings
+#: Heading of the injected learnings section.
+LEARNINGS_HEADING = "## Recorded Learnings"
+
+#: ``task_kind`` values meaning "this task modifies existing working code".
+PATCH_MARKERS = ("patch", "modification", "modify", "fix", "repair", "refactor")
+
+#: ``task_kind`` values meaning "this task creates new files from scratch".
+GREENFIELD_MARKERS = ("greenfield", "new", "new_file", "creation", "scaffold")
+
+#: How many learnings are injected at most, and the size cap of the section
+#: (the dispatch payload has a hard 16 KB budget, so the section stays small).
+LEARNINGS_MAX_ITEMS = 5
+LEARNINGS_MAX_CHARS = 2000
+
+_GLOB_CHARS = frozenset("*?[")
+
+
+def _bget(brief: Any, key: str, default: Any = None) -> Any:
+    """``brief.key`` for a :class:`contracts.Brief` or a plain brief dict."""
+    if isinstance(brief, dict):
+        return brief.get(key, default)
+    return getattr(brief, key, default)
+
+
+def existing_targets(patterns: Any, root: Any) -> list[str]:
+    """The writable patterns whose target already exists under ``root``.
+
+    A pattern is a glob (as declared in a task's ``writable`` list) or a plain
+    path. ``dir/**`` is treated as "the files under ``dir``", so a pattern that
+    only matches an empty directory counts as *not* existing: there is no
+    working code there to patch.
+    """
+    base = Path(str(root or "."))
+    if not base.is_dir():
+        return []
+    found: list[str] = []
+    for pattern in patterns or []:
+        pat = str(pattern or "").strip()
+        if not pat or Path(pat).is_absolute():
+            continue
+        if not any(ch in pat for ch in _GLOB_CHARS):
+            if (base / pat).is_file():
+                found.append(pat)
+            continue
+        hits = list(base.glob(pat))
+        if pat.endswith("/**"):
+            hits.extend(base.glob(pat + "/*"))
+        if any(h.is_file() for h in hits):
+            found.append(pat)
+    return found
+
+
+def is_patch_task(brief: Any, workspace: Optional[str] = None) -> bool:
+    """True when ``brief`` modifies existing working code.
+
+    An explicit ``task_kind`` marker wins (``patch``/``greenfield``); with no
+    marker the task is a patch when one of its writable targets already exists
+    as a file in the workspace it will run in.
+    """
+    kind = str(_bget(brief, "task_kind", "") or "").strip().lower()
+    if kind in PATCH_MARKERS:
+        return True
+    if kind in GREENFIELD_MARKERS:
+        return False
+    root = workspace or _bget(brief, "workspace", None)
+    if not root:
+        return False
+    return bool(existing_targets(_bget(brief, "writable", []) or [], root))
+
+
+def retrieve_learnings(conn, source: str = repo_learnings.SOURCE_EXECUTOR,
+                       limit: int = LEARNINGS_MAX_ITEMS) -> list[dict]:
+    """The newest recorded learnings to inject, newest first.
+
+    Never raises: a database predating the learnings table simply has no
+    learnings to offer.
+    """
+    try:
+        return repo_learnings.list_learnings(conn, source=source, limit=limit)
+    except sqlite3.Error as exc:
+        log.warning("learnings retrieval skipped: %s", exc)
+        return []
+
+
+def render_learnings_block(learnings: Any) -> str:
+    """The labelled *Recorded Learnings* section, or "" when there is nothing.
+
+    Accepts learning rows (``{text: ...}`` dicts) or bare strings. The section
+    is capped so a long learning history cannot crowd out the task itself.
+    """
+    lines: list[str] = []
+    used = 0
+    for item in learnings or []:
+        text = (item.get("text") if isinstance(item, dict) else item) or ""
+        text = str(text).strip()
+        if not text:
+            continue
+        line = f"- {text}"
+        if lines and (used + len(line) > LEARNINGS_MAX_CHARS
+                      or len(lines) >= LEARNINGS_MAX_ITEMS):
+            break
+        lines.append(line)
+        used += len(line) + 1
+    if not lines:
+        return ""
+    return (f"{LEARNINGS_HEADING}\n"
+            "Previously recorded executor learnings. They apply to patching "
+            "existing working code — follow them:\n"
+            + "\n".join(lines) + "\n")
+
+
+def learnings_for_prompt(conn, brief: Any, *, workspace: Optional[str] = None,
+                         learnings: Optional[list] = None) -> str:
+    """The section to inject for ``brief``, or "" when it does not apply.
+
+    Resolution order: an explicit ``learnings`` list wins, then a block the
+    planner already shipped on the brief (the executor is bus-only and cannot
+    read the store), then the store itself.
+    """
+    if not is_patch_task(brief, workspace):
+        return ""
+    if learnings is not None:
+        return render_learnings_block(learnings)
+    shipped = str(_bget(brief, "learnings_block", "") or "")
+    if shipped.strip():
+        return shipped if shipped.endswith("\n") else shipped + "\n"
+    return render_learnings_block(retrieve_learnings(conn))
 
 
 # ------------------------------------------------------------ question resume

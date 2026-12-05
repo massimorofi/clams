@@ -91,6 +91,13 @@ class Brief(BaseModel):
     # compact summary of why the previous attempt failed the gate, injected
     # at dispatch time for attempt > 1 (retry work reuse)
     prior_failure: Optional[str] = None
+    # what kind of work the task is: "patch" (modifies existing working code)
+    # or "greenfield" (creates new files). Absent means "infer from the tree".
+    # Drives Recorded Learnings injection (clams.commands).
+    task_kind: Optional[str] = None
+    # rendered "Recorded Learnings" section the planner ships at dispatch time,
+    # so the bus-only executor never reads the learnings store itself
+    learnings_block: Optional[str] = None
 
     @field_validator("schema_version")
     @classmethod
