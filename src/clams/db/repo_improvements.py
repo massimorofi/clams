@@ -31,6 +31,14 @@ proposal returns ``None`` instead of an id so callers count it as a duplicate;
 ``fingerprint`` (``sha1(target|normalised title)``, computed by the analyzer) is
 kept as a second, case-insensitive guard for rows written before the constraint.
 
+Compaction lineage lives in two additive columns (027): ``superseded_by`` is
+the successor reference on an absorbed improvement (``''`` when it stands on
+its own), and ``source_ids_json`` is the successor's JSON array of consolidated
+source ids (:func:`as_dict` decodes it into ``source_ids``, ``[]`` when unset).
+:func:`insert_proposal` accepts both at creation and :func:`set_lineage`
+updates them afterwards; rows written before 027 load with those empty
+defaults.
+
 Write helpers deliberately do **not** commit: connections are opened with
 ``isolation_level=None`` (autocommit), and ``drain_commands`` calls into this
 module inside its ``BEGIN IMMEDIATE``, where a stray COMMIT would end the
@@ -55,7 +63,8 @@ STATUS_REFUSED = "refused"
 #: The decision a ``set_decision`` call may record.
 DECIDABLE_STATUSES = (STATUS_ACCEPTED, STATUS_REFUSED)
 
-# Verbatim copy of the CREATE TABLE in migrations/024_improvement_proposals.sql.
+# Verbatim copy of the CREATE TABLE in migrations/024_improvement_proposals.sql,
+# plus the two lineage columns added by migrations/027_improvement_lineage.sql.
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -71,6 +80,8 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     issue_url     TEXT NOT NULL DEFAULT '',
     created_at    TEXT NOT NULL,
     decided_at    TEXT,
+    superseded_by   TEXT NOT NULL DEFAULT '',
+    source_ids_json TEXT NOT NULL DEFAULT '[]',
     UNIQUE(target, title)
 )
 """
@@ -98,17 +109,26 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute(ddl)
     cols = {r[1] for r in conn.execute(f"PRAGMA table_info({TABLE})")}
     for name, ddl in (("issue_url", " TEXT NOT NULL DEFAULT ''"),
-                      ("decided_at", " TEXT")):
+                      ("decided_at", " TEXT"),
+                      # 027's lineage columns: a queue that predates them keeps
+                      # its rows valid by taking the same empty defaults.
+                      ("superseded_by", " TEXT NOT NULL DEFAULT ''"),
+                      ("source_ids_json", " TEXT NOT NULL DEFAULT '[]'")):
         if name not in cols:
             # A queue created by the pre-migration API copy predates these.
             conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN {name}{ddl}")
 
 
 def as_dict(row: Any) -> dict:
-    """One proposal with ``evidence_json`` decoded into ``evidence``."""
+    """One proposal with ``evidence_json`` decoded into ``evidence`` and
+    ``source_ids_json`` into ``source_ids``; both default to ``[]``, and
+    ``superseded_by`` to ``''`` when the row predates the lineage columns."""
     d = dict(row) if not isinstance(row, dict) else dict(row)
     evidence = d.pop("evidence_json", None)
     d["evidence"] = json.loads(evidence) if evidence else []
+    source_ids = d.pop("source_ids_json", None)
+    d["source_ids"] = json.loads(source_ids) if source_ids else []
+    d.setdefault("superseded_by", "")
     return d
 
 
@@ -182,13 +202,20 @@ def insert_proposal(conn: sqlite3.Connection, title: str, kind: str,
                     target: str, source: str = "", fingerprint: str = "",
                     *, workflow_id: str = "", detail: str = "",
                     evidence: Any = None, status: str = STATUS_PENDING,
-                    created_at: Optional[str] = None) -> Optional[int]:
+                    created_at: Optional[str] = None,
+                    superseded_by: str = "",
+                    source_ids: Optional[Iterable[str]] = None) -> Optional[int]:
     """Queue one proposal; ``None`` when ``target``+``title`` is already stored.
 
     The positional order matches the analyzer's call site
     (``conn, title, kind, target, source, fingerprint, ...``). Dedupe is checked
     before the insert (so a database created before 024, which has no UNIQUE
     constraint, still dedupes) and again by catching the ``UNIQUE`` violation.
+
+    ``superseded_by``/``source_ids`` carry the compaction lineage (027): the
+    successor reference on an absorbed improvement, and the successor's list of
+    consolidated source ids. Both default to empty, so a plain intake keeps the
+    pre-lineage shape.
     """
     if fingerprint:
         if conn.execute(f"SELECT id FROM {TABLE} WHERE fingerprint=?",
@@ -200,14 +227,43 @@ def insert_proposal(conn: sqlite3.Connection, title: str, kind: str,
     try:
         cur = conn.execute(
             f"INSERT INTO {TABLE}(target, kind, title, detail, source,"
-            " workflow_id, fingerprint, evidence_json, status, created_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            " workflow_id, fingerprint, evidence_json, status, created_at,"
+            " superseded_by, source_ids_json)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (target, kind, title, detail, source, workflow_id, fingerprint,
              json.dumps(evidence) if evidence is not None else None,
-             status, created_at or now_s()))
+             status, created_at or now_s(), superseded_by or "",
+             json.dumps([str(s) for s in source_ids]) if source_ids
+             else "[]"))
     except sqlite3.IntegrityError:
         return None
     return int(cur.lastrowid)
+
+
+def set_lineage(conn: sqlite3.Connection, proposal_id: int, *,
+                superseded_by: Optional[str] = None,
+                source_ids: Optional[Iterable[str]] = None) -> bool:
+    """Set the compaction lineage on one proposal; ``True`` when it exists.
+
+    ``superseded_by`` names the successor that absorbed this improvement
+    (``''`` clears the reference); ``source_ids`` is the successor's list of
+    consolidated source ids (``[]`` clears it). A field left ``None`` is not
+    touched, so callers can update one side of the lineage at a time.
+    """
+    assignments: list[str] = []
+    params: list[Any] = []
+    if superseded_by is not None:
+        assignments.append("superseded_by=?")
+        params.append(str(superseded_by))
+    if source_ids is not None:
+        assignments.append("source_ids_json=?")
+        params.append(json.dumps([str(s) for s in source_ids]))
+    if not assignments:
+        return get_proposal(conn, proposal_id) is not None
+    params.append(int(proposal_id))
+    cur = conn.execute(
+        f"UPDATE {TABLE} SET {', '.join(assignments)} WHERE id=?", params)
+    return cur.rowcount > 0
 
 
 def set_decision(conn: sqlite3.Connection, ids: Iterable[int],

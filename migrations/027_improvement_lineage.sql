@@ -1,0 +1,24 @@
+-- 027: superseded_by lineage metadata on improvement_proposals.
+--
+-- Two additive columns record the result of a compaction pass on the queue:
+--
+--   superseded_by   -- on an absorbed improvement: a reference to the
+--                     successor that folded it in (the successor's proposal
+--                     id, or its fingerprint when it never got an id). The
+--                     empty string means the improvement stands on its own.
+--   source_ids_json -- on the successor: a JSON array of the consolidated
+--                     source ids folded into it, mirroring the SourceIDs
+--                     lineage of the analysis engine's Improvement record.
+--                     '[]' means no lineage.
+--
+-- Plain additive ALTERs, the same shape as 002/003/009/018: safe on a fresh
+-- database (024 created the table one migration earlier, in filename order)
+-- and on an upgraded volume whose queue predates this migration. Existing
+-- rows receive the column defaults, so improvements without lineage load as
+-- superseded_by='' and source_ids_json='[]' and stay valid.
+--
+-- clams.db.repo_improvements.SCHEMA carries these columns for a queue
+-- created fresh by the ensure_schema fallback, and that fallback's column
+-- guard backfills them on a table that predates both.
+ALTER TABLE improvement_proposals ADD COLUMN superseded_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE improvement_proposals ADD COLUMN source_ids_json TEXT NOT NULL DEFAULT '[]';
