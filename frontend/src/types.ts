@@ -405,6 +405,36 @@ export interface ImprovementLearning {
 /** One entry of GET /api/improvements: a queued proposal or a learning. */
 export type ImprovementItem = ImprovementProposal | ImprovementLearning;
 
+/** One row of the compacted queue view returned by an analysis pass. */
+export interface ImprovementAnalysisRow {
+  id: number;
+  title: string;
+  source?: string;
+  /** Lineage: ids folded into this successor (the server-rendered page
+   *  badges these as "merged from N"). */
+  source_ids?: number[];
+  status?: string;
+}
+
+/**
+ * Response of POST /api/improvements/analyze: one incremental compaction
+ * pass. ``selected``/``proposals`` describe this run only — the rows
+ * analyzed (added or changed since the previous pass) and the consolidations
+ * applied; ``improvements`` is the full persisted compacted view. ``merges``
+ * counts rows absorbed by related-group merges, ``duplicates`` rows absorbed
+ * by exact-duplicate groups, ``skipped`` rows unchanged since last pass.
+ */
+export interface ImprovementAnalysis {
+  improvements: ImprovementAnalysisRow[];
+  proposals: ImprovementAnalysisRow[];
+  selected: string[];
+  scanned: number;
+  skipped: number;
+  duplicates: number;
+  merges: number;
+  warnings: string[];
+}
+
 /** Actions an operator can take on a pending learning. ``dismiss`` closes
  *  it out without creating a GitHub artifact (bulk Refuse). */
 export type ImprovementAction = 'create_skill' | 'create_issue' | 'dismiss';

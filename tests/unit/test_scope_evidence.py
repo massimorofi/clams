@@ -223,3 +223,23 @@ def test_gate_scope_measured_from_seed_not_workflow_base(git_repo):
     assert not against_base["passed"] and "scope" in against_base["reason"]
     against_seed = EvidenceGate(wt).run(path, brief, "main", scope_base=seed)
     assert against_seed["passed"], against_seed["reason"]
+
+
+def test_gate_flags_vacuous_verification(git_repo):
+    """clams#272 audit trail: plans with checks that can pass without proving
+    the feature are rejected at plan time; if one still reaches the gate (an
+    operator prompt override, a plan predating the rule) its exit code still
+    decides, but the recorded evidence says the check proved nothing."""
+    wt, _ = git_repo
+    path, _ = wt.add("o/r", "t7", 1, "main")
+    _commit_something(path)
+    ev = EvidenceGate(wt).run(path, {"run": ["grep -rq hi hello.txt"],
+                                     "writable": ["*.py"]}, "main")
+    assert ev["passed"], ev["reason"]
+    run_entry = next(c for c in ev["checks"] if c["check"] == "run")
+    assert run_entry["vacuous"] is True
+    ev = EvidenceGate(wt).run(path, {"run": ["echo verified"],
+                                     "writable": ["*.py"]}, "main")
+    assert ev["passed"], ev["reason"]
+    run_entry = next(c for c in ev["checks"] if c["check"] == "run")
+    assert "vacuous" not in run_entry

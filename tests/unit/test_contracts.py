@@ -119,6 +119,44 @@ def test_plan_needs_run_and_writable():
         c.validate_plan(p)
 
 
+def test_is_vacuous_check():
+    assert c.is_vacuous_check("grep -rq 'improvements/analyze' .")
+    assert c.is_vacuous_check("if command -v go >/dev/null 2>&1; then go build; fi")
+    assert c.is_vacuous_check("command -v node && npm test")
+    assert c.is_vacuous_check("make test 2>&1 | grep -q FAILED")
+    # legitimate patterns must NOT match
+    assert not c.is_vacuous_check("! grep -rIl '^<<<<<<< ' . --exclude-dir=.git")
+    assert not c.is_vacuous_check("pytest -q")
+    assert not c.is_vacuous_check("go build ./... && go test ./... -count=1")
+    assert not c.is_vacuous_check("test -f mod.py && echo ok")
+    assert not c.is_vacuous_check("git log --grep=TODO")
+    assert not c.is_vacuous_check("git merge-base --is-ancestor clams/wf/x HEAD")
+
+
+def test_plan_rejects_vacuous_verification():
+    """clams#272: a check that can exit zero with the feature absent made
+    Clams close issues as implemented while the served UI had no button."""
+    for bad in ["grep -rq 'analysis-button' .",
+                "if command -v go >/dev/null 2>&1; then go test ./...; fi",
+                "command -v node && npm test"]:
+        p = _plan(1)
+        p.tasks[0].run = [bad]
+        with pytest.raises(c.PlanValidationError, match="without proving"):
+            c.validate_plan(p)
+
+
+def test_plan_accepts_real_and_negated_checks():
+    """The deterministic resolution plan and ordinary checks still validate."""
+    for good in ["pytest -q",
+                 "go build ./... && go test ./... -count=1",
+                 "! grep -rIl '^<<<<<<< ' . --exclude-dir=.git",
+                 "git merge-base --is-ancestor clams/wf/x HEAD",
+                 "test -f mod.py && echo ok"]:
+        p = _plan(1)
+        p.tasks[0].run = [good]
+        c.validate_plan(p)
+
+
 def test_plan_parses_from_llm_json():
     raw = json.dumps({"tasks": [{
         "title": "t", "objective": "o", "acceptance": "a",

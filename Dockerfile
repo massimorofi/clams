@@ -15,6 +15,10 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 COPY migrations ./migrations
 COPY config ./config
+# server-rendered pages (improvements_ui.py looks for templates/ at the app
+# root): without this copy the merged feature 500s inside the container even
+# though it passed the gate and merged cleanly (clams#272 follow-through)
+COPY templates ./templates
 RUN pip install --no-cache-dir . \
     # evidence-gate run commands execute here: pytest plus claudio's own
     # backend/core deps (see claudio-backend|core/pyproject.toml) so the

@@ -11,6 +11,7 @@ Payload <= 16 KB (enforced by ``envelope_size_ok``).
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional, Union
@@ -342,12 +343,33 @@ class PlanValidationError(Exception):
     pass
 
 
+#: A verification command that can exit zero without proving the feature
+#: works: a tree-wide string search (``grep``), a tool-existence guard
+#: (``command -v``), or an ``if ...; then ...; fi`` wrapper whose status is
+#: zero even when the check never ran. These are the checks that let
+#: clams#272 report "implemented" while the served UI had no Analysis
+#: button — the greps matched the agent's own new files, and the go-build
+#: guard skipped entirely because the container has no Go toolchain.
+#: Deliberately anchored on command position, so legitimate patterns do not
+#: match: ``! grep`` (asserting a regression marker is absent — the
+#: deterministic resolution plan relies on it), ``git log --grep=``, a
+#: negation prefix, or a compound that ends in real work
+#: (``go build ./... && go test ./...``).
+_VACUOUS_RUN_RE = re.compile(r"(?:^|[;&|(]\s*)(?:grep\b|command\s+-v\b|if\s)")
+
+
+def is_vacuous_check(cmd: str) -> bool:
+    """True when ``cmd`` can pass without demonstrating the feature works."""
+    return bool(_VACUOUS_RUN_RE.search(cmd or ""))
+
+
 def validate_plan(plan: Plan, max_tasks: int = 7) -> None:
     """Raise PlanValidationError unless the plan is structurally sound.
 
     Rules (§8): 1..max_tasks tasks, unique titles, contiguous sequence_index
     (implicit by list order, 1-based), depends_on acyclic and referencing
-    earlier tasks only, every task has >=1 run command and writable globs.
+    earlier tasks only, every task has >=1 run command and writable globs,
+    and no run command is a vacuous check (see ``is_vacuous_check``).
     """
     if not (1 <= len(plan.tasks) <= max_tasks):
         raise PlanValidationError(
@@ -366,6 +388,18 @@ def validate_plan(plan: Plan, max_tasks: int = 7) -> None:
                 raise PlanValidationError(f"task {i} has invalid depends_on {dep}")
         if not t.run or not all(r.strip() for r in t.run):
             raise PlanValidationError(f"task {i} needs >=1 non-empty run command")
+        for r in t.run:
+            if is_vacuous_check(r):
+                raise PlanValidationError(
+                    f"task {i} ({t.title!r}) has a verification command that "
+                    f"can pass without proving the feature works: {r!r}. A "
+                    "tree-wide grep, a `command -v` guard, or an "
+                    "`if ...; then ...; fi` wrapper can exit zero even when "
+                    "the feature is absent or the toolchain is missing "
+                    "(clams#272). Replace it with a command that fails when "
+                    "the feature is missing or broken: run the project's "
+                    "tests or build, or assert a regression marker is "
+                    "absent with `! grep ...`.")
         if not t.writable or not all(g.strip() for g in t.writable):
             raise PlanValidationError(f"task {i} needs >=1 writable glob")
     # explicit cycle guard (defence in depth; earlier-only refs already forbid cycles)

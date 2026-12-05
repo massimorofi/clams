@@ -77,6 +77,19 @@ For each task:
   condition, and empty output is allowed. Do not hide failures with
   `|| true`. Prefer focused checks for the task; avoid relying on unrelated
   full-suite failures.
+- Verification must be able to fail. A command that only checks whether some
+  text exists somewhere in the tree (`grep`), whether a tool is installed
+  (`command -v`), or that wraps the check in `if ...; then ...; fi` can exit
+  zero even when the feature is absent or the toolchain is missing; Clams
+  rejects such plans. Run the project's real tests or build instead. The
+  acceptance criterion must describe what an operator can observe working,
+  not which strings a file happens to contain.
+- When the goal names a user-facing surface (a page, button, or endpoint),
+  make the writable globs cover the source of the artifact that is actually
+  served — for a built SPA that is its frontend source directory, not a
+  parallel template or look-alike — and verify that artifact, not a copy of
+  it. If the goal does not say where the surface lives, say so in the
+  objective instead of guessing a directory.
 - Include at least one `writable` glob covering the files the task is
   expected to change and commit. Use `forbidden: []` when there are no
   explicit exclusions. Keep writable scope narrow; do not grant broad access

@@ -4,6 +4,7 @@ import type {
   CommandAck,
   CommandRequest,
   ImprovementAction,
+  ImprovementAnalysis,
   ImprovementActionResult,
   ImprovementDecision,
   ImprovementDecisionResult,
@@ -266,6 +267,18 @@ export const api = {
     requestAbsolute<ImprovementActionResult>('/api/improvements/actions', {
       method: 'POST',
       body: JSON.stringify({ id, action, project }),
+    }),
+
+  /**
+   * Run one incremental analysis pass over the queue (POST
+   * /api/improvements/analyze): consolidates exact duplicates and related
+   * improvements into successors. The Analysis button the server-rendered
+   * page exposes; GET runs the same pass, the button posts an empty body.
+   */
+  improvementAnalyze: () =>
+    requestAbsolute<ImprovementAnalysis>('/api/improvements/analyze', {
+      method: 'POST',
+      body: JSON.stringify({}),
     }),
 
   // ------------------------------------------------------- memory management

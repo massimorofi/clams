@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type {
   ImprovementAction,
+  ImprovementAnalysis,
   ImprovementDecision,
   ImprovementItem,
   ImprovementLearning,
@@ -251,6 +252,9 @@ export function ImprovementsView({
   const [bulkProject, setBulkProject] = useState<ImprovementProject>('Claudio');
   const [busy, setBusy] = useState<ImprovementDecision | null>(null);
   const [error, setError] = useState<unknown>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analysis, setAnalysis] = useState<ImprovementAnalysis | null>(null);
+  const [analysisError, setAnalysisError] = useState<unknown>(null);
 
   const { data, error: listError, isLoading } = useQuery({
     queryKey: ['improvements'],
@@ -341,6 +345,28 @@ export function ImprovementsView({
     }
   }
 
+  /**
+   * Run one incremental analysis pass over the queue (the Analysis button the
+   * server-rendered /improvements/ui page exposes): consolidates exact
+   * duplicates and related improvements, then refreshes the listing so the
+   * compacted view shows through. The pass is idempotent — an unchanged
+   * queue yields zero new consolidations.
+   */
+  async function analyze() {
+    if (analyzing) return;
+    setAnalyzing(true);
+    setAnalysisError(null);
+    try {
+      const result = await api.improvementAnalyze();
+      setAnalysis(result);
+      await qc.invalidateQueries({ queryKey: ['improvements'] });
+    } catch (e) {
+      setAnalysisError(e);
+    } finally {
+      setAnalyzing(false);
+    }
+  }
+
   if (isLoading) return <Loading label="Loading improvements…" />;
   if (listError) return <ErrorNote error={listError} />;
 
@@ -352,7 +378,7 @@ export function ImprovementsView({
       <Card className="p-4">
         <InfoPanel
           title="Self-improvement"
-          description="Proposals from the postmortem loop and learnings synced from the Claudio agents. Select any of them: Accept files a GitHub issue (proposals in their target, learnings in the chosen project); Refuse deletes a proposal or dismisses a learning."
+          description="Proposals from the postmortem loop and learnings synced from the Claudio agents. Select any of them: Accept files a GitHub issue (proposals in their target, learnings in the chosen project); Refuse deletes a proposal or dismisses a learning. Analyze runs one incremental compaction pass over the queue, consolidating duplicates and related improvements."
         />
         <div className="flex flex-wrap items-center justify-between gap-3 pr-10">
           <div>
@@ -406,10 +432,48 @@ export function ImprovementsView({
             >
               {busy === 'refuse' ? 'Refusing…' : `Refuse (${selectedCount})`}
             </button>
+            <button
+              onClick={() => void analyze()}
+              disabled={analyzing}
+              title="Run one incremental analysis pass: consolidate duplicates and related improvements in the queue"
+              className={`${btn} bg-violet-600 hover:bg-violet-700`}
+            >
+              {analyzing ? 'Analyzing…' : 'Analyze'}
+            </button>
           </div>
         </div>
         {error ? <ErrorNote error={error} /> : null}
       </Card>
+
+      {analysis ? (
+        <Card className="p-4">
+          <div className="flex items-start justify-between gap-3">
+            <p className="text-sm text-slate-700 dark:text-slate-200">
+              <span className="font-semibold">Analysis complete.</span>{' '}
+              {analysis.selected.length} of {analysis.scanned} scanned
+              improvement(s) analyzed this pass ({analysis.skipped} unchanged
+              since the last one): {analysis.merges} related row(s) merged,{' '}
+              {analysis.duplicates} duplicate row(s) absorbed — the queue now
+              holds {analysis.improvements.length} consolidated improvement(s).
+            </p>
+            <button
+              onClick={() => setAnalysis(null)}
+              aria-label="Dismiss analysis summary"
+              className="shrink-0 rounded-md px-2 py-0.5 text-xs text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-300"
+            >
+              Dismiss
+            </button>
+          </div>
+          {analysis.warnings.length > 0 ? (
+            <ul className="mt-2 list-disc space-y-0.5 pl-5 text-xs text-amber-700 dark:text-amber-300">
+              {analysis.warnings.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          ) : null}
+        </Card>
+      ) : null}
+      {analysisError ? <ErrorNote error={analysisError} /> : null}
 
       {proposals.length === 0 && learnings.length === 0 ? (
         <Card>

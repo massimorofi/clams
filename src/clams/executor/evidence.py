@@ -6,6 +6,17 @@ Checks, all mandatory:
   * changed files subset of writable globs and disjoint from forbidden
   * ``git status --porcelain`` empty (everything committed)
 Any check missing/unparseable => FAIL (fail-closed).
+
+A ``run:`` command that can exit zero without proving the feature works —
+a tree-wide string search (``grep -rq``), a tool-existence guard
+(``command -v``), or an ``if ...; then ...; fi`` wrapper — is flagged
+``vacuous`` on its check entry so the recorded evidence shows the
+verification proved nothing. Plans are already rejected at plan time
+(``contracts.validate_plan``); the flag is the audit trail for anything
+that slips through an operator prompt override or predates the rule
+(clams#272: two grep checks passed while the served UI had no Analysis
+button, and a go-build guard skipped entirely because the toolchain was
+absent).
 """
 from __future__ import annotations
 
@@ -13,6 +24,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
+from ..contracts import is_vacuous_check
 from .scope import check_scope
 from .worktree import WorktreeManager
 
@@ -63,6 +75,11 @@ class EvidenceGate:
             passed = False
         for cmd in run_cmds:
             entry: dict[str, Any] = {"check": "run", "cmd": cmd}
+            # Audit flag, not a verdict: the command still runs and its exit
+            # code still decides, but the recorded evidence shows that this
+            # check could have passed with the feature absent.
+            if is_vacuous_check(cmd):
+                entry["vacuous"] = True
             try:
                 proc = subprocess.run(
                     cmd, shell=True, cwd=str(worktree),
