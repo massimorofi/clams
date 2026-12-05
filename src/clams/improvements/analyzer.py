@@ -5,7 +5,12 @@ the work went: ``clams.postmortem`` writes the report and Claudio collects
 feedback along the way. This module turns those two inputs into improvement
 proposals with exactly one consolidated request per workflow:
 
-1. gather the postmortem output and the collected feedback,
+1. gather the postmortem output and the collected feedback - for a workflow
+   that finished with a completed/done status and no postmortem report, the
+   section is generated from the workflow's own records (per-task outcomes,
+   failures encountered, files touched) by :mod:`clams.improvements.postmortem`,
+   so the '(no postmortem available)' placeholder only survives for a
+   completed workflow with nothing reportable,
 2. send them to Claudio in a single chat request through the existing
    :class:`clams.claudio_client.ClaudioClient`,
 3. validate each returned proposal (``target`` must be ``clams`` or
@@ -35,6 +40,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from .postmortem import COMPLETED_STATUSES
+
 log = logging.getLogger("clams.improvements")
 
 #: The only proposal targets we accept (mirrors the schema CHECK on
@@ -59,6 +66,9 @@ client_factory: Optional[Callable[[Any], Any]] = None
 store: Optional[Any] = None
 postmortem_provider: Optional[Callable[[Any, str], str]] = None
 feedback_provider: Optional[Callable[[Any, str], str]] = None
+#: Overrides the records-derived postmortem built for a completed workflow
+#: that has no report of its own (same injection convention as above).
+postmortem_generator: Optional[Callable[[Any, str], str]] = None
 
 #: Entry points tried on ``clams.postmortem``, in order. The report module is
 #: owned by a different task, so its renderer's name is not pinned here.
@@ -236,6 +246,33 @@ def gather_feedback(conn: Any, workflow_id: str,
             if text:
                 return text
     return ""
+
+
+def _is_completed_workflow(workflow: Any) -> bool:
+    """True for a workflow that finished with a completed/done status."""
+    status = str(_row_get(workflow, "status", "") or "").strip().casefold()
+    return status in COMPLETED_STATUSES
+
+
+def generated_postmortem(conn: Any, workflow_id: str) -> str:
+    """The postmortem section generated from the workflow's own records.
+
+    Best-effort, like every other input here: the records-derived section
+    (:mod:`clams.improvements.postmortem`) yields ``''`` when a workflow has
+    nothing reportable, and a generator that raises is logged and yields
+    ``''`` too - the analyst prompt keeps its ``(no postmortem available)``
+    fallback rather than the analysis being lost.
+    """
+    if postmortem_generator is not None:
+        generate = postmortem_generator
+    else:
+        from .postmortem import generate_postmortem
+        generate = generate_postmortem
+    try:
+        return _coerce_text(generate(conn, workflow_id))
+    except Exception as exc:
+        log.warning("generated postmortem failed for %s: %s", workflow_id, exc)
+        return ""
 
 
 # ------------------------------------------------------- prompt / parse / validate
@@ -454,8 +491,15 @@ def analyze_workflow(conn: Any, workflow_id: str, settings: Any, *,
         result.error = f"unknown workflow {workflow_id}"
         return result
 
-    postmortem = (gather_postmortem(conn, workflow_id) if postmortem_text is None
-                  else postmortem_text)
+    if postmortem_text is None:
+        postmortem = gather_postmortem(conn, workflow_id)
+        if not postmortem and _is_completed_workflow(workflow):
+            # A finished workflow's own records are the postmortem: per-task
+            # outcomes, failures encountered and files touched. Explicit
+            # postmortem_text always wins; only the gather path falls back.
+            postmortem = generated_postmortem(conn, workflow_id)
+    else:
+        postmortem = postmortem_text
     feedback = (gather_feedback(conn, workflow_id) if feedback_text is None
                 else feedback_text)
 
