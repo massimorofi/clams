@@ -26,6 +26,14 @@ type Store interface {
 	Save(ctx context.Context, imp Improvement) error
 }
 
+// Deleter is an optional Store capability. When the configured store can
+// delete, AnalyzeImprovements removes the absorbed members of every collapsed
+// group after saving the consolidated list, so the queue itself shrinks and a
+// re-scan converges instead of finding the stale duplicates again.
+type Deleter interface {
+	Delete(ctx context.Context, imp Improvement) error
+}
+
 // MemoryStore is an in-process Store: the default for callers with no database
 // handle to hand over, and the fixture every test in this package uses.
 type MemoryStore struct {
@@ -71,6 +79,26 @@ func (m *MemoryStore) List(_ context.Context, status string) ([]Improvement, err
 		out = append(out, imp.Copy())
 	}
 	return out, nil
+}
+
+// Delete removes one proposal by dedupe key. Absorbed members of a collapsed
+// group are removed this way after the consolidated list is saved; deleting a
+// record that is not there is not an error.
+func (m *MemoryStore) Delete(_ context.Context, imp Improvement) error {
+	key := imp.Key()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.rows[key]; !ok {
+		return nil
+	}
+	delete(m.rows, key)
+	for i, stored := range m.order {
+		if stored == key {
+			m.order = append(m.order[:i], m.order[i+1:]...)
+			break
+		}
+	}
+	return nil
 }
 
 // Len reports how many proposals are stored.
@@ -142,6 +170,18 @@ func (s *SQLStore) saveQuery(imp Improvement) (string, []any) {
 		imp.WorkflowID, source, imp.Target, imp.Kind, imp.Title, imp.Detail,
 		imp.Fingerprint(), marshalEvidence(imp), status, imp.IssueURL, formatTimestamp(now),
 	}
+}
+
+// Delete removes one absorbed proposal from the queue, keyed by the same
+// UNIQUE(target, title) identity Save upserts on. A filed row is never
+// deleted: its issue already exists, and the queue must keep the record the
+// issue was filed from.
+func (s *SQLStore) Delete(ctx context.Context, imp Improvement) error {
+	query := "DELETE FROM " + TableName + " WHERE target = ? AND title = ? AND status <> '" + StatusFiled + "'"
+	if _, err := s.db.ExecContext(ctx, query, imp.Target, imp.Title); err != nil {
+		return fmt.Errorf("improvementanalysis: delete absorbed improvement %q: %w", imp.Title, err)
+	}
+	return nil
 }
 
 const listColumns = "id, workflow_id, source, target, kind, title, detail, evidence_json, status, issue_url, created_at"

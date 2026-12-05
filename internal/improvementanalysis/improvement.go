@@ -31,30 +31,34 @@ const Source = "improvement-analysis"
 // own identifier. It is empty for an improvement that passed through untouched,
 // which is what makes "was this merged, and from what?" answerable without
 // re-running the analysis.
+//
+// The JSON tags define the wire shape of the HTTP analysis endpoint
+// (see [AnalyzeHandler]): snake_case, matching the queue columns and the
+// payload the improvements UI renders after a compaction pass.
 type Improvement struct {
 	// ID identifies the collected improvement. When empty, Fingerprint is used
 	// in the lineage so every merged source is still nameable.
-	ID string
+	ID string `json:"id,omitempty"`
 	// WorkflowID is the workflow that produced the improvement, when known.
-	WorkflowID string
+	WorkflowID string `json:"workflow_id,omitempty"`
 	// Source names the feed the improvement came from, e.g. "workflow-postmortem".
-	Source string
+	Source string `json:"source,omitempty"`
 	// Target is the codebase that should change: "clams" or "claudio".
-	Target string
+	Target string `json:"target"`
 	// Kind is "enhancement" or "bugfix".
-	Kind   string
-	Title  string
-	Detail string
+	Kind   string `json:"kind,omitempty"`
+	Title  string `json:"title"`
+	Detail string `json:"detail,omitempty"`
 	// Status is the queue state; empty means StatusPending.
-	Status   string
-	IssueURL string
+	Status   string `json:"status,omitempty"`
+	IssueURL string `json:"issue_url,omitempty"`
 	// CreatedAt orders the queue. Zero means "now" when the record is stored.
-	CreatedAt time.Time
+	CreatedAt time.Time `json:"created_at,omitempty"`
 	// SourceIDs is the merge lineage described above.
-	SourceIDs []string
+	SourceIDs []string `json:"source_ids,omitempty"`
 	// Evidence carries the per-source detail behind the lineage and is stored
 	// as the queue's evidence_json.
-	Evidence []EvidenceEntry
+	Evidence []EvidenceEntry `json:"evidence,omitempty"`
 }
 
 // EvidenceEntry is one lineage record inside evidence_json. The queue has

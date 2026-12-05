@@ -32,4 +32,10 @@
 // canonical improvement_proposals queue): one row per (target, title), status
 // defaulting to pending, and the lineage stored in evidence_json as a JSON
 // array of objects, the same shape clams.db.repo_improvements writes.
+//
+// [AnalyzeHandler] and [RegisterAnalyze] expose the engine over HTTP at
+// [AnalyzePath] ("/api/improvements/analyze"): one request runs a compaction
+// pass and answers with the consolidated list, which the improvements UI
+// renders in place of the raw queue — each entry keeping the existing
+// open-issue action, so the operator decides per improvement whether to file.
 package improvementanalysis

@@ -101,8 +101,11 @@ type Result struct {
 	// counts improvements absorbed into a larger one.
 	Duplicates int
 	Merges     int
-	// Persisted counts records written back through the configured Store.
+	// Persisted counts records written back through the configured Store,
+	// and Removed the absorbed members deleted from it once their group's
+	// consolidated record was saved.
 	Persisted int
+	Removed   int
 	// Consolidated is the compacted list, in scan order of each group's first
 	// member: duplicates collapsed, related improvements merged with their
 	// SourceIDs lineage, unrelated improvements untouched.
@@ -171,6 +174,7 @@ func AnalyzeImprovements(ctx context.Context, improvements []Improvement, opts .
 	groups := group(ctx, candidates, options, result)
 
 	consolidated := make([]Improvement, 0, len(groups))
+	var absorbed []Improvement
 	for _, cluster := range groups {
 		canonical := candidates[cluster.members[0]]
 		if len(cluster.members) == 1 {
@@ -187,6 +191,7 @@ func AnalyzeImprovements(ctx context.Context, improvements []Improvement, opts .
 		} else {
 			result.Duplicates += len(members) - 1
 		}
+		absorbed = append(absorbed, members[1:]...)
 		consolidated = append(consolidated, collapse(canonical, members, cluster.related, options.Now()))
 	}
 	result.Consolidated = consolidated
@@ -198,6 +203,19 @@ func AnalyzeImprovements(ctx context.Context, improvements []Improvement, opts .
 				return result, err
 			}
 			result.Persisted++
+		}
+		// The absorbed members are now represented by their group's
+		// consolidated record; leaving them queued would undo the compaction
+		// and a re-scan would collapse them all over again. Stores that
+		// implement Deleter shed them; others keep the compacted list as the
+		// authoritative response.
+		if deleter, ok := options.Store.(Deleter); ok {
+			for _, imp := range absorbed {
+				if err := deleter.Delete(ctx, imp); err != nil {
+					return result, err
+				}
+				result.Removed++
+			}
 		}
 	}
 	return result, nil
