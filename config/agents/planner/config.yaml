@@ -18,7 +18,8 @@ llm:
   base_url: http://192.168.1.172:18080/v1
   temperature: 0.2
   max_tokens: 16384
-  context_window: null
+  context_window: 262144
+  reasoning_effort: 'xhigh'
   fallback_model: null
   timeout_seconds: 86400
   retry_attempts: 3
