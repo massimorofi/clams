@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clams Workflow</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0;
+         background: #f4f5f7; color: #1e2430; }
+  header { display: flex; align-items: center; gap: 12px; padding: 16px 24px;
+           background: #101623; color: #f5f7fa; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .status { font-size: 13px; opacity: .85; }
+  header input { margin-left: auto; padding: 6px 8px; border-radius: 6px;
+                 border: 1px solid #3a4356; background: #1b2333;
+                 color: inherit; }
+  main { max-width: 900px; margin: 24px auto; padding: 0 16px; }
+  .error { background: #fde8e8; color: #9b1c1c; border: 1px solid #f5b5b5;
+           padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; }
+  .card { background: #fff; border: 1px solid #dfe3ea; border-radius: 10px;
+          padding: 14px 16px; margin-bottom: 16px; }
+  .badge { border: 1px solid #c9d2e0; border-radius: 999px; padding: 1px 8px;
+           font-size: 12px; }
+  .badge.status-success { background: #d8f2dc; border-color: #8fd3a0;
+                          color: #145c2e; }
+  .badge.status-failed { background: #fde8e8; border-color: #f5b5b5;
+                         color: #9b1c1c; }
+  .failure-reason { background: #fde8e8; border: 1px solid #f5b5b5;
+                    border-radius: 10px; padding: 14px 16px;
+                    margin-bottom: 16px; }
+  .failure-reason h2 { font-size: 15px; margin: 0 0 6px; color: #9b1c1c; }
+  .failure-reason .code { font-family: ui-monospace, monospace;
+                          font-size: 12px; color: #7a1d1d; }
+  .failure-reason .message { margin: 8px 0 0; font-size: 14px; }
+  .failure-reason ul { margin: 8px 0 0; padding-left: 20px; font-size: 13px; }
+  .failure-reason li { margin: 2px 0; }
+  .kv { display: grid; grid-template-columns: 120px 1fr; gap: 4px 12px;
+        font-size: 14px; }
+  .kv dt { color: #5b6472; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Workflow</h1>
+  <span class="status" id="workflow-status"></span>
+  <input id="api-token" type="password" placeholder="API token"
+         autocomplete="off">
+</header>
+<main>
+  <div id="page-error"></div>
+  <section class="failure-reason" id="failure-reason" hidden>
+    <h2>Why this issue was not fixed</h2>
+    <div class="code" id="failure-reason-code"></div>
+    <p class="message" id="failure-reason-message"></p>
+    <div id="failure-reason-missing"></div>
+    <div id="failure-reason-rejected"></div>
+  </section>
+  <section class="card">
+    <dl class="kv">
+      <dt>ID</dt><dd id="wf-id">—</dd>
+      <dt>Issue</dt><dd id="wf-issue">—</dd>
+      <dt>Status</dt><dd id="wf-status">—</dd>
+    </dl>
+  </section>
+</main>
+<script>
+(function () {
+  var params = new URLSearchParams(window.location.search);
+  var workflowId = params.get('workflow') || params.get('id') || '';
+  var tokenInput = document.getElementById('api-token');
+  function token() {
+    return params.get('token') || (tokenInput && tokenInput.value.trim()) ||
+           localStorage.getItem('clams_api_token') || '';
+  }
+  function showError(text) {
+    document.getElementById('page-error').innerHTML =
+      '<div class="error">' + text + '</div>';
+  }
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    node.textContent = text;
+    return node;
+  }
+  // renderFailureReason fills the operator banner from the structured
+  // failure_reason the fix-verification gate propagated through the API.
+  function renderFailureReason(data) {
+    var fr = data.failure_reason;
+    if (!fr) return;
+    var banner = document.getElementById('failure-reason');
+    banner.hidden = false;
+    document.getElementById('failure-reason-code').textContent =
+      'code: ' + (fr.code || 'unknown');
+    document.getElementById('failure-reason-message').textContent =
+      data.failure_message || fr.message || 'The fix-verification gate ' +
+      'could not confirm the reported issue was fixed.';
+    var missing = document.getElementById('failure-reason-missing');
+    missing.textContent = '';
+    if (fr.missing && fr.missing.length) {
+      missing.appendChild(el('strong', null, 'Fix evidence still missing:'));
+      var ul = el('ul');
+      fr.missing.forEach(function (kind) {
+        ul.appendChild(el('li', null, kind));
+      });
+      missing.appendChild(ul);
+    }
+    var rejected = document.getElementById('failure-reason-rejected');
+    rejected.textContent = '';
+    if (fr.rejected && fr.rejected.length) {
+      rejected.appendChild(el('strong', null, 'Evidence the gate rejected:'));
+      var rl = el('ul');
+      fr.rejected.forEach(function (item) {
+        rl.appendChild(el('li', null, item.kind + ' "' + item.reference +
+          '" — ' + item.reason));
+      });
+      rejected.appendChild(rl);
+    }
+  }
+  function render(data) {
+    document.getElementById('wf-id').textContent = data.id || workflowId;
+    document.getElementById('wf-issue').textContent = data.issue_ref || '—';
+    var status = data.status || 'unknown';
+    var badge = el('span', 'badge status-' + status, status);
+    var statusCell = document.getElementById('wf-status');
+    statusCell.textContent = '';
+    statusCell.appendChild(badge);
+    document.getElementById('workflow-status').textContent = status;
+    renderFailureReason(data);
+  }
+  function load() {
+    if (!workflowId) {
+      showError('No workflow id given: open this view as ' +
+        '/ui/workflow_detail.html?workflow=&lt;id&gt;');
+      return;
+    }
+    var headers = {};
+    var t = token();
+    if (t) headers['Authorization'] = 'Bearer ' + t;
+    fetch('/api/workflows/' + encodeURIComponent(workflowId), { headers: headers })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.json();
+      })
+      .then(render)
+      .catch(function (err) {
+        showError('Could not load workflow ' + workflowId + ': ' + err.message);
+      });
+  }
+  load();
+})();
+</script>
+</body>
+</html>

@@ -13,4 +13,10 @@
 // verification result — tied to the issue it processed. Without accepted
 // evidence the transition lands in StatusFailed with a structured,
 // non-empty FailureReason describing exactly what could not be verified.
+//
+// That reason is propagated to operators: DetailFor projects it onto the
+// control-plane API status/detail response (api.go, failure_reason field,
+// served at /api/workflows/{id}), and the workflow view
+// (ui/workflow_detail.html) renders it so an operator sees exactly why an
+// issue was not fixed when a workflow fails.
 package workflow
