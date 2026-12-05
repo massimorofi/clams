@@ -3,9 +3,12 @@
 Public surface: :func:`analyze_workflow` (one consolidated Claudio request,
 validated proposals persisted through the improvements repository) and
 :func:`analyze_on_terminal`, the guarded entry point the planner calls when a
-workflow reaches a terminal state; plus :func:`actions.apply_action`, the
-action flow that turns one pending improvement into a skill or a GitHub issue
-in the Claudio or Clams project and marks it done.
+workflow reaches a terminal state; :func:`compaction.compact_queue`, the
+compaction pass that consolidates duplicate/related queued improvements into
+one successor and writes the merge lineage (``source_ids``/``superseded_by``)
+atomically; plus :func:`actions.apply_action`, the action flow that turns one
+pending improvement into a skill or a GitHub issue in the Claudio or Clams
+project and marks it done.
 """
 from __future__ import annotations
 
@@ -26,6 +29,13 @@ from .analyzer import (
     parse_proposals,
     persist_proposals,
     validate_proposal,
+)
+from .compaction import (
+    DUPLICATE_THRESHOLD,
+    RELATED_THRESHOLD,
+    Compaction,
+    CompactionResult,
+    compact_queue,
 )
 
 __all__ = [
@@ -48,4 +58,9 @@ __all__ = [
     "parse_proposals",
     "persist_proposals",
     "validate_proposal",
+    "DUPLICATE_THRESHOLD",
+    "RELATED_THRESHOLD",
+    "Compaction",
+    "CompactionResult",
+    "compact_queue",
 ]

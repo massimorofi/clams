@@ -266,6 +266,19 @@ def set_lineage(conn: sqlite3.Connection, proposal_id: int, *,
     return cur.rowcount > 0
 
 
+def update_detail(conn: sqlite3.Connection, proposal_id: int,
+                  detail: str) -> bool:
+    """Replace one proposal's detail text; ``True`` when the row exists.
+
+    Compaction (:mod:`clams.improvements.compaction`) folds a related group's
+    bodies into its successor's detail this way; every other field of the row
+    -- identity, status, lineage -- is left untouched.
+    """
+    cur = conn.execute(f"UPDATE {TABLE} SET detail=? WHERE id=?",
+                       (str(detail or ""), int(proposal_id)))
+    return cur.rowcount > 0
+
+
 def set_decision(conn: sqlite3.Connection, ids: Iterable[int],
                  status: str) -> dict:
     """Record a triage decision on the given proposals.
