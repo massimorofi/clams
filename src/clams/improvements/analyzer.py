@@ -5,7 +5,11 @@ the work went: ``clams.postmortem`` writes the report and Claudio collects
 feedback along the way. This module turns those two inputs into improvement
 proposals with exactly one consolidated request per workflow:
 
-1. gather the postmortem output and the collected feedback,
+1. gather the postmortem output and the collected feedback — and when BOTH
+   are absent, fall back to an evidence bundle built from the workflow's own
+   transcript data (task-level results, tool activity, final diff summary)
+   so proposals stay grounded in execution evidence instead of the goal
+   text alone,
 2. send them to Claudio in a single chat request through the existing
    :class:`clams.claudio_client.ClaudioClient`,
 3. validate each returned proposal (``target`` must be ``clams`` or
@@ -238,6 +242,198 @@ def gather_feedback(conn: Any, workflow_id: str,
     return ""
 
 
+# ------------------------------------------------- transcript fallback evidence
+#: The sections of the fallback evidence bundle (see
+#: :func:`build_transcript_evidence`), used only when both the postmortem and
+#: the collected feedback are absent.
+TRANSCRIPT_SECTIONS = ("task-results", "tool-activity", "diff-summary")
+
+#: Caps that keep one fallback bundle (and the prompt it lands in) bounded.
+MAX_TOOL_ACTIVITY = 40
+MAX_CHANGED_FILES = 100
+
+
+def _result_of(row: Any) -> dict[str, Any]:
+    """The ``result_json`` payload of a task row (``{}`` when absent/broken)."""
+    raw = _row_get(row, "result_json", "")
+    if isinstance(raw, dict):
+        return raw
+    try:
+        data = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _append_tool_activity(bundle: dict[str, Any], task_id: str,
+                          checks: Any, *, ok_default: bool = True) -> None:
+    """Record the commands/tool calls a task ran, with their results."""
+    activity = bundle["tool-activity"]
+    if not isinstance(checks, list):
+        return
+    for check in checks:
+        if len(activity) >= MAX_TOOL_ACTIVITY:
+            return
+        if not isinstance(check, dict):
+            continue
+        cmd = str(check.get("cmd") or "").strip()
+        if not cmd:
+            continue
+        tail_lines = [ln for ln in str(check.get("output_tail")
+                                       or check.get("tail") or "").splitlines()
+                      if ln.strip()]
+        activity.append({
+            "task_id": task_id,
+            "cmd": cmd[:200],
+            "exit": check.get("exit", check.get("detail", "?")),
+            "ok": bool(check.get("ok", ok_default)),
+            "tail": tail_lines[-1][:200] if tail_lines else "",
+        })
+
+
+def build_transcript_evidence(conn: Any, workflow_id: str) -> dict[str, Any]:
+    """Fallback evidence bundle from the workflow's own transcript data.
+
+    Built only when the postmortem and the feedback are both absent, so the
+    analyst still sees what actually happened. Three sections
+    (:data:`TRANSCRIPT_SECTIONS`), all derived from rows the planner itself
+    wrote:
+
+    * ``task-results``: per-task title, status and outcome,
+    * ``tool-activity``: commands/tool calls recorded during execution (the
+      evidence-gate ``run:`` checks with their exit codes and output tails,
+      plus the failed-check record of every attempt),
+    * ``diff-summary``: the changed files and a diffstat over the workflow.
+
+    Best-effort: a missing table or a malformed payload yields an empty
+    section, never an exception.
+    """
+    from ..db import repo_tasks
+
+    bundle: dict[str, Any] = {
+        "workflow_id": workflow_id,
+        "task-results": [],
+        "tool-activity": [],
+        "diff-summary": {"changed_files": [], "commits": [],
+                         "file_count": 0, "diffstat": ""},
+    }
+    changed: list[str] = []
+    commits: list[str] = []
+    try:
+        rows = repo_tasks.list_tasks(conn, workflow_id)
+    except Exception as exc:  # a broken schema must not sink the analysis
+        log.warning("transcript evidence: cannot list tasks for %s: %s",
+                    workflow_id, exc)
+        return bundle
+
+    for row in rows:
+        task_id = str(_row_get(row, "task_id", ""))
+        status = str(_row_get(row, "status", ""))
+        result = _result_of(row)
+        bundle["task-results"].append({
+            "task_id": task_id,
+            "title": str(_row_get(row, "title", "")).strip(),
+            "status": status,
+            "attempt": _row_get(row, "attempt", 0),
+            "outcome": str(result.get("outcome") or status),
+            "error": str(_row_get(row, "error_log", "")).strip()[:500],
+        })
+        evidence = result.get("evidence")
+        _append_tool_activity(bundle, task_id,
+                              evidence.get("checks") if isinstance(evidence, dict) else None)
+        for files in (result.get("changed_files"),
+                      evidence.get("changed_files") if isinstance(evidence, dict) else None):
+            if not isinstance(files, list):
+                continue
+            for f in files:
+                f = str(f)
+                if f and f not in changed and len(changed) < MAX_CHANGED_FILES:
+                    changed.append(f)
+        commit = str(result.get("commit_sha")
+                     or _row_get(row, "commit_sha", "")).strip()
+        if commit and commit not in commits:
+            commits.append(commit)
+        # per-attempt failed checks: the result payload only survives while
+        # the row does; task_attempts is the append-only record of every run
+        try:
+            from ..db import repo_attempts
+            attempts = repo_attempts.get_attempts(conn, task_id)
+        except Exception:  # table absent on an old schema: fine, skip
+            attempts = []
+        for att in attempts:
+            try:
+                checks = json.loads(att["checks_json"] or "[]")
+            except (ValueError, TypeError, KeyError, IndexError):
+                checks = []
+            _append_tool_activity(bundle, task_id, checks, ok_default=False)
+
+    diff = bundle["diff-summary"]
+    diff["changed_files"] = changed
+    diff["file_count"] = len(changed)
+    diff["commits"] = commits
+    diff["diffstat"] = (f"{len(changed)} file(s) changed across "
+                        f"{len(commits)} commit(s)")
+    return bundle
+
+
+def render_transcript_evidence(bundle: dict[str, Any]) -> str:
+    """The markdown rendering of a bundle, for the analyst prompt."""
+    lines: list[str] = []
+
+    lines.append("### task-results")
+    task_results = bundle.get("task-results") or []
+    if task_results:
+        for t in task_results:
+            line = (f"- {t.get('task_id') or '(no id)'} "
+                    f"\"{t.get('title', '')}\" — status: {t.get('status', '')}, "
+                    f"outcome: {t.get('outcome', '')}, "
+                    f"attempt: {t.get('attempt', 0)}")
+            if t.get("error"):
+                line += f"; error: {t['error']}"
+            lines.append(line)
+    else:
+        lines.append("- (no task results recorded)")
+
+    lines.append("")
+    lines.append("### tool-activity")
+    activity = bundle.get("tool-activity") or []
+    if activity:
+        for a in activity:
+            line = (f"- [{a.get('task_id', '')}] `{a.get('cmd', '')}` "
+                    f"-> exit {a.get('exit', '?')}"
+                    + ("" if a.get("ok") else " (failed)"))
+            if a.get("tail"):
+                line += f" | {a['tail']}"
+            lines.append(line)
+    else:
+        lines.append("- (no tool activity recorded)")
+
+    lines.append("")
+    lines.append("### diff-summary")
+    diff = bundle.get("diff-summary") or {}
+    files = diff.get("changed_files") or []
+    if files:
+        lines.append(f"- changed files ({diff.get('file_count', len(files))}): "
+                     + ", ".join(files))
+    else:
+        lines.append("- changed files: (none recorded)")
+    commits = diff.get("commits") or []
+    if commits:
+        lines.append("- commits: " + ", ".join(commits))
+    lines.append(f"- diffstat: {diff.get('diffstat', '')}")
+    return "\n".join(lines)
+
+
+def transcript_evidence_text(conn: Any, workflow_id: str) -> str:
+    """The rendered fallback bundle (``''`` on any failure — best-effort)."""
+    try:
+        return render_transcript_evidence(build_transcript_evidence(conn,
+                                                                    workflow_id))
+    except Exception as exc:
+        log.warning("transcript evidence failed for %s: %s", workflow_id, exc)
+        return ""
+
+
 # ------------------------------------------------------- prompt / parse / validate
 #: The single consolidated request. One call, one JSON answer.
 PROMPT_TEMPLATE = """\
@@ -254,7 +450,7 @@ propose the improvements it argues for.
 
 ## Feedback collected by Claudio
 {feedback}
-
+{evidence_block}
 ## Task
 Propose at most 5 concrete improvements that follow from the evidence above.
 Reply with ONLY a JSON array (no prose, no code fence) of objects shaped:
@@ -271,14 +467,27 @@ return [] if there is nothing to propose.
 """
 
 
-def build_prompt(workflow: Any, postmortem_text: str, feedback_text: str) -> str:
-    """The one consolidated analysis request for a terminated workflow."""
+def build_prompt(workflow: Any, postmortem_text: str, feedback_text: str,
+                 evidence_text: str = "") -> str:
+    """The one consolidated analysis request for a terminated workflow.
+
+    ``evidence_text`` is the rendered transcript fallback bundle; it is only
+    non-empty when both the postmortem and the feedback are absent (see
+    :func:`analyze_workflow`), so a prompt with real evidence never mixes in
+    the fallback.
+    """
+    evidence_block = ""
+    text = (evidence_text or "").strip()
+    if text:
+        evidence_block = ("\n## Execution evidence (workflow transcript)\n"
+                          + text[:12000] + "\n")
     return PROMPT_TEMPLATE.format(
         workflow_id=_row_get(workflow, "workflow_id", "") or "",
         goal=str(_row_get(workflow, "goal", "") or "(unknown)")[:2000],
         status=_row_get(workflow, "status", "") or "",
         postmortem=(postmortem_text or "(no postmortem available)")[:12000],
         feedback=(feedback_text or "(no feedback available)")[:8000],
+        evidence_block=evidence_block,
     )
 
 
@@ -459,13 +668,21 @@ def analyze_workflow(conn: Any, workflow_id: str, settings: Any, *,
     feedback = (gather_feedback(conn, workflow_id) if feedback_text is None
                 else feedback_text)
 
+    # Fallback: with no postmortem AND no feedback the analyst would see the
+    # goal text alone, so ground it in the workflow's own transcript data.
+    # Present postmortem/feedback evidence always wins; nothing is injected.
+    evidence_text = ""
+    if not (postmortem or "").strip() and not (feedback or "").strip():
+        evidence_text = transcript_evidence_text(conn, workflow_id)
+
     cl = resolve_client(settings, client)
     if cl is None:
         result.error = "no claudio client configured"
         log.info("improvement analysis skipped for %s: %s", workflow_id, result.error)
         return result
 
-    prompt = build_prompt(workflow, postmortem, feedback)
+    prompt = build_prompt(workflow, postmortem, feedback,
+                          evidence_text=evidence_text)
     try:
         response = _send(cl, prompt)
     except Exception as exc:
