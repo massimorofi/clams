@@ -4,7 +4,25 @@ cd "$(dirname "$(readlink -f "$0")")"
 P=clams; DC=(docker compose -p "$P" -f docker-compose.yml)
 
 die(){ echo "[-] $*" >&2; exit 1; }
-need(){ docker info >/dev/null 2>&1 || die "Docker daemon not running"
+daemon_up(){ # Resolve the daemon endpoint from configuration, never a hardcoded
+             # default: with the CLI present, `docker info` reads DOCKER_HOST
+             # itself; without it, the clams reachability probe honors
+             # DOCKER_HOST then the mounted socket. A missing CLI binary is
+             # not proof of a dead daemon, and a probe that cannot run is no
+             # evidence either way: never fabricate a Docker-down failure.
+             if command -v docker >/dev/null 2>&1; then
+               docker info >/dev/null 2>&1
+             elif command -v python3 >/dev/null 2>&1; then
+               python3 -c 'import sys
+try:
+    from clams.docker_avail import docker_available
+except Exception:
+    sys.exit(0)
+sys.exit(0 if docker_available() else 1)' >/dev/null 2>&1
+             fi
+           }
+need(){ daemon_up || die "Docker daemon not running"
+        command -v docker >/dev/null 2>&1 || die "docker CLI required"
         docker compose version >/dev/null 2>&1 || die "docker compose v2 required"
         [[ -f .env ]] || die ".env missing (cp .env.example .env)"; }
 confirm(){ [[ "${YES:-}" == 1 ]] && return; read -rp "$1 [y/N] " a; [[ $a == y ]] || exit 1; }
