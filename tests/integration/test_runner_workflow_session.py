@@ -424,6 +424,41 @@ def test_rollover_accepts_str_ref_from_context_service(tmp_path, remote,
     assert res.cold_start == 1
 
 
+def test_rollover_emits_session_rolled_and_repoints_heartbeat(
+        tmp_path, remote, usage_db):
+    """claudio#256: the rolled ref must be announced (so the planner persists
+    it — otherwise every redelivery re-picks the dead ref) and the heartbeat
+    must move onto the new session (otherwise the watchdog sees "no session
+    progress" forever and orphan-requeues the task mid-work)."""
+    s = _settings(tmp_path)
+    bus = InMemoryBus()
+    bus.ensure_group(s.stream_tasks, s.group_executors)
+    wt = WorktreeManager(s.work_root, remote_url_template=str(remote))
+    ctx = FakeContext()
+    fake = FakeClaudio([Step(raises=SessionNotFound("gone", status=409)),
+                        Step(action=commit_file("a.py"))])
+    runner = ExecutorRunner(s, bus, fake, wt, context=ctx, usage_sink=usage_db)
+    beats: list[str] = []
+    real_start = runner._start_heartbeat
+
+    def spy(msg, session_ref):
+        beats.append(session_ref)
+        return real_start(msg, session_ref)
+
+    runner._start_heartbeat = spy
+
+    events = _run_one(runner, bus, s, task_id="t1")
+
+    rolled = [e for e in events if e.type == "task.session_rolled"]
+    assert len(rolled) == 1
+    assert rolled[0].session_ref == "sess-2"
+    assert rolled[0].session_gen == 2
+    assert rolled[0].lease_token  # fenced on the live lease downstream
+    # heartbeat started on the dead ref, then re-pointed onto the rolled one
+    assert beats == ["sess-1", "sess-2"]
+    assert _results(events)[0].outcome == "success"
+
+
 def test_capsule_is_injected_into_the_prompt(tmp_path, remote, usage_db):
     s = _settings(tmp_path)
     bus = InMemoryBus()

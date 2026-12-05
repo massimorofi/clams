@@ -188,6 +188,25 @@ class TaskQuestion(_Base):
     question: str
     options: list[str] = Field(default_factory=list)
     idempotency_key: str
+    # True when the executor also removed the worktree the asking session is
+    # bound to (per-task needs-input cleanup). The session is then unresumable:
+    # the consumer drops the stored ref so the answer resumes on a fresh
+    # session instead of livelocking on a 409 "workspace is gone"
+    # (live finding, claudio#256).
+    workspace_removed: bool = False
+
+
+class TaskSessionRolled(_Base):
+    """Executor reports it rolled a dead session mid-dispatch and is now
+    running on the new ref. Without this the rolled ref lived only in the
+    runner's memory: every redelivery re-picked the dead ref from the row and
+    the task livelocked (live finding, claudio#256)."""
+    type: Literal["task.session_rolled"] = "task.session_rolled"
+    task_id: str
+    attempt: int = Field(ge=1)
+    lease_token: str
+    session_ref: str
+    session_gen: int = 0
 
 
 class Evidence(BaseModel):
@@ -239,7 +258,7 @@ class ExecutorAlive(_Base):
 Message = Union[
     TaskDispatch, TaskCancel, WorkflowIntegrate,
     TaskStarted, TaskHeartbeat, TaskQuestion, TaskResult, ExecutorAlive,
-    WorkflowIntegrated,
+    WorkflowIntegrated, TaskSessionRolled,
 ]
 
 _MESSAGE_TYPES: dict[str, type[BaseModel]] = {
@@ -249,6 +268,7 @@ _MESSAGE_TYPES: dict[str, type[BaseModel]] = {
     "task.started": TaskStarted,
     "task.heartbeat": TaskHeartbeat,
     "task.question": TaskQuestion,
+    "task.session_rolled": TaskSessionRolled,
     "task.result": TaskResult,
     "executor.alive": ExecutorAlive,
     "workflow.integrated": WorkflowIntegrated,

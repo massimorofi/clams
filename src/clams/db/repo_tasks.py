@@ -643,6 +643,44 @@ def on_question(conn: sqlite3.Connection, task_id: str, attempt: int,
                              "waiting_input", from_status="running")
 
 
+def on_session_rolled(conn: sqlite3.Connection, task_id: str, attempt: int,
+                      lease_token: str, session_ref: str,
+                      session_gen: int = 0) -> Optional[sqlite3.Row]:
+    """Persist a mid-dispatch session rollover, fenced on the live lease.
+
+    The runner is bus-only, so without this the rolled ref lives only in its
+    memory: every redelivery re-picks the dead ref from the row/brief, re-rolls
+    on the first 409, and the task livelocks (live finding, claudio#256).
+    The brief is patched too, because the resume brief is built from it.
+    """
+    row = get_task(conn, task_id)
+    if (row is None or row["status"] != "running"
+            or row["attempt"] != attempt or row["lease_token"] != lease_token):
+        return None
+    with conn.execute(
+        "UPDATE tasks SET session_ref=?, updated_at=? "
+        "WHERE task_id=? AND attempt=? AND lease_token=? AND status='running' "
+        "RETURNING *",
+        (session_ref, utcnow_s(), task_id, attempt, lease_token)) as cur:
+        out = cur.fetchone()
+    if out is not None:
+        set_brief_field(conn, task_id, {"session_ref": session_ref,
+                                        "session_gen": session_gen})
+    return out
+
+
+def clear_session(conn: sqlite3.Connection, task_id: str) -> None:
+    """Drop the stored session ref from row and brief.
+
+    Used when the session's bound workspace is provably gone (the needs-input
+    cleanup removed the worktree): the resume must start a fresh session rather
+    than replay the dead ref through probe-alive/chat-409 forever.
+    """
+    conn.execute("UPDATE tasks SET session_ref='', updated_at=? WHERE task_id=?",
+                 (utcnow_s(), task_id))
+    set_brief_field(conn, task_id, {"session_ref": None, "session_gen": 0})
+
+
 #: error classes that will fail identically on every retry (broken config,
 #: bad credentials, missing repo) — retrying only burns attempts and time.
 #: The task goes straight to `failed` with an actionable alert instead.

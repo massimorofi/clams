@@ -87,6 +87,55 @@ def test_question_flow(db):
     assert row["question"] == "which?"
 
 
+def test_question_with_removed_workspace_drops_dead_session(db):
+    """needs-input that also deleted the bound worktree must clear the stored
+    ref: resuming it would livelock on a 409 workspace-gone (claudio#256)."""
+    s = Settings(_env_file=None)
+    wf, [(t, a, tok)] = _dispatched(db, s)
+    _started(db, s, t, a, tok)  # row.session_ref = sess-1
+    q = contracts.TaskQuestion(task_id=t, attempt=a, lease_token=tok,
+                               question="which?", options=["a", "b"],
+                               idempotency_key="q:t:1",
+                               workspace_removed=True)
+    assert apply_event(db, q, "m5b", s) == "applied"
+    row = repo_tasks.get_task(db, t)
+    assert row["status"] == "waiting_input"
+    assert row["session_ref"] == ""
+    assert json.loads(row["brief_json"]).get("session_ref") is None
+
+
+def test_question_keeps_session_when_workspace_survives(db):
+    """per-workflow questions keep the worktree, so the warm ref must stay."""
+    s = Settings(_env_file=None)
+    wf, [(t, a, tok)] = _dispatched(db, s)
+    _started(db, s, t, a, tok)
+    q = contracts.TaskQuestion(task_id=t, attempt=a, lease_token=tok,
+                               question="which?", options=["a", "b"],
+                               idempotency_key="q:t:1")
+    assert apply_event(db, q, "m5c", s) == "applied"
+    assert repo_tasks.get_task(db, t)["session_ref"] == "sess-1"
+
+
+def test_session_rolled_persists_ref_and_fences(db):
+    """A mid-dispatch rollover must land on the row and the brief, fenced on
+    the live lease — otherwise every redelivery re-picks the dead ref."""
+    s = Settings(_env_file=None)
+    wf, [(t, a, tok)] = _dispatched(db, s)
+    _started(db, s, t, a, tok)
+    m = contracts.TaskSessionRolled(task_id=t, attempt=a, lease_token=tok,
+                                    session_ref="sess-2", session_gen=2)
+    assert apply_event(db, m, "m-roll", s) == "applied"
+    row = repo_tasks.get_task(db, t)
+    assert row["session_ref"] == "sess-2"
+    brief = json.loads(row["brief_json"])
+    assert brief["session_ref"] == "sess-2" and brief["session_gen"] == 2
+    # stale lease -> fenced, stored ref untouched
+    m2 = contracts.TaskSessionRolled(task_id=t, attempt=a, lease_token="old",
+                                     session_ref="sess-3", session_gen=3)
+    assert apply_event(db, m2, "m-roll2", s) == "fenced"
+    assert repo_tasks.get_task(db, t)["session_ref"] == "sess-2"
+
+
 def test_failure_replans_then_blocks(db):
     s = Settings(_env_file=None, max_replans=1, max_attempts=1)
     wf, [(t, a, tok)] = _dispatched(db, s)

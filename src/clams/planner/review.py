@@ -109,10 +109,27 @@ def _apply(conn, msg, settings, *, gh_enabled: bool) -> str:
                                      msg.lease_token)
         if row is None:
             return "fenced"
+        if getattr(msg, "workspace_removed", False):
+            # the executor removed the worktree the asking session is bound
+            # to: the ref is unresumable, so drop it — the answer resumes on a
+            # fresh session instead of livelocking on a 409 (claudio#256)
+            repo_tasks.clear_session(conn, msg.task_id)
         repo_events.append_event(conn, "task", msg.task_id, "warn",
                                  f"question: {msg.question[:200]}")
         if gh_enabled:
             _project_question(conn, msg, settings)
+        return "applied"
+
+    if t == "task.session_rolled":
+        row = repo_tasks.on_session_rolled(conn, msg.task_id, msg.attempt,
+                                           msg.lease_token, msg.session_ref,
+                                           msg.session_gen)
+        if row is None:
+            log.info("fenced task.session_rolled %s a%s", msg.task_id,
+                     msg.attempt)
+            return "fenced"
+        repo_events.append_event(conn, "task", msg.task_id, "info",
+                                 f"session rolled to {msg.session_ref[:12]}")
         return "applied"
 
     if t == "task.result":

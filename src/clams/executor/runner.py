@@ -571,6 +571,17 @@ class ExecutorRunner:
                     log.info("task %s: session %s is gone (%s); rolling over",
                              msg.task_id, session_ref, exc)
                     session_ref, session_gen = self._roll_session(msg, per_wf)
+                    # Persist the rolled ref: the row/brief still point at the
+                    # dead one, and without this every redelivery re-picks it,
+                    # re-rolls, and the task livelocks (claudio#256).
+                    self._emit("task.session_rolled", msg,
+                               session_ref=session_ref,
+                               extra={"session_gen": session_gen})
+                    # The heartbeat was started on the dead ref and would keep
+                    # reporting "no session progress" forever, so the watchdog
+                    # orphan-requeues the task mid-work on every cycle.
+                    self._stop_heartbeat(hb)
+                    hb = self._start_heartbeat(msg, session_ref)
                     cold_start = 1
                     resp = self._chat(msg, build_prompt(brief), session_ref,
                                       session_gen, worktree, cold_start=1)
@@ -603,7 +614,12 @@ class ExecutorRunner:
                 self._emit("task.question", msg, session_ref=session_ref,
                            extra={"question": question, "options": options,
                                   "idempotency_key":
-                                      f"q:{msg.task_id}:{msg.attempt}"})
+                                      f"q:{msg.task_id}:{msg.attempt}",
+                                  # the removal below unbinds (destroys) the
+                                  # session's workspace: tell the consumer so
+                                  # it drops the now-dead ref instead of
+                                  # resuming into a 409 (claudio#256)
+                                  "workspace_removed": not per_wf})
                 self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
                 if not per_wf:
                     self.wt.remove(brief.repo, msg.task_id, msg.attempt)
@@ -773,6 +789,7 @@ class ExecutorRunner:
             "task.started": contracts.TaskStarted,
             "task.heartbeat": contracts.TaskHeartbeat,
             "task.question": contracts.TaskQuestion,
+            "task.session_rolled": contracts.TaskSessionRolled,
             "task.result": contracts.TaskResult,
         }[mtype]
         fields: dict[str, Any] = {
