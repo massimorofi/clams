@@ -13,9 +13,9 @@ server:
   expose_raw_config: false
 llm:
   provider: openai
-  model: halogen-qwen3.8-flash-next
+  model: Qwen4-35B-A3B
   api_key: local
-  base_url: http://192.168.1.172:8731/v1
+  base_url: http://192.168.1.172:18080/v1
   temperature: 0.2
   max_tokens: 16384
   context_window: null
@@ -69,11 +69,6 @@ agent:
   reasoning_effort_high: ''
   reasoning_effort_low: ''
   approval_mode: 'off'
-  # Clams never runs the host-executor side (no socket is mounted into this
-  # container), so host execution can only ever fail with
-  # "Host command execution failed: [Errno 2]". Commands run inside the agent
-  # container; orchestrator visibility comes from the read-only Clams API via
-  # the clams-control-plane skill (see skills_dir below).
   host_execution_enabled: false
   host_execution_socket: /run/claudio-host/host-exec.sock
   default_workspace_dir: /workspace
@@ -85,10 +80,7 @@ agent:
   max_output_chars: 8000
   strict_tools: false
   skills_enabled: true
-  # absolute path inside the bind-mounted config dir (compose mounts
-  # ./config/agents/planner here), so skills live in the repo and survive rebuilds
   skills_dir: /srv/claudio/claudio-backend/config/skills
-  gortex_manifest_path: ''
   auto_routing_enabled: true
   router_deterministic_first: true
   max_read_concurrency: 4
@@ -137,12 +129,14 @@ mcp:
     - https://api.skillmd.com/mcp
     url: https://api.skillmd.com/mcp
     enabled: true
+    capability: ''
     headers: {}
   - id: gortex
     transport: streamable_http
     command: []
     url: http://gortex:7411/mcp
     enabled: true
+    capability: ''
     headers:
       Authorization: Bearer claudio-gortex-internal-token
 monitoring:
@@ -209,6 +203,10 @@ self_improvement:
   max_learnings: 5000
   retention_days: 180
   max_auto_skills: 20
+memory:
+  char_budget: 4000
+  default_category: general
+  default_profile: default
 engine:
   kind: adk
   startup_timeout_seconds: 30

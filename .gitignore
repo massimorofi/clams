@@ -17,6 +17,9 @@ work/
 *.db-wal
 *.db-shm
 .DS_Store
+#Configurations
+config/agents/executor/config.yaml
+config/agents/planner/config.yaml
 
 # scratch / one-off artifacts
 issue5_body.md
