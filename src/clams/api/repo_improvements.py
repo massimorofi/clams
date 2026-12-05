@@ -18,7 +18,7 @@ from ..db.repo_improvements import (  # noqa: F401  (re-export surface)
     STATUS_REFUSED, TABLE, as_dict, counts_by_status, delete_by_status,
     delete_proposals, ensure_schema, get_proposal, insert_proposal,
     list_by_status, list_proposals, mark_accepted, mark_filed, now_s,
-    set_decision,
+    set_decision, set_lineage,
 )
 
 __all__ = [
@@ -26,5 +26,5 @@ __all__ = [
     "STATUS_REFUSED", "TABLE", "as_dict", "counts_by_status",
     "delete_by_status", "delete_proposals", "ensure_schema", "get_proposal",
     "insert_proposal", "list_by_status", "list_proposals", "mark_accepted",
-    "mark_filed", "now_s", "set_decision",
+    "mark_filed", "now_s", "set_decision", "set_lineage",
 ]
