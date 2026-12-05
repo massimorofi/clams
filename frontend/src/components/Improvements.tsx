@@ -378,7 +378,7 @@ export function ImprovementsView({
       <Card className="p-4">
         <InfoPanel
           title="Self-improvement"
-          description="Proposals from the postmortem loop and learnings synced from the Claudio agents. Select any of them: Accept files a GitHub issue (proposals in their target, learnings in the chosen project); Refuse deletes a proposal or dismisses a learning. Analyze runs one incremental compaction pass over the queue, consolidating duplicates and related improvements."
+          description="Proposals from the postmortem loop and learnings synced from the Claudio agents. Select any of them: Accept files a GitHub issue (proposals in their target, learnings in the chosen project); Refuse deletes a proposal or dismisses a learning. Analyze runs the consolidation passes over the queue: duplicates and related rows fold into successors, then the planner agent groups proposals that describe one change in different words. Absorbed rows leave the pending list; their merge lineage stays auditable."
         />
         <div className="flex flex-wrap items-center justify-between gap-3 pr-10">
           <div>
@@ -435,7 +435,7 @@ export function ImprovementsView({
             <button
               onClick={() => void analyze()}
               disabled={analyzing}
-              title="Run one incremental analysis pass: consolidate duplicates and related improvements in the queue"
+              title="Run the analysis passes: deterministic compaction of duplicates/related rows, then planner-driven semantic consolidation of the survivors"
               className={`${btn} bg-violet-600 hover:bg-violet-700`}
             >
               {analyzing ? 'Analyzing…' : 'Analyze'}
@@ -455,6 +455,12 @@ export function ImprovementsView({
               since the last one): {analysis.merges} related row(s) merged,{' '}
               {analysis.duplicates} duplicate row(s) absorbed — the queue now
               holds {analysis.improvements.length} consolidated improvement(s).
+              {analysis.queue_compaction
+                ? ` Queue compaction: ${analysis.queue_compaction.compacted} group(s) folded into successors, ${analysis.queue_compaction.absorbed} row(s) absorbed.`
+                : ''}
+              {analysis.consolidation
+                ? ` Planner consolidation: ${analysis.consolidation.applied.length} semantic group(s) merged, ${analysis.consolidation.absorbed} proposal(s) absorbed.`
+                : ''}
             </p>
             <button
               onClick={() => setAnalysis(null)}

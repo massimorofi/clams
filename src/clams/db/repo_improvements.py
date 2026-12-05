@@ -136,12 +136,23 @@ def as_dict(row: Any) -> dict:
 def list_proposals(conn: sqlite3.Connection,
                    status: Optional[str] = None,
                    limit: Optional[int] = None) -> list[dict]:
-    """Proposals newest first; ``status=None`` means every status."""
+    """Proposals newest first; ``status=None`` means every status.
+
+    A status filter also hides the rows a compaction pass absorbed (their
+    ``superseded_by`` names the successor): an absorbed proposal is no
+    longer independently actionable, so it must not surface in the queue
+    listing — the successor carries the merged lineage instead. The
+    unfiltered (audit) view still lists every row; nothing is ever deleted.
+    """
     sql = f"SELECT * FROM {TABLE}"
     params: list[Any] = []
+    clauses: list[str] = []
     if status:
-        sql += " WHERE status=?"
+        clauses.append("status=?")
         params.append(status)
+        clauses.append("superseded_by=''")
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
     sql += " ORDER BY created_at DESC, id DESC"
     if limit:
         sql += " LIMIT ?"

@@ -104,6 +104,11 @@ def file_improvements(conn, payload: dict, issuer: str) -> dict[str, Any]:
     accepted = repo.list_by_status(conn, repo.STATUS_ACCEPTED)
     enqueued: list[int] = []
     for proposal in accepted:
+        if str(proposal.get("superseded_by") or "").strip():
+            # Absorbed by a compaction pass: the successor carries its
+            # lineage and files the merged issue; filing it too would open
+            # a duplicate of the same work.
+            continue
         target = proposal.get("target") or ""
         try:
             target_repo = resolve_repo(target, payload)

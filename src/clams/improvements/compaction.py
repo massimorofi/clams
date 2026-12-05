@@ -123,7 +123,7 @@ def _resolved_id(row: Any) -> str:
     return str(row.get("id") or "")
 
 
-def _in_scope(row: Any) -> bool:
+def in_scope(row: Any) -> bool:
     """Whether an improvement may be compacted: it must name a target and a
     title, must not be terminal (filed/refused) or already filed with an
     issue, and must not already carry a ``superseded_by`` reference -- rows
@@ -202,7 +202,7 @@ def _group(candidates: list[dict], duplicate_threshold: float,
     return out
 
 
-def _merge_detail(members: list[dict]) -> str:
+def merge_detail(members: list[dict]) -> str:
     """The successor's consolidated detail, mirroring the Go engine's
     ``mergeDetail``: the oldest member's body first, then every absorbed body
     not already covered by an exact normalized match, each kept under its
@@ -241,6 +241,26 @@ class Compaction:
     related: bool
 
 
+def apply_groups(conn: Any, store_obj: Any,
+                 groups: list[tuple[list[dict], bool]]
+                 ) -> tuple[list[Compaction], int, int]:
+    """Write the lineage of every group of two or more, in one operation.
+
+    The public application boundary shared by the deterministic pass
+    (:func:`compact_queue`) and the semantic pass
+    (:mod:`clams.improvements.consolidate`): joins the caller's transaction
+    when one is open (``drain_commands`` wraps planner work in one), and
+    otherwise wraps the writes in a single ``BEGIN IMMEDIATE`` so a failure
+    mid-pass rolls the whole compaction back and no partial linkage is ever
+    visible. Raises on failure — the caller decides whether a broken pass is
+    a recorded error or a propagated exception.
+    """
+    if conn.in_transaction:
+        return _compact(conn, store_obj, groups)
+    with immediate(conn):
+        return _compact(conn, store_obj, groups)
+
+
 @dataclass
 class CompactionResult:
     """What one :func:`compact_queue` pass scanned, skipped and compacted.
@@ -277,7 +297,7 @@ def _compact(conn: Any, store_obj: Any,
         store_obj.set_lineage(conn, successor_id, source_ids=source_ids)
         if related:
             store_obj.update_detail(conn, successor_id,
-                                    _merge_detail(members))
+                                    merge_detail(members))
         for member in absorbed:
             store_obj.set_lineage(conn, int(member["id"]),
                                   superseded_by=str(successor_id))
@@ -299,7 +319,7 @@ def compact_queue(conn: Any, *, store: Any = None,
                   ) -> CompactionResult:
     """Compact the improvements queue in one operation.
 
-    Groups every in-scope improvement (see :func:`_in_scope`), consolidates
+    Groups every in-scope improvement (see :func:`in_scope`), consolidates
     each group of two or more into its oldest member and writes the lineage --
     successor ``source_ids`` plus each absorbed improvement's
     ``superseded_by`` -- in a single transaction, so the merge is atomic and
@@ -316,20 +336,14 @@ def compact_queue(conn: Any, *, store: Any = None,
     try:
         store_obj.ensure_schema(conn)
         rows = store_obj.list_proposals(conn)
-        candidates = [row for row in rows if _in_scope(row)]
+        candidates = [row for row in rows if in_scope(row)]
         candidates.sort(key=lambda row: int(row.get("id") or 0))
         result.scanned = len(rows)
         result.skipped = len(rows) - len(candidates)
         if not candidates:
             return result
         groups = _group(candidates, duplicate_threshold, related_threshold)
-        if conn.in_transaction:
-            # The caller owns the transaction (drain_commands): join it.
-            compacted, duplicates, merges = _compact(conn, store_obj, groups)
-        else:
-            with immediate(conn):
-                compacted, duplicates, merges = _compact(conn, store_obj,
-                                                         groups)
+        compacted, duplicates, merges = apply_groups(conn, store_obj, groups)
     except Exception as exc:
         result.error = f"improvement compaction failed: {exc}"
         log.warning("improvement compaction failed: %s", exc)

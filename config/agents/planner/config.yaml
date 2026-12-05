@@ -13,13 +13,12 @@ server:
   expose_raw_config: false
 llm:
   provider: openai
-  model: Qwen4-35B-A3B
+  model: halogen-qwen3.8-flash-next
   api_key: local
-  base_url: http://192.168.1.172:18080/v1
+  base_url: http://192.168.1.172:8731/v1
   temperature: 0.2
   max_tokens: 16384
   context_window: 262144
-  reasoning_effort: 'xhigh'
   fallback_model: null
   timeout_seconds: 86400
   retry_attempts: 3

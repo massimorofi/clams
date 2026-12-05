@@ -34,15 +34,26 @@ Routes
     improvement ``pending``; an unknown id is 404 and an already-actioned
     one is 409.
 ``GET|POST /api/improvements/analyze``
-    The handler behind the Analysis button: one **incremental** compaction
-    pass over the collected queue (:mod:`clams.improvements.analysis`). Each
-    run selects only the improvements added or changed since the previous
-    successful analysis (per-improvement content hash), records the analyzed
-    hash for every item it processes and applies the consolidations
-    idempotently, so re-running over an unchanged backlog produces zero new
-    proposals and leaves the stored results untouched. Answers the compacted
-    list (``improvements``), this run's new ``proposals``, the analyzed
-    ``selected`` keys and the pass counters.
+    The handler behind the Analysis button: three passes over the collected
+    queue. (1) The **incremental** analysis
+    (:mod:`clams.improvements.analysis`) selects only the improvements added
+    or changed since the previous successful run (per-item content hash),
+    records the analyzed hash for every item it processes and applies its
+    consolidations idempotently, so re-running over an unchanged backlog
+    produces zero new proposals and leaves the stored results untouched.
+    (2) The deterministic compaction
+    (:func:`clams.improvements.compaction.compact_queue`) folds duplicate
+    and related *queued* rows into successors with auditable lineage
+    (``superseded_by``/``source_ids``), which is what makes the pending
+    listing itself compact. (3) The semantic consolidation
+    (:mod:`clams.improvements.consolidate`) asks the planner agent to group
+    proposals that describe one change in different words — rows lexical
+    similarity never links — and applies the grouping it returns through the
+    same lineage writes; only member ids are taken from the reply, and
+    anything it cannot honour becomes a warning. Answers the compacted list
+    (``improvements``), this run's new ``proposals``, the analyzed
+    ``selected`` keys, the pass counters, the ``queue_compaction`` and
+    ``consolidation`` stage reports, and a merged ``warnings`` list.
 
 Every applied decision appends a domain event to ``events`` exactly as the
 planner does for workflows, tasks and questions; that table is what the SSE
@@ -62,6 +73,8 @@ from ..db import repo_events, repo_learnings
 from ..db.conn import connect
 from ..improvements import actions
 from ..improvements import analysis as backlog_analysis
+from ..improvements.compaction import compact_queue
+from ..improvements.consolidate import consolidate_queue
 from . import repo_improvements as repo
 from .auth import check_auth
 
@@ -275,20 +288,44 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
     @app.api_route(ANALYZE_PATH, methods=["GET", "POST"])
     def analyze_improvements(request: Request,
                              writer: sqlite3.Connection = Depends(writer_dep)):
-        """The Analysis button: one incremental compaction pass over the queue.
+        """The Analysis button: the three consolidation passes over the queue.
 
-        GET and POST run the same pass (the button posts an empty body); any
-        other verb is a 405 from FastAPI. The pass is incremental: only
-        improvements added or changed since the previous successful analysis
-        are selected, their analyzed content hash is recorded, and the
-        consolidations are applied idempotently — an unchanged backlog yields
-        zero new proposals and leaves the stored results untouched.
+        GET and POST run the same passes (the button posts an empty body);
+        any other verb is a 405 from FastAPI. In order: (1) the incremental
+        analysis — only improvements added or changed since the previous
+        successful run are selected, their analyzed content hash is recorded,
+        and the consolidations are applied idempotently; (2) the
+        deterministic queue compaction — duplicate/related queued rows fold
+        into successors with auditable lineage; (3) the semantic
+        consolidation — the planner agent groups the survivors by meaning
+        and the validated grouping is applied through the same lineage
+        writes. An unchanged backlog yields zero new consolidations, and
+        every stage failure or dropped planner group is merged into the
+        ``warnings`` list — nothing is ever silent.
         """
         err = check_auth(request, settings.api_token)
         if err is not None:
             return err
         result = backlog_analysis.analyze_backlog(writer)
-        return result.as_response()
+        queue_result = compact_queue(writer)
+        semantic = consolidate_queue(writer, settings)
+        response = result.as_response()
+        response["queue_compaction"] = {
+            "compacted": len(queue_result.compacted),
+            "absorbed": queue_result.absorbed,
+            "duplicates": queue_result.duplicates,
+            "merges": queue_result.merges,
+            "error": queue_result.error,
+        }
+        response["consolidation"] = semantic.as_response()
+        warnings = list(response.get("warnings") or [])
+        if queue_result.error:
+            warnings.append(queue_result.error)
+        warnings.extend(semantic.warnings)
+        if semantic.error:
+            warnings.append(semantic.error)
+        response["warnings"] = warnings
+        return response
 
     @app.post("/api/improvements/actions")
     def action_improvement(request: Request, body: ActionBody,

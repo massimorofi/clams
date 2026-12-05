@@ -424,6 +424,36 @@ export interface ImprovementAnalysisRow {
  * counts rows absorbed by related-group merges, ``duplicates`` rows absorbed
  * by exact-duplicate groups, ``skipped`` rows unchanged since last pass.
  */
+/** One semantic (planner-driven) consolidation: the successor row that
+ *  stands in for ``absorbed_ids``, with the full merge lineage. */
+export interface ImprovementConsolidationGroup {
+  successor_id: number;
+  absorbed_ids: number[];
+  source_ids: string[];
+  title: string;
+}
+
+/** The semantic consolidation stage of the analyze pass: the planner agent
+ *  grouped the survivors of the deterministic compaction by meaning. */
+export interface ImprovementConsolidation {
+  scanned: number;
+  candidates: number;
+  absorbed: number;
+  applied: ImprovementConsolidationGroup[];
+  warnings: string[];
+  error: string;
+}
+
+/** The deterministic queue-compaction stage: duplicate/related queued rows
+ *  folded into successors with auditable lineage. */
+export interface ImprovementQueueCompaction {
+  compacted: number;
+  absorbed: number;
+  duplicates: number;
+  merges: number;
+  error: string;
+}
+
 export interface ImprovementAnalysis {
   improvements: ImprovementAnalysisRow[];
   proposals: ImprovementAnalysisRow[];
@@ -433,6 +463,10 @@ export interface ImprovementAnalysis {
   duplicates: number;
   merges: number;
   warnings: string[];
+  /** Queue-level stages (added with planner-driven consolidation); the
+   *  server-rendered page and older payloads may omit them. */
+  queue_compaction?: ImprovementQueueCompaction;
+  consolidation?: ImprovementConsolidation;
 }
 
 /** Actions an operator can take on a pending learning. ``dismiss`` closes

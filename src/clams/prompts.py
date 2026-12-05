@@ -191,6 +191,32 @@ completion summary.
 Otherwise, finish with a concise summary of the changes and checks actually
 run."""
 
+CONSOLIDATE_DEFAULT = """
+You are consolidating the Clams improvement queue. The proposals below were
+collected from workflow postmortems; several may ask for the same change in
+different words, or be parts of one coherent change.
+
+Group the proposals that ask for the same change, or that only make sense
+together, even when they share few words. Judge by meaning, not vocabulary.
+
+Rules:
+- Only group proposals that share the same target. Proposals for different
+  repositories are different work and must never be grouped.
+- Use only the ids from the list below. Never invent an id, and never put
+  an id in more than one group.
+- A group needs at least two distinct ids. Leave a proposal that stands
+  alone out of every group.
+- When in doubt, leave proposals ungrouped: merging unrelated work hides it.
+
+Reply with one JSON object and nothing else, in this exact shape:
+{{"groups": [{{"member_ids": [<id>, <id>], "why": "<one sentence>"}}]}}
+If nothing is related, reply {{"groups": []}}.
+
+Proposals:
+
+{proposals}
+"""
+
 PROMPTS: dict[str, PromptSpec] = {
     "plan": PromptSpec(
         name="plan",
@@ -237,6 +263,20 @@ PROMPTS: dict[str, PromptSpec] = {
                 "prior_failure_block": "", "writable": "src/**",
                 "forbidden_line": "", "run": "pytest -q", "max_turns": 40,
                 "answer_block": ""},
+    ),
+    "consolidate": PromptSpec(
+        name="consolidate",
+        label="Improvements — semantic consolidation",
+        description="Sent to the planner agent when the Analysis button runs: "
+                    "groups the in-scope improvement proposals by meaning, so "
+                    "related-but-differently-worded rows consolidate even "
+                    "though lexical similarity never links them. Only member "
+                    "ids are taken from the reply; the successor, the folded "
+                    "detail and the lineage stay deterministic.",
+        placeholders=("proposals",),
+        default=CONSOLIDATE_DEFAULT,
+        sample={"proposals": "id: 42\ntarget: clams\ntitle: sample title\n"
+                             "detail: sample detail"},
     ),
 }
 

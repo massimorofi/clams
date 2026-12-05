@@ -6,7 +6,10 @@ validated proposals persisted through the improvements repository) and
 workflow reaches a terminal state; :func:`compaction.compact_queue`, the
 compaction pass that consolidates duplicate/related queued improvements into
 one successor and writes the merge lineage (``source_ids``/``superseded_by``)
-atomically; :func:`actions.apply_action`, the action flow that turns one
+atomically, and :func:`consolidate_queue`, the semantic pass behind the same
+Analysis button: the planner agent groups proposals that describe one change
+in different words and the validated grouping is applied through the same
+lineage writes; :func:`actions.apply_action`, the action flow that turns one
 pending improvement into a skill or a GitHub issue in the Claudio or Clams
 project and marks it done; and
 :func:`analyze_backlog` (the :mod:`clams.improvements.analysis` module), the
@@ -47,7 +50,13 @@ from .compaction import (
     RELATED_THRESHOLD,
     Compaction,
     CompactionResult,
+    apply_groups,
     compact_queue,
+)
+from .consolidate import (
+    AppliedGroup,
+    ConsolidationResult,
+    consolidate_queue,
 )
 
 __all__ = [
@@ -79,5 +88,9 @@ __all__ = [
     "RELATED_THRESHOLD",
     "Compaction",
     "CompactionResult",
+    "apply_groups",
     "compact_queue",
+    "AppliedGroup",
+    "ConsolidationResult",
+    "consolidate_queue",
 ]
