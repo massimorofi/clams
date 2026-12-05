@@ -15,6 +15,8 @@
   header input { margin-left: auto; padding: 6px 8px; border-radius: 6px;
                  border: 1px solid #3a4356; background: #1b2333;
                  color: inherit; }
+  header button.analysis { background: #1b2333; border-color: #7c3aed;
+                           color: #c4b5fd; }
   main { max-width: 900px; margin: 24px auto; padding: 0 16px; }
   .error { background: #fde8e8; color: #9b1c1c; border: 1px solid #f5b5b5;
            padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; }
@@ -35,6 +37,8 @@
                        color: #145c2e; }
   .badge.status-pending { background: #fdf3d7; border-color: #e8cf86;
                           color: #7a5b04; }
+  .badge.merged { background: #ede9fe; border-color: #b7a5f4;
+                  color: #4c1d95; }
   .improvement-actions { display: flex; align-items: center; gap: 8px;
                          flex-shrink: 0; }
   form.action-form { display: flex; align-items: center; gap: 8px; }
@@ -53,6 +57,8 @@
 <header>
   <h1>Clams Improvements</h1>
   <span class="count">{{COUNT}} learning(s)</span>
+  <button id="analysis-button" type="button" class="analysis"
+          title="Run the analysis engine and show the compacted improvements">Analysis</button>
   <input id="api-token" type="password" placeholder="API token"
          autocomplete="off">
 </header>
@@ -66,6 +72,7 @@
 (function () {
   var params = new URLSearchParams(window.location.search);
   var tokenInput = document.getElementById('api-token');
+  var list = document.getElementById('improvements');
   function token() {
     return params.get('token') || (tokenInput && tokenInput.value.trim()) ||
            localStorage.getItem('clams_api_token') || '';
@@ -89,7 +96,7 @@
       actions.innerHTML = '<span class="done-state" data-done>Done</span>';
     }
   }
-  document.querySelectorAll('form[data-improvement-form]').forEach(function (form) {
+  function bindForm(form) {
     var chosen = null;
     form.querySelectorAll('button[name="action"]').forEach(function (btn) {
       btn.addEventListener('click', function () { chosen = btn; });
@@ -121,7 +128,112 @@
         form.submit();
       });
     });
+  }
+  document.querySelectorAll('form[data-improvement-form]').forEach(function (form) {
+    bindForm(form);
   });
+
+  function escapeHtml(value) {
+    var div = document.createElement('div');
+    div.textContent = value === null || value === undefined ? '' : String(value);
+    return div.innerHTML;
+  }
+  function actionFormHtml(id) {
+    var target = '/improvements/ui/action';
+    if (token()) { target += '?token=' + encodeURIComponent(token()); }
+    var options = ['Claudio', 'Clams'].map(function (project) {
+      return '<option value="' + project + '">' + project + '</option>';
+    }).join('');
+    return '<form method="post" action="' + target + '" class="action-form" ' +
+      'data-improvement-form>' +
+      '<input type="hidden" name="id" value="' + escapeHtml(id) + '">' +
+      '<select name="project" aria-label="Project for improvement ' +
+      escapeHtml(id) + '">' + options + '</select>' +
+      '<button type="submit" name="action" value="create_skill" ' +
+      'class="create-skill">Create skill</button>' +
+      '<button type="submit" name="action" value="create_issue" ' +
+      'class="create-issue">Create issue</button>' +
+      '</form>';
+  }
+  function renderAnalyzed(items) {
+    if (!list) { return; }
+    list.innerHTML = '';
+    if (!items.length) {
+      var empty = document.createElement('li');
+      empty.className = 'empty';
+      empty.textContent = 'The analysis found no improvements to show.';
+      list.appendChild(empty);
+    }
+    items.forEach(function (imp) {
+      var li = document.createElement('li');
+      li.className = 'improvement';
+      li.setAttribute('data-id', imp.id || '');
+      li.setAttribute('data-status', 'pending');
+      var body = document.createElement('div');
+      body.className = 'improvement-body';
+      var text = document.createElement('span');
+      text.className = 'improvement-text';
+      text.textContent = imp.title || '';
+      var meta = document.createElement('span');
+      meta.className = 'meta';
+      var lineage = imp.source_ids || [];
+      meta.innerHTML = '<span class="badge source">' +
+        escapeHtml(imp.source || 'analysis') + '</span>' +
+        '<span class="badge status status-pending">pending</span>' +
+        (lineage.length > 1 ? '<span class="badge merged">merged from ' +
+          lineage.length + '</span>' : '');
+      body.appendChild(text);
+      body.appendChild(meta);
+      var actions = document.createElement('div');
+      actions.className = 'improvement-actions';
+      actions.innerHTML = actionFormHtml(imp.id || 0);
+      li.appendChild(body);
+      li.appendChild(actions);
+      list.appendChild(li);
+      bindForm(li.querySelector('form[data-improvement-form]'));
+    });
+    var count = document.querySelector('header .count');
+    if (count) {
+      count.textContent = items.length + ' consolidated improvement(s)';
+    }
+  }
+  function showAnalysisError(message) {
+    var main = document.querySelector('main');
+    var note = main ? main.querySelector('.error') : null;
+    if (!note && main) {
+      note = document.createElement('div');
+      note.className = 'error';
+      main.insertBefore(note, main.firstChild);
+    }
+    if (note) { note.textContent = message; }
+  }
+  var analysisButton = document.getElementById('analysis-button');
+  if (analysisButton) {
+    analysisButton.addEventListener('click', function () {
+      analysisButton.disabled = true;
+      fetch('/api/improvements/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json',
+                   'Authorization': 'Bearer ' + token() },
+        body: '{}'
+      }).then(function (r) {
+        return r.json().then(
+          function (body) { return { ok: r.ok, body: body }; },
+          function () { return { ok: r.ok, body: {} }; });
+      }).then(function (res) {
+        if (!res.ok) {
+          throw new Error((res.body && (res.body.error || res.body.detail)) ||
+                          'analysis failed');
+        }
+        renderAnalyzed(res.body.improvements || []);
+      }).catch(function (err) {
+        showAnalysisError('Analysis failed: ' +
+                          (err && err.message ? err.message : err));
+      }).then(function () {
+        analysisButton.disabled = false;
+      });
+    });
+  }
 })();
 </script>
 </body>
