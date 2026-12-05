@@ -33,6 +33,16 @@ Routes
     and needs no ``project``. A failed creation answers 502 and leaves the
     improvement ``pending``; an unknown id is 404 and an already-actioned
     one is 409.
+``GET|POST /api/improvements/analyze``
+    The handler behind the Analysis button: one **incremental** compaction
+    pass over the collected queue (:mod:`clams.improvements.analysis`). Each
+    run selects only the improvements added or changed since the previous
+    successful analysis (per-improvement content hash), records the analyzed
+    hash for every item it processes and applies the consolidations
+    idempotently, so re-running over an unchanged backlog produces zero new
+    proposals and leaves the stored results untouched. Answers the compacted
+    list (``improvements``), this run's new ``proposals``, the analyzed
+    ``selected`` keys and the pass counters.
 
 Every applied decision appends a domain event to ``events`` exactly as the
 planner does for workflows, tasks and questions; that table is what the SSE
@@ -51,6 +61,7 @@ from pydantic import BaseModel, Field
 from ..db import repo_events, repo_learnings
 from ..db.conn import connect
 from ..improvements import actions
+from ..improvements import analysis as backlog_analysis
 from . import repo_improvements as repo
 from .auth import check_auth
 
@@ -60,6 +71,11 @@ log = logging.getLogger("clams.api.improvements")
 ALL_STATUSES = ("all", "*")
 DECISIONS = ("accept", "refuse")
 EVENT_SCOPE = "improvement"
+
+#: The Analysis button's route: one incremental compaction pass over the
+#: collected queue (the wire shape mirrors the improvements UI's expectations:
+#: ``improvements`` is the compacted list, ``source_ids`` the merge lineage).
+ANALYZE_PATH = "/api/improvements/analyze"
 
 
 class DecisionBody(BaseModel):
@@ -256,6 +272,24 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
                 "filed": filed,
                 "event_id": event_id}
 
+    @app.api_route(ANALYZE_PATH, methods=["GET", "POST"])
+    def analyze_improvements(request: Request,
+                             writer: sqlite3.Connection = Depends(writer_dep)):
+        """The Analysis button: one incremental compaction pass over the queue.
+
+        GET and POST run the same pass (the button posts an empty body); any
+        other verb is a 405 from FastAPI. The pass is incremental: only
+        improvements added or changed since the previous successful analysis
+        are selected, their analyzed content hash is recorded, and the
+        consolidations are applied idempotently — an unchanged backlog yields
+        zero new proposals and leaves the stored results untouched.
+        """
+        err = check_auth(request, settings.api_token)
+        if err is not None:
+            return err
+        result = backlog_analysis.analyze_backlog(writer)
+        return result.as_response()
+
     @app.post("/api/improvements/actions")
     def action_improvement(request: Request, body: ActionBody,
                            writer: sqlite3.Connection = Depends(writer_dep)):
@@ -271,12 +305,13 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
 
 
 def _ensure_queue(settings) -> None:
-    """Create the queue table on boot so reads never hit a missing table."""
+    """Create the queue tables on boot so reads never hit a missing table."""
     try:
         conn = connect(settings.db_path, check_same_thread=False)
         try:
             repo.ensure_schema(conn)
             repo_learnings.ensure_schema(conn)
+            backlog_analysis.ensure_schema(conn)
         finally:
             conn.close()
     except Exception as exc:  # a broken DB must not stop the API from booting
