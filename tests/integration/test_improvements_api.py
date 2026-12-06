@@ -213,3 +213,47 @@ def test_decision_appends_a_domain_event(client):
     assert str(ids[0]) in event["ref"]
     assert "accept" in event["message"]
     assert r["event_id"] == event["event_id"]
+
+
+# ------------------------------------------------------- posted-records mode
+def test_analyze_posted_records_compacts_without_touching_store(client):
+    """``{"improvements": [...]}`` wins over the stored queue: the posted
+    records are grouped and returned, the store is neither read nor written."""
+    c, conn = client
+    ids = _seed(conn, ("o/r", "prompt", "Tighten briefs"))
+
+    r = c.post("/api/improvements/analyze", json={"improvements": [
+        {"id": "9001", "target": "clams", "kind": "enhancement",
+         "title": "Add a health endpoint to the planner API",
+         "detail": "The planner API has no health endpoint, so nothing can "
+                   "probe it."},
+        {"id": "9002", "target": "clams", "kind": "enhancement",
+         "title": "Expose a health endpoint on the planner API",
+         "detail": "Add a health endpoint to the planner API so the "
+                   "orchestrator can probe the planner."},
+    ]}).json()
+
+    assert r["scanned"] == 2 and r["merges"] == 1
+    assert len(r["improvements"]) == 1
+    assert r["improvements"][0]["source_ids"] == ["9001", "9002"]
+    # the stored queue is untouched: same rows, nothing absorbed
+    body = c.get("/api/improvements").json()
+    assert {row["id"] for row in body} == set(ids)
+    assert all(not row.get("superseded_by") for row in body)
+
+
+def test_analyze_malformed_json_body_is_400(client):
+    c, _ = client
+    r = c.post("/api/improvements/analyze", content="{not json",
+               headers={"content-type": "application/json"})
+    assert r.status_code == 400
+    assert "invalid JSON body" in r.json()["error"]
+
+
+def test_analyze_empty_improvements_list_is_not_a_store_scan(client):
+    """``{"improvements": []}`` is an explicit empty posted set, not 'no
+    body': the answer is an empty compaction, not the stored queue."""
+    c, conn = client
+    _seed(conn, ("o/r", "prompt", "Tighten briefs"))
+    r = c.post("/api/improvements/analyze", json={"improvements": []}).json()
+    assert r["improvements"] == [] and r["scanned"] == 0

@@ -3,8 +3,9 @@
 The analyzer keeps raising one proposal per workflow, so the queue fills with
 improvements that ask for the same change in different words. :func:`compact_queue`
 is the compaction pass: it groups the queued improvements that are duplicates or
-closely related (the same similarity semantics as the Go analysis engine in
-``internal/improvementanalysis``), consolidates each group into one successor
+closely related (normalized-text dedupe, similarity as the better of token-set
+overlap and the Levenshtein edit ratio, thresholds 0.90/0.55), consolidates each
+group into one successor
 and writes the lineage of that merge into the queue itself:
 
 * the successor is the group's oldest member, kept in place -- its
@@ -15,7 +16,7 @@ and writes the lineage of that merge into the queue itself:
   opened;
 * a related (not duplicate) group also folds the absorbed bodies into the
   successor's detail, each under its ``Merged from <id> (<title>):`` lineage
-  marker (the Go engine's ``mergeDetail`` shape).
+  marker.
 
 The whole pass runs as **one operation**: when the caller has no transaction
 open, the lineage writes are wrapped in a single ``BEGIN IMMEDIATE`` so a
@@ -33,7 +34,6 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from difflib import SequenceMatcher
 from typing import Any, Optional
 
 from ..db.conn import immediate
@@ -54,7 +54,7 @@ RELATED_THRESHOLD = 0.55
 _TERMINAL_STATUSES = ("filed", "refused")
 
 # Connectives that carry no signal when deciding whether two improvements ask
-# for the same change; dropped before comparison (mirrors the Go engine).
+# for the same change; dropped before comparison (the reference engine's list).
 _STOP_WORDS = frozenset("""
     a about an and are as at be because but by can could did do does for from
     had has have how if in into is it its may must not of on or our should so
@@ -86,18 +86,73 @@ def _jaccard(a: list[str], b: list[str]) -> float:
     return intersection / union if union else 0.0
 
 
+def levenshtein(a: str, b: str) -> int:
+    """Edit distance with unit costs over code points, computed with the
+    two-row Wagner-Fischer DP (reference engine's ``levenshtein``)."""
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(min(previous[j] + 1,            # deletion
+                               current[j - 1] + 1,        # insertion
+                               previous[j - 1] + (ca != cb)))  # substitution
+        previous = current
+    return previous[len(b)]
+
+
+def levenshtein_ratio(a: str, b: str) -> float:
+    """1 - distance / max(len) over the two strings, in [0, 1] (mirrors the
+    reference engine's ``levenshteinRatio``). The thresholds were tuned
+    against this metric, not against difflib's SequenceMatcher ratio — the
+    two disagree on borderline pairs, so parity with the reference means
+    using this one."""
+    if not a and not b:
+        return 1.0
+    longest = max(len(a), len(b))
+    return 1.0 - levenshtein(a, b) / longest if longest else 1.0
+
+
 def similarity(a: Any, b: Any) -> float:
     """How much two texts ask for, in [0, 1]: the better of token-set overlap
     (robust to reordering and extra prose) and an edit-distance ratio (robust
-    to typos and short paraphrases). Mirrors the Go engine's ``Similarity``."""
+    to typos and short paraphrases). Mirrors the reference engine's ``Similarity``."""
     na, nb = normalize_text(a), normalize_text(b)
     if not na or not nb:
         return 0.0
     if na == nb:
         return 1.0
     score = _jaccard(_tokens(na), _tokens(nb))
-    ratio = SequenceMatcher(None, na, nb).ratio()
+    ratio = levenshtein_ratio(na, nb)
     return max(score, ratio)
+
+
+def apply_thresholds(duplicate_threshold: Optional[float],
+                     related_threshold: Optional[float]) -> tuple[float, float]:
+    """Clamp non-positive thresholds back to the module defaults (Go:
+    ``Options.apply``) — a zero threshold would link everything, which is
+    never what the caller meant."""
+    if not duplicate_threshold or duplicate_threshold <= 0:
+        duplicate_threshold = DUPLICATE_THRESHOLD
+    if not related_threshold or related_threshold <= 0:
+        related_threshold = RELATED_THRESHOLD
+    return float(duplicate_threshold), float(related_threshold)
+
+
+def validate_thresholds(duplicate_threshold: float,
+                        related_threshold: float) -> str:
+    """Return "" or the error for a threshold pair (Go: ``Options.validate``):
+    a related threshold above the duplicate threshold makes the bands
+    contradictory — every related pair would classify as a duplicate."""
+    if related_threshold > duplicate_threshold:
+        return (f"related threshold {related_threshold:.2f} must not exceed "
+                f"duplicate threshold {duplicate_threshold:.2f}")
+    return ""
 
 
 def _field(row: Any, key: str) -> str:
@@ -158,7 +213,7 @@ class _UnionFind:
 def _group(candidates: list[dict], duplicate_threshold: float,
            related_threshold: float) -> list[tuple[list[dict], bool]]:
     """Partition ``candidates`` (oldest first) into ``(members, related)``
-    groups, mirroring the Go engine's ``group``: rows sharing a dedupe key
+    groups, reference engine's ``group``: rows sharing a dedupe key
     (target + normalized title) are one pure-duplicate group; otherwise rows
     scoring at least ``duplicate_threshold`` are duplicates and rows scoring
     at least ``related_threshold`` are a related merge. A group is *related*
@@ -203,7 +258,7 @@ def _group(candidates: list[dict], duplicate_threshold: float,
 
 
 def merge_detail(members: list[dict]) -> str:
-    """The successor's consolidated detail, mirroring the Go engine's
+    """The successor's consolidated detail, reference engine's
     ``mergeDetail``: the oldest member's body first, then every absorbed body
     not already covered by an exact normalized match, each kept under its
     ``Merged from <id> (<title>):`` lineage marker so the merge stays
@@ -332,6 +387,13 @@ def compact_queue(conn: Any, *, store: Any = None,
     result = CompactionResult()
     if store_obj is None:
         result.error = "improvements repository is not available"
+        return result
+    duplicate_threshold, related_threshold = apply_thresholds(
+        duplicate_threshold, related_threshold)
+    threshold_error = validate_thresholds(duplicate_threshold,
+                                          related_threshold)
+    if threshold_error:
+        result.error = threshold_error
         return result
     try:
         store_obj.ensure_schema(conn)

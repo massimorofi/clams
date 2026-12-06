@@ -62,7 +62,42 @@ is a `422` and touches nothing. Every applied decision appends an `improvement`
 domain event to `events`, which is what the SSE stream tails — so the UI refreshes
 without polling.
 
-## 5. Accept files a GitHub backlog issue; refuse deletes
+## 5. Consolidation: the Analysis button
+
+The queue fills with the same idea worded differently, so the **Analysis**
+button (`POST /api/improvements/analyze`, Bearer-gated like the rest of the
+API) runs three consolidation passes over the queue, in order:
+
+1. **Incremental analysis** (`src/clams/improvements/analysis.py`): only
+   improvements added or changed since the previous successful run are
+   selected (one content hash per row), grouped and consolidated into the
+   analysis results table — the queue itself is never mutated here.
+2. **Deterministic compaction** (`src/clams/improvements/compaction.py`):
+   same-target rows whose normalized titles match collapse as duplicates;
+   rows scoring at or above 0.90 similarity collapse, at or above 0.55
+   merge with their bodies folded together (similarity is the better of
+   token-set overlap and the Levenshtein edit ratio). The successor is the
+   group's oldest row; absorbed rows are never deleted — they get
+   `superseded_by` and the successor records `source_ids`, so every merge
+   stays auditable and reversible before an issue is opened.
+3. **Semantic consolidation** (`src/clams/improvements/consolidate.py`):
+   the planner agent reads the whole surviving queue and proposes groups by
+   meaning, not wording; every returned group is validated (known ids, ≥2
+   members, one target, no id claimed twice) and applied through the same
+   lineage writes. A dead or unreachable model degrades this pass to a
+   no-op with a warning — the deterministic passes never depend on the
+   model.
+
+The response carries each pass's counters plus a merged `warnings` list;
+stage failures are recorded, never silent. A POST whose JSON body carries
+an `improvements` array instead compacts the *posted* records without
+touching the store (malformed JSON is a `400`).
+
+Absorbed rows leave the pending listing (a status filter hides rows that
+carry `superseded_by`), and the filing command skips them, so a folded-in
+proposal can never be filed twice.
+
+## 6. Accept files a GitHub backlog issue; refuse deletes
 
 The `file_improvements` command (`src/clams/planner/improvements_command.py`) is
 the only place that acts on decisions:
@@ -105,7 +140,7 @@ environment:
 The analysis needs a Claudio endpoint to ask, i.e. `claudio_planner_url` (and
 `claudio_planner_token`) must be configured; without one the analysis is skipped
 with a log line and the queue stays empty. Filing issues additionally needs the
-GitHub credentials described in [GitHub setup](../doc/github.md).
+GitHub credentials described in [GitHub setup](github.md).
 
 ## Troubleshooting
 
@@ -121,10 +156,11 @@ GitHub credentials described in [GitHub setup](../doc/github.md).
 | Concern | File |
 | --- | --- |
 | analysis + validation | `src/clams/improvements/analyzer.py` |
+| consolidation passes | `src/clams/improvements/analysis.py`, `src/clams/improvements/compaction.py`, `src/clams/improvements/consolidate.py` |
 | terminal-state hook | `src/clams/planner/review.py` |
 | queue HTTP surface | `src/clams/api/improvements_api.py`, `src/clams/api/repo_improvements.py` |
 | filing command | `src/clams/planner/improvements_command.py` |
 | planner-side queue | `src/clams/db/repo_improvements.py` |
 | issue delivery | `src/clams/outbox.py` (`gh_issue`) |
 | review UI | `frontend/src/components/Improvements.tsx` |
-| tests | `tests/unit/test_improvements_analyzer.py`, `tests/unit/test_improvements_command.py`, `tests/integration/test_improvements_api.py`, `tests/integration/test_improvements_e2e.py` |
+| tests | `tests/unit/test_improvements_analyzer.py`, `tests/unit/test_improvements_command.py`, `tests/unit/test_improvement_compaction.py`, `tests/unit/test_improvement_consolidation.py`, `tests/integration/test_improvements_api.py`, `tests/integration/test_improvements_e2e.py` |

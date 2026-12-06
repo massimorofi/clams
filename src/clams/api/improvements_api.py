@@ -61,11 +61,13 @@ stream tails, so the UI refreshes without polling.
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -286,8 +288,8 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
                 "event_id": event_id}
 
     @app.api_route(ANALYZE_PATH, methods=["GET", "POST"])
-    def analyze_improvements(request: Request,
-                             writer: sqlite3.Connection = Depends(writer_dep)):
+    async def analyze_improvements(request: Request,
+                                   writer: sqlite3.Connection = Depends(writer_dep)):
         """The Analysis button: the three consolidation passes over the queue.
 
         GET and POST run the same passes (the button posts an empty body);
@@ -302,10 +304,31 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
         writes. An unchanged backlog yields zero new consolidations, and
         every stage failure or dropped planner group is merged into the
         ``warnings`` list — nothing is ever silent.
+
+        A POST carrying a JSON body with an ``improvements`` array instead
+        compacts the POSTED records (they win over the stored queue) and
+        answers the consolidated list plus counters without touching the
+        store — the reference engine's posted-records mode. A malformed JSON
+        body is a 400. The blocking store passes run in a worker thread so
+        the planner round-trips never stall the event loop.
         """
         err = check_auth(request, settings.api_token)
         if err is not None:
             return err
+        try:
+            posted = await _posted_records(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if posted is not None:
+            # the grouping is O(n^2) pairwise similarity on caller-supplied
+            # records: keep it off the event loop, same as the store passes
+            return await run_in_threadpool(
+                backlog_analysis.compact_records, posted)
+        return await run_in_threadpool(_store_passes, writer, settings)
+
+    def _store_passes(writer: sqlite3.Connection, settings) -> dict:
+        """The three store passes behind the endpoint (runs in a worker
+        thread; the LLM round-trips block)."""
         result = backlog_analysis.analyze_backlog(writer)
         queue_result = compact_queue(writer)
         semantic = consolidate_queue(writer, settings)
@@ -327,6 +350,7 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
         response["warnings"] = warnings
         return response
 
+
     @app.post("/api/improvements/actions")
     def action_improvement(request: Request, body: ActionBody,
                            writer: sqlite3.Connection = Depends(writer_dep)):
@@ -339,6 +363,26 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
         except actions.ActionError as exc:
             log.info("improvement action rejected: %s", exc)
             return JSONResponse({"error": str(exc)}, status_code=exc.status)
+
+
+async def _posted_records(request: Request) -> Optional[List[Any]]:
+    """Decode the optional ``{"improvements": [...]}`` body of the analyze
+    endpoint. Returns the posted list when the body carries one (posted
+    records win over the stored queue), ``None`` when it does not — empty
+    body, non-object JSON, or no ``improvements`` array — which means "run
+    the passes over the store". Raises ``ValueError`` on malformed JSON; the
+    endpoint answers 400 (the reference engine's contract)."""
+    raw = await request.body()
+    if not raw.strip():
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid JSON body: {exc}") from exc
+    if isinstance(payload, dict) and isinstance(payload.get("improvements"),
+                                                 list):
+        return payload["improvements"]
+    return None
 
 
 def _ensure_queue(settings) -> None:

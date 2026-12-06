@@ -13,10 +13,11 @@ a compacted list:
   larger improvement whose lineage names every improvement folded into it;
 * unrelated improvements pass through unchanged.
 
-Grouping mirrors the ``internal/improvementanalysis`` engine: normalized
-text (case-folded, split on non-alphanumerics, stop words dropped), the
-better of token-set overlap and a sequence ratio, union-find so transitive
-links still become one group, and grouping never crosses targets.
+Grouping shares its primitives with :mod:`clams.improvements.compaction`:
+normalized text (case-folded, split on non-alphanumerics, stop words
+dropped), the better of token-set overlap and the Levenshtein edit ratio,
+union-find so transitive links still become one group, and grouping never
+crosses targets.
 
 Incremental by design. Every collected improvement carries a **content hash**
 (sha256 over its normalized target/title/detail) persisted in
@@ -44,24 +45,24 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 from dataclasses import dataclass, field
-from difflib import SequenceMatcher
 from typing import Any, Iterable, Optional
 
 from ..db import repo_improvements
+from .compaction import (apply_thresholds, normalize_text, similarity,
+                         validate_thresholds)
 
 log = logging.getLogger("clams.improvements.analysis")
 
 #: Recorded as ``source`` on a consolidated entry when the canonical member
-#: does not name its own origin (mirrors the Go engine's Source constant).
+#: does not name its own origin (reference engine's Source constant).
 SOURCE = "improvement-analysis"
 
 #: Queue statuses out of the compaction scope: a filed proposal already has
 #: its issue and a refused one was rejected on purpose.
 TERMINAL_STATUSES = ("filed", "refused")
 
-#: Text-similarity cut-offs, mirroring the Go engine's defaults: at or above
+#: Text-similarity cut-offs, reference engine's defaults: at or above
 #: the duplicate threshold two improvements are one proposal worded
 #: differently; at or above the related threshold they are the same work and
 #: merge into one larger improvement.
@@ -99,56 +100,13 @@ CREATE TABLE IF NOT EXISTS {RESULTS_TABLE} (
 )
 """
 
-#: Connectives that carry no signal when deciding whether two improvements
-#: ask for the same change; dropped before comparison (the Go engine's list).
-_STOP_WORDS = frozenset({
-    "a", "about", "an", "and", "are", "as", "at", "be", "because", "but",
-    "by", "can", "could", "did", "do", "does", "for", "from", "had", "has",
-    "have", "how", "if", "in", "into", "is", "it", "its", "may", "must",
-    "not", "of", "on", "or", "our", "should", "so", "than", "that", "the",
-    "their", "them", "then", "this", "to", "too", "was", "we", "were", "when",
-    "where", "which", "who", "why", "will", "with", "would",
-})
-
-_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
-
-
 # --------------------------------------------------------------- text utils
-def normalize_text(text: Any) -> str:
-    """Case-folded, stop-word-free, single-spaced comparable form of *text*."""
-    tokens = [t for t in _TOKEN_RE.findall(str(text or "").casefold())
-              if t not in _STOP_WORDS]
-    return " ".join(tokens)
-
-
-def tokens(text: Any) -> list[str]:
-    """The normalized token slice of *text*."""
-    normalized = normalize_text(text)
-    return normalized.split() if normalized else []
-
-
-def _jaccard(a: Iterable[str], b: Iterable[str]) -> float:
-    set_a, set_b = set(a), set(b)
-    if not set_a or not set_b:
-        return 0.0
-    return len(set_a & set_b) / len(set_a | set_b)
-
-
-def similarity(a: Any, b: Any) -> float:
-    """How much two texts ask for, in [0, 1]: token overlap or sequence ratio.
-
-    The better of the two, mirroring the Go engine: token-set overlap is
-    robust to reordering and extra prose, the sequence ratio to typos and
-    short paraphrases that share few exact words.
-    """
-    norm_a, norm_b = normalize_text(a), normalize_text(b)
-    if not norm_a or not norm_b:
-        return 0.0
-    if norm_a == norm_b:
-        return 1.0
-    score = _jaccard(tokens(norm_a), tokens(norm_b))
-    ratio = SequenceMatcher(None, norm_a, norm_b).ratio()
-    return max(score, ratio)
+# ``normalize_text`` and ``similarity`` are the shared primitives imported
+# from :mod:`clams.improvements.compaction` above: one normalization and one
+# metric — token-set overlap or the Levenshtein edit ratio — for both
+# consolidation passes, so a pair of texts scores identically wherever it is
+# compared. (The two copies used to drift: lower vs casefold, difflib ratio vs
+# Levenshtein ratio; the Go reference engine used one of each.)
 
 
 # ------------------------------------------------------------- record utils
@@ -332,7 +290,10 @@ class _UnionFind:
             self._parent[rb] = ra
 
 
-def _group(candidates: list[Any]) -> list[tuple[list[Any], bool]]:
+def _group(candidates: list[Any],
+           duplicate_threshold: float = DUPLICATE_THRESHOLD,
+           related_threshold: float = RELATED_THRESHOLD,
+           ) -> list[tuple[list[Any], bool]]:
     """Cluster candidates into consolidation groups, in order of first appearance.
 
     Same target + same normalized title is a duplicate set; otherwise two
@@ -360,9 +321,9 @@ def _group(candidates: list[Any]) -> list[tuple[list[Any], bool]]:
             if _target(candidates[i]) != _target(candidates[j]):
                 continue  # different codebases are different work
             score = similarity(body(candidates[i]), body(candidates[j]))
-            if score >= DUPLICATE_THRESHOLD:
+            if score >= duplicate_threshold:
                 uf.union(i, j)
-            elif score >= RELATED_THRESHOLD:
+            elif score >= related_threshold:
                 uf.union(i, j)
                 related_edges.append((i, j))
 
@@ -383,20 +344,32 @@ def _group(candidates: list[Any]) -> list[tuple[list[Any], bool]]:
 
 
 def _merge_detail(members: list[Any]) -> str:
-    """The canonical body first, then each absorbed body under its lineage id."""
+    """The canonical body first, then each absorbed body under its
+    ``Merged from <id> (<title>):`` lineage marker — the reference engine's
+    ``mergeDetail``, matching :func:`clams.improvements.compaction.merge_detail`
+    so both consolidation passes render the same merge identically: an
+    absorbed member with no detail contributes its title instead of being
+    dropped, and a body already seen (exact normalized match against the
+    canonical or any earlier absorbed member) is never repeated."""
     parts: list[str] = []
-    canonical_detail = _field(members[0], "detail").strip()
-    if canonical_detail:
-        parts.append(canonical_detail)
-    canonical_norm = normalize_text(canonical_detail)
+    seen: set[str] = set()
+    base = _field(members[0], "detail").strip()
+    if base:
+        parts.append(base)
+        seen.add(normalize_text(base))
     for member in members[1:]:
         detail = _field(member, "detail").strip()
-        if not detail:
-            continue
         normalized = normalize_text(detail)
-        if normalized and normalized in canonical_norm:
-            continue  # the canonical already says it
-        parts.append(f"[from {resolved_id(member)}] {detail}")
+        if not normalized:
+            detail = _field(member, "title").strip()
+            normalized = normalize_text(detail)
+            if not normalized or normalized in seen:
+                continue
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        parts.append("Merged from {} ({}):\n{}".format(
+            resolved_id(member), _field(member, "title").strip(), detail))
     return "\n\n".join(parts)
 
 
@@ -471,8 +444,49 @@ def load_queue(conn) -> list[dict]:
     return repo_improvements.list_proposals(conn, None)
 
 
+def compact_records(records: Iterable[Any], *,
+                    duplicate_threshold: Optional[float] = None,
+                    related_threshold: Optional[float] = None,
+                    ) -> dict:
+    """Group posted improvement records without touching any store.
+
+    The posted-records mode of the analyze endpoint (the reference engine's
+    ``{"improvements": [...]}`` body): the same deterministic grouping as a
+    queue pass — scope skips, duplicate collapse, related merge with folded
+    bodies and lineage — but nothing is persisted and the stored queue is
+    neither read nor written. Returns the consolidated list and the pass
+    counters in the endpoint's wire shape. Thresholds are clamped and
+    validated exactly like :func:`analyze_backlog`."""
+    duplicate_threshold, related_threshold = apply_thresholds(
+        duplicate_threshold, related_threshold)
+    threshold_error = validate_thresholds(duplicate_threshold,
+                                          related_threshold)
+    if threshold_error:
+        raise ValueError(threshold_error)
+    records = list(records)
+    candidates = [rec for rec in records if _in_scope(rec)]
+    groups = _group(candidates, duplicate_threshold, related_threshold)
+    improvements: list[dict] = []
+    duplicates = merges = 0
+    for members, related in groups:
+        proposal = _consolidate(members, related)
+        proposal.pop("proposal_key", None)
+        improvements.append(proposal)
+        if len(members) > 1:
+            if related:
+                merges += len(members) - 1
+            else:
+                duplicates += len(members) - 1
+    return {"improvements": improvements, "scanned": len(records),
+            "skipped": len(records) - len(candidates),
+            "duplicates": duplicates, "merges": merges}
+
+
 def analyze_backlog(conn, backlog: Optional[Iterable[Any]] = None, *,
-                    now: Optional[str] = None) -> IncrementalResult:
+                    now: Optional[str] = None,
+                    duplicate_threshold: Optional[float] = None,
+                    related_threshold: Optional[float] = None,
+                    ) -> IncrementalResult:
     """One incremental compaction pass over the collected improvements.
 
     *backlog* defaults to the canonical queue (``improvement_proposals``,
@@ -482,7 +496,18 @@ def analyze_backlog(conn, backlog: Optional[Iterable[Any]] = None, *,
     groups them, applies one consolidation per group idempotently, and
     records the analyzed hash for every item it processed. An unchanged
     backlog selects nothing: zero new proposals, stored results untouched.
+
+    The thresholds default to the module constants; non-positive values are
+    clamped back to them and an inverted pair (related above duplicate) is
+    rejected with ``ValueError`` before anything is scanned, exactly like the
+    reference engine's option handling.
     """
+    duplicate_threshold, related_threshold = apply_thresholds(
+        duplicate_threshold, related_threshold)
+    threshold_error = validate_thresholds(duplicate_threshold,
+                                          related_threshold)
+    if threshold_error:
+        raise ValueError(threshold_error)
     ensure_schema(conn)
     stamp = now or repo_improvements.now_s()
 
@@ -506,7 +531,8 @@ def analyze_backlog(conn, backlog: Optional[Iterable[Any]] = None, *,
     result.selected = [improvement_key(rec) for rec in selected]
 
     if selected:
-        for members, related in _group(selected):
+        for members, related in _group(selected, duplicate_threshold,
+                                       related_threshold):
             proposal = _consolidate(members, related)
             applied, row = _apply_result(conn, proposal, analyzed_at=stamp)
             if applied:

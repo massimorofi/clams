@@ -119,15 +119,28 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN {name}{ddl}")
 
 
+def _decode_json_list(raw: Any) -> list:
+    """Decode a stored JSON array, tolerating garbage: corrupt JSON, ``null``
+    or a non-array value decodes to the empty list. One bad legacy row must
+    never break every queue read (the reference engine's evidence decoder had
+    the same fail-soft contract)."""
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return value if isinstance(value, list) else []
+
+
 def as_dict(row: Any) -> dict:
     """One proposal with ``evidence_json`` decoded into ``evidence`` and
-    ``source_ids_json`` into ``source_ids``; both default to ``[]``, and
-    ``superseded_by`` to ``''`` when the row predates the lineage columns."""
+    ``source_ids_json`` into ``source_ids``; both default to ``[]`` (garbage
+    included), and ``superseded_by`` to ``''`` when the row predates the
+    lineage columns."""
     d = dict(row) if not isinstance(row, dict) else dict(row)
-    evidence = d.pop("evidence_json", None)
-    d["evidence"] = json.loads(evidence) if evidence else []
-    source_ids = d.pop("source_ids_json", None)
-    d["source_ids"] = json.loads(source_ids) if source_ids else []
+    d["evidence"] = _decode_json_list(d.pop("evidence_json", None))
+    d["source_ids"] = _decode_json_list(d.pop("source_ids_json", None))
     d.setdefault("superseded_by", "")
     return d
 
