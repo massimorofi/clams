@@ -66,6 +66,13 @@ CODE_UNSPECIFIED_FAILURE = "failure_unspecified"
 #: was parked in 'blocked' — the reason is stored in ``detail`` so the UI can
 #: show why a zero-task workflow is stuck instead of rendering it as empty.
 CODE_PLAN_VALIDATION_FAILED = "plan_validation_failed"
+#: Recorded when the automated replan budget ran out (review_workflow's
+#: exhausted branch) — without it the UI shows a bare 'blocked' chip and the
+#: operator cannot tell why without querying the DB (claudio-vscode #1).
+CODE_REPLANS_EXHAUSTED = "replans_exhausted"
+#: Recorded when the workflow blocks because tasks are stranded (question
+#: expiry, or a dependency cascade) and a replan would discard successes.
+CODE_TASKS_STRANDED = "tasks_stranded"
 
 
 @dataclass

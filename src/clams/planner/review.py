@@ -195,6 +195,31 @@ def strand_dependents(conn, workflow_id: str) -> list[str]:
     return blocked
 
 
+def _block_detail(conn, workflow_id: str, statuses: tuple[str, ...]) -> str:
+    """Compact 'which tasks, failing how' line for a block reason.
+
+    Pulls the first failing check's detail (e.g. 'exit 127') when the task
+    carries a result, so the UI banner names the actual blocker instead of
+    the generic status.
+    """
+    parts = []
+    for t in repo_tasks.list_tasks(conn, workflow_id):
+        if t["status"] not in statuses:
+            continue
+        tail = ""
+        try:
+            res = json.loads(t["result_json"] or "{}")
+            for c in (res.get("evidence") or {}).get("checks", []):
+                if isinstance(c, dict) and not c.get("ok"):
+                    tail = str(c.get("detail") or c.get("cmd") or "")[:80]
+                    break
+        except (ValueError, TypeError, KeyError):
+            pass
+        parts.append(f"[{t['status']}] {(t['title'] or '')[:60]}"
+                     + (f" ({tail})" if tail else ""))
+    return "; ".join(parts[:3])[:400]
+
+
 #: Workflow states that end the workflow's life.
 TERMINAL_WORKFLOW = ("done", "failed", "blocked", "cancelled")
 
@@ -254,6 +279,13 @@ def _review_workflow(conn, workflow_id: str, settings,
         # stranded work (question expiry / cancelled dep): needs a human,
         # not a replan — replanning would discard successes and re-ask.
         repo_workflows.set_status(conn, workflow_id, "blocked")
+        repo_workflows.set_failure(conn, workflow_id, fixgate.FailureReason(
+            code=fixgate.CODE_TASKS_STRANDED,
+            issue_ref=(f"#{wf['gh_issue_number']}"
+                       if wf["gh_issue_number"] else ""),
+            detail=(_block_detail(conn, workflow_id, ("blocked", "failed"))
+                    or "task(s) need attention"),
+        ).to_dict())
         repo_alerts.raise_alert(conn, "workflow", "error",
                                 f"workflow {workflow_id} blocked: "
                                 "task(s) need attention")
@@ -315,6 +347,16 @@ def _review_workflow(conn, workflow_id: str, settings,
                                  f"replan {n}/{settings.max_replans}")
     else:
         repo_workflows.set_status(conn, workflow_id, "blocked")
+        repo_workflows.set_failure(conn, workflow_id, fixgate.FailureReason(
+            code=fixgate.CODE_REPLANS_EXHAUSTED,
+            issue_ref=(f"#{wf['gh_issue_number']}"
+                       if wf["gh_issue_number"] else ""),
+            detail=(f"blocked after {settings.max_replans} replans; last "
+                    "failures: "
+                    + (_block_detail(conn, workflow_id,
+                                     ("failed", "blocked"))
+                       or "unknown"))[:400],
+        ).to_dict())
         repo_alerts.raise_alert(conn, "workflow", "error",
                                 f"workflow {workflow_id} blocked after "
                                 f"{settings.max_replans} replans")

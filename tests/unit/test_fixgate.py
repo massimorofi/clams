@@ -267,3 +267,15 @@ def test_apply_gate_workflow_without_issue_still_needs_evidence(db):
     failure = apply_gate(db, wf)
     assert failure["code"] == CODE_FIX_VERIFICATION_MISSING
     assert "issue_ref" not in failure
+
+
+def test_block_reason_codes_roundtrip():
+    """The two review.py block paths (stranded tasks, replans exhausted)
+    record these codes; the UI renders whatever round-trips."""
+    from clams.fixgate import CODE_REPLANS_EXHAUSTED, CODE_TASKS_STRANDED
+    for code in (CODE_REPLANS_EXHAUSTED, CODE_TASKS_STRANDED):
+        r = FailureReason(code=code, issue_ref="#1",
+                          detail="[failed] t1 (exit 127)")
+        back = FailureReason.from_dict(json.loads(json.dumps(r.to_dict())))
+        assert back.code == code
+        assert "exit 127" in back.render()

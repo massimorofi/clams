@@ -20,6 +20,7 @@ absent).
 """
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Optional
@@ -28,12 +29,80 @@ from ..contracts import is_vacuous_check
 from .scope import check_scope
 from .worktree import WorktreeManager
 
+#: `/bin/sh: 1: npm: not found` / `bash: npm: command not found`
+_MISSING_TOOL_RE = re.compile(r"([\w.+-]+): (?:not found|command not found)")
+
+#: Binaries the gate may install itself when a plan's check needs one that is
+#: absent (binary -> apt packages). The executor container runs as root with
+#: network access by design: the operator's call is that isolation buys the
+#: freedom to install whatever a repo needs (claudio-vscode #1 burned 18
+#: gate attempts on `npm: not found` before the image shipped node).
+#: Deliberately a small allowlist — names must be Debian's, and a wrong guess
+#: must never install an unrelated binary that shadows the missing one.
+_AUTO_INSTALL = {
+    "npm": ("nodejs", "npm"),
+    "node": ("nodejs", "npm"),
+    "rg": ("ripgrep",),
+    "jq": ("jq",),
+    "make": ("make",),
+    "cmake": ("cmake",),
+    "gcc": ("gcc",),
+    "g++": ("g++",),
+    "sqlite3": ("sqlite3",),
+    "curl": ("curl",),
+    "wget": ("wget",),
+    "ffmpeg": ("ffmpeg",),
+    "pandoc": ("pandoc",),
+    "dot": ("graphviz",),
+}
+
+
+def _missing_tool_name(output: str) -> str:
+    m = _MISSING_TOOL_RE.search(output or "")
+    return m.group(1) if m else ""
+
+
+def _apt_install(packages: tuple[str, ...]) -> bool:
+    """Best-effort one-shot apt install for a check's missing tool."""
+    try:
+        r = subprocess.run(["apt-get", "update"], capture_output=True,
+                           text=True, timeout=300)
+        if r.returncode != 0:
+            return False
+        r = subprocess.run(
+            ["apt-get", "install", "-y", "--no-install-recommends", *packages],
+            capture_output=True, text=True, timeout=600)
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001 - install is best-effort
+        return False
+
 
 class EvidenceGate:
     def __init__(self, wt: WorktreeManager,
-                 command_timeout_s: Optional[int] = None):
+                 command_timeout_s: Optional[int] = 900):
+        # A per-command timeout is mandatory, not optional: without one a hung
+        # check (network stall during npm install) wedges the single-capacity
+        # runner indefinitely with no event and no lease expiry.
         self.wt = wt
         self.command_timeout_s = command_timeout_s
+        self._installed: set[str] = set()
+
+    def _exec(self, cmd: str, worktree: Path) -> tuple[Optional[int], str, str]:
+        """Run one check command. Returns (rc, output, error_detail).
+
+        error_detail is non-empty only when the process never produced an
+        exit code (timeout / unrunnable); rc is None in that case.
+        """
+        try:
+            proc = subprocess.run(
+                cmd, shell=True, cwd=str(worktree),
+                capture_output=True, text=True,
+                timeout=self.command_timeout_s, env=self._env())
+            return proc.returncode, (proc.stdout or "") + (proc.stderr or ""), ""
+        except subprocess.TimeoutExpired:
+            return None, "", f"timeout > {self.command_timeout_s}s"
+        except Exception as exc:  # noqa: BLE001
+            return None, "", f"unrunnable: {exc}"
 
     def run(self, worktree: Path, brief: dict[str, Any],
             base_ref: str, scope_base: Optional[str] = None,
@@ -80,28 +149,39 @@ class EvidenceGate:
             # check could have passed with the feature absent.
             if is_vacuous_check(cmd):
                 entry["vacuous"] = True
-            try:
-                proc = subprocess.run(
-                    cmd, shell=True, cwd=str(worktree),
-                    capture_output=True, text=True,
-                    timeout=self.command_timeout_s, env=self._env())
-                output = (proc.stdout or "") + (proc.stderr or "")
-                entry["exit"] = proc.returncode
+            rc, output, err = self._exec(cmd, worktree)
+            if rc == 127 and not err:
+                tool = _missing_tool_name(output)
+                if tool and tool in _AUTO_INSTALL and tool not in self._installed:
+                    # A missing binary is an environment gap, not the agent's
+                    # fault: the gate container is root with network, so it
+                    # installs the tool once and reruns the check.
+                    if _apt_install(_AUTO_INSTALL[tool]):
+                        self._installed.add(tool)
+                        entry["auto_installed"] = tool
+                        rc, output, err = self._exec(cmd, worktree)
+                if rc == 127 and tool:
+                    # still missing (not in the allowlist, or the install
+                    # failed): tag it so the runner fails the task fast
+                    # instead of burning the attempt ladder on a check that
+                    # can only repeat (claudio-vscode #1: 3 attempts x 2 plans
+                    # all died on `npm: not found`).
+                    entry["missing_tool"] = tool
+            if err:
+                entry.update(ok=False, detail=err)
+            else:
+                entry["exit"] = rc
                 entry["output_tail"] = output[-2000:]
                 # The exit code is the verdict. Requiring non-empty output made
                 # any silent-by-design command unsatisfiable: claudio#133 T4
                 # burned 3 attempts on `git commit -q ... || true`, which
                 # succeeded, printed nothing, and was therefore "failed".
                 # Emptiness is recorded as a flag for the planner, never fatal.
-                entry["ok"] = proc.returncode == 0
-                if proc.returncode != 0:
-                    entry["detail"] = f"exit {proc.returncode}"
+                entry["ok"] = rc == 0
+                if rc != 0:
+                    entry["detail"] = f"exit {rc}"
                 elif not output.strip():
                     entry["empty_output"] = True
-            except subprocess.TimeoutExpired:
-                entry.update(ok=False, detail=f"timeout > {self.command_timeout_s}s")
-            except Exception as exc:  # noqa: BLE001
-                entry.update(ok=False, detail=f"unrunnable: {exc}")
             checks.append(entry)
             passed = passed and entry["ok"]
 

@@ -601,7 +601,13 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
                 return FileResponse(target)
             index = root / "index.html"
             if index.exists():
-                return FileResponse(index)
+                # no-cache (revalidate every load): index.html references a
+                # content-hashed bundle, so revalidating it is enough to pick
+                # up a new build — and without it browsers heuristically cache
+                # index.html and keep running a stale bundle across rebuilds
+                # (the operator's tab missed the c0aa147 deploy this way).
+                return FileResponse(index,
+                                    headers={"Cache-Control": "no-cache"})
             return JSONResponse({"error": "spa not built"}, status_code=404)
 
     return app

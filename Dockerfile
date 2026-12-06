@@ -6,6 +6,13 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
+# Node runtime for the evidence gate, copied (not apt-installed) so the gate
+# ships the same node the agent container had — claudio-vscode #1 burned 18
+# gate attempts on `npm: not found` (exit 127) because the gate image had
+# python but no node. bookworm (glibc) matches python:3.12-slim's base, so
+# the binaries run unmodified.
+FROM node:22-bookworm AS nodebin
+
 FROM python:3.12-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git curl sqlite3 \
@@ -29,6 +36,10 @@ RUN pip install --no-cache-dir . \
     && pip install --no-cache-dir pytest pytest-asyncio aiosqlite croniter ruff \
        "google-adk[openai]>=2.0,<3" mcp fastapi "uvicorn[standard]" pyyaml pypdf httpx
 COPY --from=web /web/dist ./frontend/dist
+COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
+COPY --from=nodebin /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 COPY clamsctl /usr/local/bin/clamsctl
 RUN chmod +x /usr/local/bin/clamsctl
 ENTRYPOINT ["clams"]

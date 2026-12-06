@@ -650,6 +650,14 @@ class ExecutorRunner:
             outcome = "success" if evidence["passed"] else "failed"
             gate_code = "" if outcome == "success" else \
                 f"gate:{str(evidence.get('reason', ''))[:40]}"
+            if gate_code and any(c.get("missing_tool")
+                                 for c in evidence.get("checks", [])
+                                 if isinstance(c, dict)):
+                # A binary absent from the gate env fails identically on
+                # every retry: config-class skips the attempt ladder so the
+                # workflow reaches a human (or a toolchain-aware replan)
+                # after one attempt instead of max_attempts x (replans+1).
+                gate_code = "gate:missing_tool"
             commit_sha = ""
             try:
                 commit_sha = self.wt.head_commit(worktree)

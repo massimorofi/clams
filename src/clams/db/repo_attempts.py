@@ -19,7 +19,8 @@ from typing import Any, Optional
 #: mirrors repo_tasks.CONFIG_CLASS_ERRORS / INFRA_ERROR_CODES. Duplicated on
 #: purpose: importing repo_tasks here would create a cycle, and this module's
 #: stdlib-only import surface is a hard constraint.
-_CONFIG_CLASS_ERRORS = ("claudio:auth", "claudio:config", "infra:config")
+_CONFIG_CLASS_ERRORS = ("claudio:auth", "claudio:config", "infra:config",
+                        "gate:missing_tool")
 _INFRA_ERROR_CODES = ("claudio:unavailable",)
 
 #: caps that keep one attempt row (and one summary line) small

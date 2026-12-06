@@ -155,7 +155,13 @@ def test_failure_replans_then_blocks(db):
     m2 = contracts.TaskResult(task_id=t, attempt=1, lease_token=tok,
                               outcome="failed", evidence={"passed": False})
     apply_event(db, m2, "m8", s)
-    assert repo_workflows.get_workflow(db, wf)["status"] == "blocked"
+    row = repo_workflows.get_workflow(db, wf)
+    assert row["status"] == "blocked"
+    # the block must say why: replan budget spent, naming the failing task
+    # (the three claudio workflows blocked with an empty failure_reason_json)
+    reason = json.loads(row["failure_reason_json"])
+    assert reason["code"] == "replans_exhausted"
+    assert "t1" in reason["detail"]
 
 
 def test_failed_task_blocks_dependents_and_replans(db):
@@ -211,9 +217,14 @@ def test_blocked_only_workflow_blocks_with_alert(db):
         repo_tasks.transition(db, t, "success")
     repo_tasks.transition(db, t2, "blocked")
     review_workflow(db, wf, s)
-    assert repo_workflows.get_workflow(db, wf)["status"] == "blocked"
+    row = repo_workflows.get_workflow(db, wf)
+    assert row["status"] == "blocked"
     assert repo_alerts.open_count(db) == 1
-    assert repo_workflows.get_workflow(db, wf)["replans"] == 0
+    assert row["replans"] == 0
+    # stranded tasks (a human must answer) are a distinct, recorded reason
+    reason = json.loads(row["failure_reason_json"])
+    assert reason["code"] == "tasks_stranded"
+    assert "t2" in reason["detail"]
 
 
 def test_review_skips_workflow_mid_planning(db):

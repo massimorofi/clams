@@ -4,6 +4,10 @@ import { api, fmtServerUtc, parseServerTime, serverAge } from '../api';
 import type { Workflow } from '../types';
 import { Badge, Card, Empty, ErrorNote, Loading } from './ui';
 import { InfoPanel } from './InfoPanel';
+import { useCommand } from '../commands';
+
+/** Statuses the planner accepts a replan for (mirrors WorkflowDetail). */
+const REPLANNABLE = new Set(['failed', 'blocked', 'review', 'running']);
 
 const STATUSES = [
   'intake',
@@ -34,6 +38,7 @@ function activityMs(w: Workflow): number {
 }
 
 function WorkflowRow({ w, onOpen }: { w: Workflow; onOpen: (id: string) => void }) {
+  const { submit } = useCommand();
   // Same URL shape the backend uses for issue links (src/clams/outbox.py).
   const issueUrl =
     w.gh_issue_number && w.repository
@@ -81,6 +86,23 @@ function WorkflowRow({ w, onOpen }: { w: Workflow; onOpen: (id: string) => void 
       </td>
       <td className="px-4 py-2.5">
         <Badge status={w.status} />
+        {REPLANNABLE.has(w.status) && (
+          <div className="mt-1.5">
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                void submit('replan', {
+                  target: w.workflow_id,
+                  label: `replan ${w.workflow_id.slice(0, 8)}`,
+                });
+              }}
+              title="Ask the planner to re-plan this workflow"
+              className="rounded border border-sky-300 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-50 dark:border-sky-800 dark:text-sky-300 dark:hover:bg-sky-950"
+            >
+              Replan
+            </button>
+          </div>
+        )}
       </td>
       <td className="whitespace-nowrap px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400">
         <div title={fmtServerUtc(w.created_at)}>Created {serverAge(w.created_at)}</div>

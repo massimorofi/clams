@@ -219,6 +219,23 @@ def test_replan_prompt_includes_prior_results(db):
     assert "boom" in p.prompts[0]            # prior failure detail carried
 
 
+def test_replan_revives_reused_failed_tasks(db):
+    """claudio-vscode #1 regression: an LLM replan that re-proposes the same
+    titles reused the failed rows in place but never re-queued them, so the
+    budget burned in ~90 s ('reused 4, created 0') with zero execution."""
+    wf = _wf(db)
+    s = Settings(_env_file=None)
+    plan_workflow(db, ScriptedP([GOOD]), s, wf, "o/r")
+    t1 = repo_tasks.list_tasks(db, wf)[0]
+    db.execute("UPDATE tasks SET status='failed', attempt=1, "
+               "error_log='boom' WHERE task_id=?", (t1["task_id"],))
+    repo_workflows.set_status(db, wf, "planning")
+    assert plan_workflow(db, ScriptedP([GOOD]), s, wf, "o/r") == "running"
+    row = repo_tasks.get_task(db, t1["task_id"])
+    assert row["status"] == "pending"
+    assert row["attempt"] == 0
+
+
 def test_replan_blocked_keeps_old_tasks(db):
     """An invalid replan must not destroy the existing task set."""
     wf = _wf(db)

@@ -106,6 +106,79 @@ function Line({ label, value }: { label: string; value: number }) {
 }
 
 /**
+ * In-app confirmation for Replan/Cancel. window.confirm can be silently
+ * suppressed by the browser ("prevent this page from creating additional
+ * dialogs"), turning the click into a no-op with zero feedback while the
+ * operator believes the command was sent — three replans on 2026-12-06 never
+ * reached the API this way. An overlay always renders.
+ */
+function ActionConfirmDialog({
+  title,
+  body,
+  confirmLabel,
+  danger,
+  onConfirm,
+  onClose,
+}: {
+  title: string;
+  body: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div
+        className="absolute inset-0 bg-black/40"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className="relative w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="mb-3 flex items-start justify-between gap-3">
+          <h2 className="text-base font-semibold text-slate-800 dark:text-slate-100">
+            {title}
+          </h2>
+          <button
+            onClick={onClose}
+            aria-label="Close"
+            className="rounded-md px-2 py-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            ✕
+          </button>
+        </div>
+        <p className="mb-4 whitespace-pre-line text-sm text-slate-600 dark:text-slate-300">
+          {body}
+        </p>
+        <div className="flex justify-end gap-2">
+          <button
+            onClick={onClose}
+            className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            Dismiss
+          </button>
+          <button
+            onClick={onConfirm}
+            className={`rounded-md px-3 py-1.5 text-sm font-medium text-white ${
+              danger
+                ? 'bg-rose-600 hover:bg-rose-700'
+                : 'bg-sky-600 hover:bg-sky-700'
+            }`}
+          >
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
  * Confirm dialog for the `recover` command (same overlay pattern as AdhocModal).
  * It spells out the two sub-issue sweeps and the plan tail that gets re-planned
  * before anything is queued.
@@ -267,6 +340,8 @@ export function WorkflowDetailView({
   });
   const { submit, pendingCount } = useCommand();
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<null | 'replan' | 'cancel'>(null);
+  const [retryTask, setRetryTask] = useState<TaskSummary | null>(null);
   const [recoverQueued, setRecoverQueued] = useState(false);
   const sawPending = useRef(false);
 
@@ -333,16 +408,7 @@ export function WorkflowDetailView({
           {REPLANNABLE.has(data.status) && (
             <button
               disabled={busy}
-              onClick={() => {
-                if (
-                  window.confirm(
-                    'Replan this workflow?\n\nThe planner re-reads the goal and the ' +
-                      'current task results and may add, reorder or drop tasks.',
-                  )
-                ) {
-                  void submit('replan', { target: id, label: `replan ${id.slice(0, 8)}` });
-                }
-              }}
+              onClick={() => setConfirmAction('replan')}
               className={`${actionBtn} border-sky-300 text-sky-700 hover:bg-sky-50 dark:border-sky-800 dark:text-sky-300 dark:hover:bg-sky-950`}
             >
               Replan
@@ -361,18 +427,7 @@ export function WorkflowDetailView({
           {!TERMINAL_WF.has(data.status) && (
             <button
               disabled={busy}
-              onClick={() => {
-                if (
-                  window.confirm(
-                    'Cancel this ENTIRE workflow?\n\nRunning agent work is aborted ' +
-                      '(best-effort stop of the Claudio run), all non-terminal tasks ' +
-                      'become cancelled and dispatch stops. This is for extreme ' +
-                      'cases and cannot be undone.',
-                  )
-                ) {
-                  void submit('cancel', { target: id, label: `cancel workflow ${id.slice(0, 8)}` });
-                }
-              }}
+              onClick={() => setConfirmAction('cancel')}
               className={`${actionBtn} border-rose-300 text-rose-600 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-400 dark:hover:bg-rose-950`}
             >
               Cancel workflow
@@ -545,18 +600,7 @@ export function WorkflowDetailView({
                     {RETRYABLE.has(t.status) && (
                       <button
                         disabled={busy}
-                        onClick={() => {
-                          if (
-                            window.confirm(
-                              `Recover task #${t.sequence_index}?\n\nThe task is re-opened with a fresh attempt budget and re-queued for an executor.`,
-                            )
-                          ) {
-                            void submit('retry', {
-                              target: t.task_id,
-                              label: `retry task ${t.task_id.slice(0, 8)}`,
-                            });
-                          }
-                        }}
+                        onClick={() => setRetryTask(t)}
                         className={`${actionBtn} border-amber-300 px-2 py-1 text-xs text-amber-700 hover:bg-amber-50 dark:border-amber-800 dark:text-amber-400 dark:hover:bg-amber-950`}
                       >
                         Recover
@@ -581,6 +625,54 @@ export function WorkflowDetailView({
             setConfirmOpen(false);
             setRecoverQueued(true);
           }}
+        />
+      )}
+      {confirmAction === 'replan' && (
+        <ActionConfirmDialog
+          title="Replan this workflow?"
+          body={
+            'The planner re-reads the goal and the current task results and ' +
+            'may add, reorder or drop tasks.'
+          }
+          confirmLabel="Replan"
+          onConfirm={() => {
+            setConfirmAction(null);
+            void submit('replan', { target: id, label: `replan ${id.slice(0, 8)}` });
+          }}
+          onClose={() => setConfirmAction(null)}
+        />
+      )}
+      {confirmAction === 'cancel' && (
+        <ActionConfirmDialog
+          title="Cancel this ENTIRE workflow?"
+          body={
+            'Running agent work is aborted (best-effort stop of the Claudio ' +
+            'run), all non-terminal tasks become cancelled and dispatch stops. ' +
+            'This is for extreme cases and cannot be undone.'
+          }
+          confirmLabel="Cancel workflow"
+          danger
+          onConfirm={() => {
+            setConfirmAction(null);
+            void submit('cancel', { target: id, label: `cancel workflow ${id.slice(0, 8)}` });
+          }}
+          onClose={() => setConfirmAction(null)}
+        />
+      )}
+      {retryTask && (
+        <ActionConfirmDialog
+          title={`Recover task #${retryTask.sequence_index}?`}
+          body={
+            'The task is re-opened with a fresh attempt budget and re-queued ' +
+            'for an executor.'
+          }
+          confirmLabel="Recover task"
+          onConfirm={() => {
+            const t = retryTask;
+            setRetryTask(null);
+            void submit('retry', { target: t.task_id, label: `retry task ${t.task_id.slice(0, 8)}` });
+          }}
+          onClose={() => setRetryTask(null)}
         />
       )}
       {localTask ? <TaskDrawer taskId={localTask} onClose={() => setLocalTask(null)} /> : null}

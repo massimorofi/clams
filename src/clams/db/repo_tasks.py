@@ -684,7 +684,8 @@ def clear_session(conn: sqlite3.Connection, task_id: str) -> None:
 #: error classes that will fail identically on every retry (broken config,
 #: bad credentials, missing repo) — retrying only burns attempts and time.
 #: The task goes straight to `failed` with an actionable alert instead.
-CONFIG_CLASS_ERRORS = ("claudio:auth", "claudio:config", "infra:config")
+CONFIG_CLASS_ERRORS = ("claudio:auth", "claudio:config", "infra:config",
+                       "gate:missing_tool")
 
 #: transient infrastructure faults (claudio container down/unreachable):
 #: not the agent's fault — requeue WITHOUT burning the attempt. Infinite

@@ -201,19 +201,7 @@ def _deterministic_replan(conn, workflow_id: str, wf, settings) -> str:
         result = reconcile.apply_replanned_plan(conn, workflow_id,
                                                 [dict(e) for e in
                                                  plan["tasks"]])
-        # revive the task the failure terminalised (reused rows keep their
-        # status; only failed/blocked/cancelled need the nudge back)
-        revived = 0
-        for task_id in result["reused"].values():
-            row = repo_tasks.get_task(conn, task_id)
-            if row is not None and row["status"] in ("failed", "blocked",
-                                                     "cancelled"):
-                conn.execute(
-                    "UPDATE tasks SET status='pending', attempt=0, "
-                    "lease_token=NULL, lease_expires_at=NULL, "
-                    "executor_id=NULL, updated_at=? WHERE task_id=?",
-                    (utcnow_s(), task_id))
-                revived += 1
+        revived = _revive_reused(conn, result)
         repo_workflows.set_plan(conn, workflow_id, plan, status="running")
         repo_events.append_event(
             conn, "workflow", workflow_id, "info",
@@ -221,6 +209,31 @@ def _deterministic_replan(conn, workflow_id: str, wf, settings) -> str:
             f"recorded conflict evidence, {revived} task(s) re-queued")
         repo_alerts.clear_alert(conn, "plan")
     return "running"
+
+
+def _revive_reused(conn, result: dict) -> int:
+    """Re-queue reused rows a previous failure terminalised.
+
+    reconcile.apply_replanned_plan keeps task identity on a title match and
+    never writes status there, so a reused failed/blocked/cancelled row would
+    hold workflow_outcome at 'failed' forever: the LLM replan that re-proposes
+    the same titles would burn its budget in seconds with zero execution
+    (claudio-vscode #1: replans 1 and 2 consumed in ~90 s, 'reused 4,
+    created 0', nothing dispatched). Revival is the caller's explicit decision
+    (see reconcile_plan docstring) — every replan path makes it.
+    """
+    revived = 0
+    for task_id in result["reused"].values():
+        row = repo_tasks.get_task(conn, task_id)
+        if row is not None and row["status"] in ("failed", "blocked",
+                                                 "cancelled"):
+            conn.execute(
+                "UPDATE tasks SET status='pending', attempt=0, "
+                "lease_token=NULL, lease_expires_at=NULL, "
+                "executor_id=NULL, updated_at=? WHERE task_id=?",
+                (utcnow_s(), task_id))
+            revived += 1
+    return revived
 
 
 def plan_workflow(conn, claudio_p, settings, workflow_id: str,
@@ -340,7 +353,10 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
         # Each task gets its own sub-issue number via the outbox callback.
         # apply_replanned_plan logs its own summary event ("replan: reused N,
         # created M, cancelled K"), so no extra timeline line is needed here.
-        reconcile.apply_replanned_plan(conn, workflow_id, planned)
+        result = reconcile.apply_replanned_plan(conn, workflow_id, planned)
+        # same revival the deterministic path does: a replan that re-proposes
+        # failed titles must re-queue them, or the budget burns unexecuted
+        _revive_reused(conn, result)
         repo_workflows.set_plan(conn, workflow_id,
                                 plan.model_dump(), status="running")
         # the plan itself is an event, so the next replan's capsule can say what
