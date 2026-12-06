@@ -355,12 +355,34 @@ class PlanValidationError(Exception):
 #: deterministic resolution plan relies on it), ``git log --grep=``, a
 #: negation prefix, or a compound that ends in real work
 #: (``go build ./... && go test ./...``).
-_VACUOUS_RUN_RE = re.compile(r"(?:^|[;&|(]\s*)(?:grep\b|command\s+-v\b|if\s)")
+_VACUOUS_LEAD_RE = re.compile(r"(?:^|[;&(]\s*)(?:grep\b|command\s+-v\b|if\s)")
+
+#: A ``grep`` in pipe position is judged by polarity instead of being banned
+#: outright (claudio#283): ``go test ... | grep -q -- '--- PASS: TestX'``
+#: fails whenever the test is missing or failing — the marker is emitted only
+#: by a passing run — so it is honest verification and must not block
+#: planning. The test is the presence of a success marker (PASS/passed/OK/
+#: SUCCESS) in the piped segment; ``cmd | grep -q FAILED`` has none and stays
+#: vacuous, since asserting a failure marker passes exactly when the run is
+#: broken. A failure-word exclusion would misfire on honest test names
+#: (``--- PASS: TestErrorHandling``), so the success marker alone decides.
+_VACUOUS_PIPE_RE = re.compile(r"\|\s*(?:command\s+-v\b|if\s|grep\b)")
+_PIPED_GREP_RE = re.compile(r"\|\s*grep\b")
+_SUCCESS_MARKER_RE = re.compile(
+    r"\bpass(?:ed|es|ing)?\b|\bok\b|\bsuccess(?:ful)?\b", re.IGNORECASE)
 
 
 def is_vacuous_check(cmd: str) -> bool:
     """True when ``cmd`` can pass without demonstrating the feature works."""
-    return bool(_VACUOUS_RUN_RE.search(cmd or ""))
+    c = cmd or ""
+    if _VACUOUS_LEAD_RE.search(c):
+        return True
+    for m in _VACUOUS_PIPE_RE.finditer(c):
+        if _PIPED_GREP_RE.match(m.group(0)) and _SUCCESS_MARKER_RE.search(
+                c[m.start():]):
+            continue  # piped grep asserting a success marker: sound
+        return True
+    return False
 
 
 def validate_plan(plan: Plan, max_tasks: int = 7) -> None:
@@ -399,7 +421,12 @@ def validate_plan(plan: Plan, max_tasks: int = 7) -> None:
                     "(clams#272). Replace it with a command that fails when "
                     "the feature is missing or broken: run the project's "
                     "tests or build, or assert a regression marker is "
-                    "absent with `! grep ...`.")
+                    "absent with `! grep ...`. When the deliverable is text "
+                    "(a doc, guidance line, or prompt), assert its content "
+                    "in a runnable check instead of grepping for it, e.g. "
+                    '`python -c "assert \'exact sentence\' in '
+                    'pathlib.Path(\'docs/guide.md\').read_text()"` or a '
+                    "pytest that reads the file.")
         if not t.writable or not all(g.strip() for g in t.writable):
             raise PlanValidationError(f"task {i} needs >=1 writable glob")
     # explicit cycle guard (defence in depth; earlier-only refs already forbid cycles)

@@ -84,6 +84,11 @@ For each task:
   rejects such plans. Run the project's real tests or build instead. The
   acceptance criterion must describe what an operator can observe working,
   not which strings a file happens to contain.
+- When the deliverable is text — a doc, a guidance line, a prompt — do not
+  verify it with a bare `grep` for the added sentence (Clams rejects that).
+  Assert the content in a runnable check instead, e.g.
+  `python -c "assert 'exact sentence' in pathlib.Path('docs/guide.md').read_text()"`
+  or a pytest that reads the file and fails when the text is missing.
 - When the goal names a user-facing surface (a page, button, or endpoint),
   make the writable globs cover the source of the artifact that is actually
   served — for a built SPA that is its frontend source directory, not a

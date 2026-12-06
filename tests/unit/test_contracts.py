@@ -133,6 +133,23 @@ def test_is_vacuous_check():
     assert not c.is_vacuous_check("git merge-base --is-ancestor clams/wf/x HEAD")
 
 
+def test_is_vacuous_check_piped_grep_polarity():
+    """A grep after a pipe is judged by polarity (claudio#283): asserting a
+    success marker a passing run emits is honest verification; asserting a
+    failure marker passes exactly when the run is broken."""
+    assert not c.is_vacuous_check(
+        "go test -v -count=1 -run 'TestBashOutputCap' ./... "
+        "| grep -q -- '--- PASS: TestBashOutputCap'")
+    assert not c.is_vacuous_check("pytest -q tests/test_x.py | grep -q '1 passed'")
+    assert not c.is_vacuous_check("pytest -q | grep -q 'BUILD SUCCESS'")
+    # failure/neutral markers keep the check vacuous
+    assert c.is_vacuous_check("pytest -q | grep -q 'no such file'")
+    assert c.is_vacuous_check("pytest -q | grep -q 'error'")
+    # non-grep commands in pipe position stay vacuous regardless
+    assert c.is_vacuous_check("cat x | command -v go")
+    assert c.is_vacuous_check("cat x | if true; then echo ok; fi")
+
+
 def test_plan_rejects_vacuous_verification():
     """clams#272: a check that can exit zero with the feature absent made
     Clams close issues as implemented while the served UI had no button."""
