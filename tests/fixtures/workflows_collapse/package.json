@@ -1,0 +1,14 @@
+{
+  "name": "clams-workflows-collapse-harness",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Node harness that renders frontend WorkflowsView in jsdom for pytest collapse-behavior tests.",
+  "dependencies": {
+    "@tanstack/react-query": "^5.0.0",
+    "esbuild": "^0.25.0",
+    "jsdom": "^26.0.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}
