@@ -404,10 +404,25 @@ def _project_done(conn, workflow_id: str, settings) -> None:
 def _project_blocked(conn, workflow_id: str, settings) -> None:
     wf = repo_workflows.get_workflow(conn, workflow_id)
     if wf and wf["gh_issue_number"]:
+        code = ""
+        try:
+            code = json.loads(wf["failure_reason_json"] or "{}").get("code", "")
+        except (ValueError, TypeError):
+            pass
+        # the comment must not contradict the recorded reason: stranded tasks
+        # block with zero replans spent, and telling the operator to replan
+        # sends them down the path that discards landed work
+        if code == fixgate.CODE_TASKS_STRANDED:
+            body = ("Clams: workflow blocked — task(s) need a human "
+                    "(unanswered question or blocked dependents). Replanning "
+                    "would discard landed work; answer the question or "
+                    "recover the task instead.")
+        else:
+            body = "Clams: workflow blocked after exhausting replans."
         repo_outbox.enqueue(
             conn, "gh_comment",
             {"repo": _wf_repo(conn, wf), "issue": wf["gh_issue_number"],
-             "body": "Clams: workflow blocked after exhausting replans. "
+             "body": f"{body} "
                      f"<!-- gh:gh_comment:{workflow_id}:blocked -->",
              "idempotency_key": f"gh:gh_comment:{workflow_id}:blocked"},
             idempotency_key=f"gh:gh_comment:{workflow_id}:blocked")

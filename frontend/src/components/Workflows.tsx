@@ -4,6 +4,7 @@ import { api, fmtServerUtc, parseServerTime, serverAge } from '../api';
 import type { Workflow } from '../types';
 import { Badge, Card, Empty, ErrorNote, Loading } from './ui';
 import { InfoPanel } from './InfoPanel';
+import { ActionConfirmDialog } from './WorkflowDetail';
 import { useCommand } from '../commands';
 
 /** Statuses the planner accepts a replan for (mirrors WorkflowDetail). */
@@ -37,8 +38,7 @@ function activityMs(w: Workflow): number {
   return Math.max(parseServerTime(w.updated_at) ?? 0, parseServerTime(w.created_at) ?? 0);
 }
 
-function WorkflowRow({ w, onOpen }: { w: Workflow; onOpen: (id: string) => void }) {
-  const { submit } = useCommand();
+function WorkflowRow({ w, onOpen, onReplan }: { w: Workflow; onOpen: (id: string) => void; onReplan: (w: Workflow) => void }) {
   // Same URL shape the backend uses for issue links (src/clams/outbox.py).
   const issueUrl =
     w.gh_issue_number && w.repository
@@ -91,10 +91,7 @@ function WorkflowRow({ w, onOpen }: { w: Workflow; onOpen: (id: string) => void 
             <button
               onClick={(e) => {
                 e.stopPropagation();
-                void submit('replan', {
-                  target: w.workflow_id,
-                  label: `replan ${w.workflow_id.slice(0, 8)}`,
-                });
+                onReplan(w);
               }}
               title="Ask the planner to re-plan this workflow"
               className="rounded border border-sky-300 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-50 dark:border-sky-800 dark:text-sky-300 dark:hover:bg-sky-950"
@@ -118,6 +115,10 @@ export function WorkflowsView({ onOpen }: { onOpen: (workflowId: string) => void
   const [status, setStatus] = useState('');
   const [repo, setRepo] = useState('');
   const [query, setQuery] = useState('');
+  // replan is confirm-gated here too: a single mis-click on a row button
+  // silently reset that workflow's replan budget and re-queued the planner
+  const [replanTarget, setReplanTarget] = useState<Workflow | null>(null);
+  const { submit } = useCommand();
 
   const { data, error, isLoading } = useQuery({
     queryKey: ['workflows', status],
@@ -245,7 +246,12 @@ export function WorkflowsView({ onOpen }: { onOpen: (workflowId: string) => void
                   </thead>
                   <tbody>
                     {items.map((w) => (
-                      <WorkflowRow key={w.workflow_id} w={w} onOpen={onOpen} />
+                      <WorkflowRow
+                        key={w.workflow_id}
+                        w={w}
+                        onOpen={onOpen}
+                        onReplan={setReplanTarget}
+                      />
                     ))}
                   </tbody>
                 </table>
@@ -253,6 +259,22 @@ export function WorkflowsView({ onOpen }: { onOpen: (workflowId: string) => void
             </section>
           ))}
         </div>
+      )}
+      {replanTarget && (
+        <ActionConfirmDialog
+          title="Replan this workflow?"
+          body={`The planner will re-plan ${replanTarget.workflow_id.slice(0, 8)} (currently ${replanTarget.status}). This resets its replan budget and re-queues failed tasks.`}
+          confirmLabel="Replan"
+          onConfirm={() => {
+            const w = replanTarget;
+            setReplanTarget(null);
+            void submit('replan', {
+              target: w.workflow_id,
+              label: `replan ${w.workflow_id.slice(0, 8)}`,
+            });
+          }}
+          onClose={() => setReplanTarget(null)}
+        />
       )}
     </Card>
   );

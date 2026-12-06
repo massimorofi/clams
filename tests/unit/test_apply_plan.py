@@ -68,6 +68,27 @@ def test_apply_plan_rejects_terminal_workflow(db):
     assert repo_commands.get(db, cid)["status"] == "rejected"
 
 
+def test_apply_plan_revives_reused_failed_tasks(db):
+    """An operator apply_plan that re-proposes a failed title must re-queue
+    it — the same revival plan.py makes. Otherwise the workflow flips to
+    'running' around a terminal row that is never dispatched."""
+    wf = _wf(db)
+    repo_commands.insert_command(db, "apply_plan",
+                                 {"workflow_id": wf, "plan": PLAN}, "web-ui")
+    drain_commands(db)
+    t = next(t for t in repo_tasks.list_tasks(db, wf)
+             if t["title"] == "step one")
+    db.execute("UPDATE tasks SET status='failed', attempt=1 WHERE task_id=?",
+               (t["task_id"],))
+    repo_workflows.set_status(db, wf, "blocked")
+    repo_commands.insert_command(db, "apply_plan",
+                                 {"workflow_id": wf, "plan": PLAN}, "web-ui")
+    assert drain_commands(db) == 1
+    row = repo_tasks.get_task(db, t["task_id"])
+    assert row["status"] == "pending"
+    assert row["attempt"] == 0
+
+
 def test_apply_plan_target_fallback(db):
     wf = _wf(db)
     repo_commands.insert_command(db, "apply_plan", {"plan": PLAN}, "web-ui",

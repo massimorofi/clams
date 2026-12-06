@@ -80,6 +80,58 @@ def test_missing_tool_name_parses_shell_errors():
     assert _missing_tool_name(None) == ""
 
 
+def test_missing_tool_name_takes_last_shell_error():
+    """Informational 'X: not found' echoes must not shadow the real one:
+    the shell's own error for the failing command is the last such line."""
+    out = ("ccache: not found\n"
+           "./scripts/verify.sh: 4: yarn: not found\n")
+    assert _missing_tool_name(out) == "yarn"
+    # mid-sentence mentions that don't end the line are not shell errors
+    assert _missing_tool_name("error: log said 'foo: not found' earlier") == ""
+
+
+def test_gate_installs_second_missing_tool_after_rerun(repo, monkeypatch):
+    """`npm ci && rg ...` with both absent: the rerun's 127 names a different
+    tool than the first pass. The gate must re-parse and install that one
+    too, not tag the already-installed first tool."""
+    ws, base_sha = repo
+    seq = iter([
+        (127, "/bin/sh: 1: npm: not found", ""),
+        (127, "/bin/sh: 1: rg: not found", ""),
+        (0, "done\n", ""),
+    ])
+    monkeypatch.setattr(EvidenceGate, "_exec",
+                        lambda self, cmd, wt: next(seq))
+    installed = []
+    monkeypatch.setattr(evidence_mod, "_apt_install",
+                        lambda pkgs: installed.append(pkgs) or True)
+    ev = _gate().run(ws, _brief("npm ci && rg -q x f"), base_ref=base_sha)
+    assert installed == [("nodejs", "npm"), ("ripgrep",)]
+    entry = _run_entry(ev)
+    assert entry["auto_installed"] == "npm,rg"
+    assert entry["ok"] is True and "missing_tool" not in entry
+    assert ev["passed"] is True
+
+
+def test_failed_install_memoized_across_checks(repo, monkeypatch):
+    """A dead mirror must cost one apt attempt per tool per task, not one
+    per check — each attempt is minutes of single-capacity runner stall."""
+    ws, base_sha = repo
+    monkeypatch.setattr(
+        EvidenceGate, "_exec",
+        lambda self, cmd, wt: (127, "/bin/sh: 1: jq: not found", ""))
+    calls = []
+    monkeypatch.setattr(evidence_mod, "_apt_install",
+                        lambda pkgs: calls.append(pkgs) or False)
+    brief = {"run": ["jq --version", "jq --version"],
+             "writable": ["*.py"], "forbidden": []}
+    ev = _gate().run(ws, brief, base_ref=base_sha)
+    assert len(calls) == 1
+    entries = [c for c in ev["checks"] if c.get("check") == "run"]
+    assert len(entries) == 2
+    assert all(e["missing_tool"] == "jq" for e in entries)
+
+
 def test_gate_tags_absent_tool(repo):
     """A real missing binary outside the allowlist: exit 127 is recorded as
     `missing_tool`, so the runner can classify it config-class and stop."""

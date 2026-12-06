@@ -29,8 +29,12 @@ from ..contracts import is_vacuous_check
 from .scope import check_scope
 from .worktree import WorktreeManager
 
-#: `/bin/sh: 1: npm: not found` / `bash: npm: command not found`
-_MISSING_TOOL_RE = re.compile(r"([\w.+-]+): (?:not found|command not found)")
+#: `/bin/sh: 1: npm: not found` / `bash: npm: command not found`.
+#: End-of-line anchored and last-match-wins: a script may echo informational
+#: "X: not found" text mid-run (an optional-dependency probe), but the shell's
+#: own error for the command that produced exit 127 is the last such line.
+_MISSING_TOOL_RE = re.compile(
+    r"([\w.+-]+): (?:not found|command not found)[ \t]*$", re.M)
 
 #: Binaries the gate may install itself when a plan's check needs one that is
 #: absent (binary -> apt packages). The executor container runs as root with
@@ -58,20 +62,26 @@ _AUTO_INSTALL = {
 
 
 def _missing_tool_name(output: str) -> str:
-    m = _MISSING_TOOL_RE.search(output or "")
-    return m.group(1) if m else ""
+    ms = _MISSING_TOOL_RE.findall(output or "")
+    return ms[-1] if ms else ""
 
 
 def _apt_install(packages: tuple[str, ...]) -> bool:
-    """Best-effort one-shot apt install for a check's missing tool."""
+    """Best-effort one-shot apt install for a check's missing tool.
+
+    Timeouts stay well under the runner's 600s running lease: the heartbeat
+    is stopped while the gate runs, so a slow mirror must fail back into the
+    gate's own bookkeeping, not into a lease expiry that requeues the task
+    under a still-running attempt.
+    """
     try:
         r = subprocess.run(["apt-get", "update"], capture_output=True,
-                           text=True, timeout=300)
+                           text=True, timeout=120)
         if r.returncode != 0:
             return False
         r = subprocess.run(
             ["apt-get", "install", "-y", "--no-install-recommends", *packages],
-            capture_output=True, text=True, timeout=600)
+            capture_output=True, text=True, timeout=300)
         return r.returncode == 0
     except Exception:  # noqa: BLE001 - install is best-effort
         return False
@@ -86,6 +96,10 @@ class EvidenceGate:
         self.wt = wt
         self.command_timeout_s = command_timeout_s
         self._installed: set[str] = set()
+        # failed installs are memoized too: a dead mirror must cost one apt
+        # attempt per tool per task, not one per check (each attempt is
+        # minutes of single-capacity runner stall)
+        self._install_failed: set[str] = set()
 
     def _exec(self, cmd: str, worktree: Path) -> tuple[Optional[int], str, str]:
         """Run one check command. Returns (rc, output, error_detail).
@@ -151,22 +165,39 @@ class EvidenceGate:
                 entry["vacuous"] = True
             rc, output, err = self._exec(cmd, worktree)
             if rc == 127 and not err:
-                tool = _missing_tool_name(output)
-                if tool and tool in _AUTO_INSTALL and tool not in self._installed:
-                    # A missing binary is an environment gap, not the agent's
-                    # fault: the gate container is root with network, so it
-                    # installs the tool once and reruns the check.
-                    if _apt_install(_AUTO_INSTALL[tool]):
-                        self._installed.add(tool)
-                        entry["auto_installed"] = tool
-                        rc, output, err = self._exec(cmd, worktree)
-                if rc == 127 and tool:
-                    # still missing (not in the allowlist, or the install
-                    # failed): tag it so the runner fails the task fast
-                    # instead of burning the attempt ladder on a check that
-                    # can only repeat (claudio-vscode #1: 3 attempts x 2 plans
-                    # all died on `npm: not found`).
-                    entry["missing_tool"] = tool
+                # A missing binary is an environment gap, not the agent's
+                # fault: the gate container is root with network, so it
+                # installs allowlisted tools and reruns the check. Bounded at
+                # two installs per check, re-parsing after every rerun — the
+                # rerun may exit 127 on a *different* tool than the first pass
+                # (`npm ci && rg ...` with both absent), and a stale name would
+                # tag an installed tool and skip the one still missing.
+                installed_here: list[str] = []
+                for _ in range(2):
+                    tool = _missing_tool_name(output)
+                    if (not tool or tool not in _AUTO_INSTALL
+                            or tool in self._installed
+                            or tool in self._install_failed):
+                        break
+                    if not _apt_install(_AUTO_INSTALL[tool]):
+                        self._install_failed.add(tool)
+                        break
+                    self._installed.add(tool)
+                    installed_here.append(tool)
+                    rc, output, err = self._exec(cmd, worktree)
+                    if rc != 127 or err:
+                        break
+                if installed_here:
+                    entry["auto_installed"] = ",".join(installed_here)
+                if rc == 127 and not err:
+                    tool = _missing_tool_name(output)
+                    if tool:
+                        # still missing (not allowlisted, install failed, or a
+                        # third tool): tag it so the runner fails the task
+                        # fast instead of burning the attempt ladder on a
+                        # check that can only repeat (claudio-vscode #1: 3
+                        # attempts x 2 plans all died on `npm: not found`).
+                        entry["missing_tool"] = tool
             if err:
                 entry.update(ok=False, detail=err)
             else:

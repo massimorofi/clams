@@ -112,7 +112,7 @@ function Line({ label, value }: { label: string; value: number }) {
  * operator believes the command was sent — three replans on 2026-12-06 never
  * reached the API this way. An overlay always renders.
  */
-function ActionConfirmDialog({
+export function ActionConfirmDialog({
   title,
   body,
   confirmLabel,
@@ -127,6 +127,16 @@ function ActionConfirmDialog({
   onConfirm: () => void;
   onClose: () => void;
 }) {
+  // Escape must dismiss: window.confirm cancelled on Esc, and the codebase's
+  // own overlays (Activity/Sidebar drawers) all handle it. Without this the
+  // only exit is finding the ✕.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div
@@ -158,12 +168,14 @@ function ActionConfirmDialog({
         <div className="flex justify-end gap-2">
           <button
             onClick={onClose}
+            autoFocus={danger}
             className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             Dismiss
           </button>
           <button
             onClick={onConfirm}
+            autoFocus={!danger}
             className={`rounded-md px-3 py-1.5 text-sm font-medium text-white ${
               danger
                 ? 'bg-rose-600 hover:bg-rose-700'

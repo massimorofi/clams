@@ -598,6 +598,12 @@ def create_app(settings, *, claudio_p: Optional[ClaudioClient] = None,
             target = (spa / path).resolve()
             root = spa.resolve()
             if path and target.is_file() and str(target).startswith(str(root)):
+                # a direct GET /index.html must revalidate too — same stale-
+                # bundle failure mode as the fallback branch below; hashed
+                # assets keep their default caching (filename changes per build)
+                if target.name == "index.html":
+                    return FileResponse(target,
+                                        headers={"Cache-Control": "no-cache"})
                 return FileResponse(target)
             index = root / "index.html"
             if index.exists():

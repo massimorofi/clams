@@ -493,6 +493,12 @@ def _apply_plan(conn, payload: dict, issuer: str,
     # the parent here silently disabled sub-issue creation. Each task gets its
     # own sub-issue number via the outbox callback.
     res = reconcile.apply_replanned_plan(conn, wf_id, planned, actor=issuer)
+    # same revival the planner's replan paths make (plan.py): a re-proposed
+    # title that previously failed keeps its task_id but must return to the
+    # queue, or set_plan flips the workflow to 'running' around a terminal
+    # row that is never dispatched and the budget burns with zero execution
+    from .plan import _revive_reused
+    _revive_reused(conn, res)
     repo_workflows.set_plan(conn, wf_id, plan.model_dump(), status="running")
     log.info("apply_plan on %s by %s: %d tasks", wf_id, issuer, len(plan.tasks))
     return {"workflow": wf_id, "tasks": len(plan.tasks),

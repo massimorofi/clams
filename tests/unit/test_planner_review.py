@@ -227,6 +227,26 @@ def test_blocked_only_workflow_blocks_with_alert(db):
     assert "t2" in reason["detail"]
 
 
+def test_blocked_gh_comment_matches_recorded_reason(db):
+    """The GitHub comment must not contradict the recorded reason: stranded
+    tasks block with zero replans spent, and telling the operator to replan
+    sends them down the path that discards landed work."""
+    from clams import fixgate
+    from clams.db import repo_outbox
+    from clams.planner.review import _project_blocked
+    s = Settings(_env_file=None)
+    pid = repo_projects.upsert_project(db, "o/r")
+    wf = repo_workflows.create_workflow(db, pid, "github", "g", 5)
+    repo_workflows.set_failure(db, wf, fixgate.FailureReason(
+        code=fixgate.CODE_TASKS_STRANDED, issue_ref="#5",
+        detail="[blocked] t2").to_dict())
+    _project_blocked(db, wf, s)
+    due = repo_outbox.claim_due(db)
+    body = next(json.loads(d["payload"])["body"] for d in due
+                if d["kind"] == "gh_comment")
+    assert "need a human" in body and "exhausting replans" not in body
+
+
 def test_review_skips_workflow_mid_planning(db):
     from clams.planner.review import review_workflow
     s = Settings(_env_file=None)
