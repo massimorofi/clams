@@ -392,11 +392,11 @@ export function WorkflowDetailView({
           and moves to <span className="font-mono">running</span> on its own — no action needed here.
         </div>
       )}
-      {data.status === 'failed' && data.failure_reason && (
+      {(data.status === 'failed' || data.status === 'blocked') && data.failure_reason && (
         <div className="rounded-md border border-rose-300 bg-rose-50 px-4 py-3 text-sm dark:border-rose-800 dark:bg-rose-950">
           <div className="flex flex-wrap items-baseline gap-2">
             <span className="font-semibold text-rose-800 dark:text-rose-200">
-              Why this issue was not fixed
+              {data.status === 'blocked' ? 'Why this workflow is blocked' : 'Why this issue was not fixed'}
             </span>
             <span className="rounded bg-rose-100 px-1.5 py-0.5 font-mono text-xs text-rose-700 dark:bg-rose-900 dark:text-rose-300">
               {data.failure_reason.code}

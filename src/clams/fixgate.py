@@ -62,6 +62,10 @@ REQUIRED_KINDS = (KIND_REGRESSION_TEST, KIND_VERIFICATION)
 CODE_FIX_VERIFICATION_MISSING = "fix_verification_missing"
 CODE_FIX_VERIFICATION_REJECTED = "fix_verification_rejected"
 CODE_UNSPECIFIED_FAILURE = "failure_unspecified"
+#: Recorded when the planner could not produce a valid plan and the workflow
+#: was parked in 'blocked' — the reason is stored in ``detail`` so the UI can
+#: show why a zero-task workflow is stuck instead of rendering it as empty.
+CODE_PLAN_VALIDATION_FAILED = "plan_validation_failed"
 
 
 @dataclass
@@ -102,11 +106,18 @@ class FailureReason:
     issue_ref: str = ""
     missing: list[str] = field(default_factory=list)
     rejected: list[RejectedEvidence] = field(default_factory=list)
+    #: Free-text explanation used by non-gate codes (e.g.
+    #: ``plan_validation_failed``); when set it replaces the gate's fixed
+    #: "could not be verified as fixed" sentence.
+    detail: str = ""
 
     def render(self) -> str:
         """Human-readable rendering (Go: Error()). Never empty for a
         gate-produced value."""
-        parts = [f"{self.code}: workflow could not be verified as fixed"]
+        if self.detail:
+            parts = [f"{self.code}: {self.detail}"]
+        else:
+            parts = [f"{self.code}: workflow could not be verified as fixed"]
         if self.issue_ref:
             parts.append(f" (issue {self.issue_ref})")
         if self.missing:
@@ -126,6 +137,8 @@ class FailureReason:
             out["missing"] = list(self.missing)
         if self.rejected:
             out["rejected"] = [r.to_dict() for r in self.rejected]
+        if self.detail:
+            out["detail"] = self.detail
         return out
 
     @classmethod
@@ -140,7 +153,8 @@ class FailureReason:
         return cls(code=str(data.get("code", "")),
                    issue_ref=str(data.get("issue_ref", "")),
                    missing=[str(m) for m in (data.get("missing") or [])],
-                   rejected=rejected)
+                   rejected=rejected,
+                   detail=str(data.get("detail", "")))
 
 
 def normalize_issue_ref(ref: str) -> str:

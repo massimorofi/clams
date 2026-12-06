@@ -213,16 +213,20 @@ export interface FailureReason {
   issue_ref?: string;
   missing?: string[];
   rejected?: RejectedEvidence[];
+  /** Free-text explanation for non-gate codes (e.g. plan_validation_failed). */
+  detail?: string;
 }
 
 export interface WorkflowDetail extends Workflow {
   tasks: TaskSummary[];
   /**
-   * Present only when `status === 'failed'`: the structured reason recorded
-   * by the fix-verification gate (code, issue_ref, still-missing evidence
-   * kinds, rejected evidence) and its human-readable rendering. The backend
-   * always populates both for a failure (fallback code `failure_unspecified`
-   * when no reason was recorded) and omits them otherwise.
+   * Present when `status === 'failed'` (the structured reason recorded by
+   * the fix-verification gate: code, issue_ref, still-missing evidence
+   * kinds, rejected evidence) and for `status === 'blocked'` when planning
+   * failed (`plan_validation_failed`, with the validation error in `detail`).
+   * The backend always populates both for a failure (fallback code
+   * `failure_unspecified` when no reason was recorded) and omits them
+   * otherwise.
    */
   failure_reason?: FailureReason | null;
   failure_message?: string | null;

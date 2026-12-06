@@ -11,7 +11,7 @@ import re
 import uuid
 from typing import Any, Optional
 
-from .. import contracts, prompts
+from .. import contracts, fixgate, prompts
 from ..claudio_client import ClaudioUnavailable
 from ..contracts import Plan, PlanTask, PlanValidationError, validate_plan
 from ..config import MAX_PLAN_TASKS
@@ -299,6 +299,16 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
             return "planning"
         with immediate(conn):
             repo_workflows.set_status(conn, workflow_id, "blocked")
+            # A blocked workflow has no tasks and no gate verdict, so without
+            # this the UI shows an empty detail page and the operator cannot
+            # tell why it is stuck. The validation error becomes the workflow's
+            # structured failure reason, surfaced by the API and the UI.
+            reason = fixgate.FailureReason(
+                code=fixgate.CODE_PLAN_VALIDATION_FAILED,
+                issue_ref=(f"#{wf['gh_issue_number']}"
+                           if wf["gh_issue_number"] else ""),
+                detail=(errors[-1] if errors else "unknown")[:400])
+            repo_workflows.set_failure(conn, workflow_id, reason.to_dict())
             repo_alerts.raise_alert(conn, "plan", "error",
                                     f"workflow {workflow_id} unplanable: "
                                     f"{errors[-1] if errors else 'unknown'}")
@@ -310,6 +320,9 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
         return "blocked"
 
     with immediate(conn):
+        # a workflow that was blocked and is now planned (e.g. after an
+        # operator replan) must not keep serving the stale block reason
+        repo_workflows.set_failure(conn, workflow_id, None)
         # replan swap: the fresh plan is reconciled into the existing task set
         # rather than replacing it. Deleting the old rows minted a new task_id
         # per replan, which made the gh_subissue outbox key look unseen and

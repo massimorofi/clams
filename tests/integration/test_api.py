@@ -120,6 +120,31 @@ def test_workflow_detail_failed_without_reason_falls_back(client):
     assert d["failure_message"]
 
 
+def test_workflow_detail_blocked_carries_plan_reason(client):
+    """A workflow blocked by plan validation explains itself: the recorded
+    plan_validation_failed reason (validation error in detail) is served.
+    A blocked workflow without a recorded reason carries nothing — blocked
+    predates any verdict, so there is no invented fallback."""
+    c, conn = client
+    wf, _, _ = _seed(conn)
+    reason = {"code": "plan_validation_failed", "issue_ref": "#3",
+              "detail": "task 1 ('x') has a verification command that can "
+                        "pass without proving the feature works"}
+    repo_workflows.set_status(conn, wf, "blocked")
+    repo_workflows.set_failure(conn, wf, reason)
+    d = c.get(f"/api/v1/workflows/{wf}").json()
+    assert d["failure_reason"] == reason
+    assert d["failure_message"].startswith("plan_validation_failed:")
+    assert "verification command" in d["failure_message"]
+    assert "(issue #3)" in d["failure_message"]
+    assert "failure_reason_json" not in d
+    # blocked without a reason -> fields omitted, no fallback invented
+    repo_workflows.set_failure(conn, wf, None)
+    d = c.get(f"/api/v1/workflows/{wf}").json()
+    assert "failure_reason" not in d
+    assert "failure_message" not in d
+
+
 def test_task_detail(client):
     c, conn = client
     _, t1, _ = _seed(conn)

@@ -170,6 +170,25 @@ def test_failure_reason_from_dict_tolerates_garbage():
     assert [r.kind for r in reason.rejected] == ["k"]
 
 
+def test_failure_reason_detail_roundtrip():
+    """Non-gate codes carry a free-text detail that replaces the gate's
+    fixed sentence in the rendering (plan_validation_failed shape)."""
+    r = FailureReason(code="plan_validation_failed", issue_ref="#278",
+                      detail="task 1 has a verification command: grep -rq x .")
+    d = r.to_dict()
+    assert d["detail"] == r.detail
+    back = FailureReason.from_dict(d)
+    assert back.detail == r.detail
+    msg = back.render()
+    assert msg.startswith("plan_validation_failed: task 1")
+    assert "(issue #278)" in msg
+    # gate codes without detail keep the original rendering and wire shape
+    g = FailureReason(code=CODE_FIX_VERIFICATION_MISSING, issue_ref=ISSUE)
+    assert "detail" not in g.to_dict()
+    assert g.render().startswith(
+        f"{CODE_FIX_VERIFICATION_MISSING}: workflow could not be verified")
+
+
 # ------------------------------------------------------------- db-backed
 def _seed_workflow(db, issue=201, checks=None):
     pid = repo_projects.upsert_project(db, "o/r")

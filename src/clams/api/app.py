@@ -784,11 +784,15 @@ def _add_failure_reason(d: dict) -> None:
     ``failure_message`` — when no reason was recorded (a workflow that
     failed before the gate existed, or through a path that records none)
     the fallback code ``failure_unspecified`` is served, so the field is
-    never missing and never empty for a failure. Non-failed workflows carry
-    neither field (the raw ``failure_reason_json`` column is dropped).
+    never missing and never empty for a failure. A blocked workflow carries
+    the reason recorded when planning failed (``plan_validation_failed``)
+    when one exists, and nothing otherwise — blocked predates any verdict,
+    so there is no fallback to invent. Other workflows carry neither field
+    (the raw ``failure_reason_json`` column is dropped).
     """
     raw = d.pop("failure_reason_json", None)
-    if d.get("status") != "failed":
+    status = d.get("status")
+    if status not in ("failed", "blocked"):
         return
     reason = None
     if raw:
@@ -797,6 +801,8 @@ def _add_failure_reason(d: dict) -> None:
         except (TypeError, ValueError):
             reason = None
     if not isinstance(reason, dict) or not reason.get("code"):
+        if status == "blocked":
+            return
         reason = {"code": "failure_unspecified"}
         if d.get("gh_issue_number"):
             reason["issue_ref"] = f"#{d['gh_issue_number']}"

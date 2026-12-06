@@ -90,6 +90,37 @@ def test_plan_blocked_after_two_bad(db):
     assert repo_alerts.open_count(db) == 1
 
 
+def test_plan_blocked_records_failure_reason(db):
+    """A workflow parked in 'blocked' carries the validation error as its
+    structured failure reason (claudio#278/#283/#284): the UI detail page
+    must be able to explain the empty task list instead of showing nothing."""
+    wf = _wf(db)
+    s = Settings(_env_file=None)
+    bad = json.dumps({"tasks": [{
+        "title": "add guidance", "objective": "document it",
+        "acceptance": "text present",
+        "run": ["grep -rqF 'Prefer targeted edits' docs/"],
+        "writable": ["docs/**"], "forbidden": [], "depends_on": []}]})
+    assert plan_workflow(db, ScriptedP([bad, bad]), s, wf, "o/r") == "blocked"
+    row = repo_workflows.get_workflow(db, wf)
+    reason = json.loads(row["failure_reason_json"])
+    assert reason["code"] == "plan_validation_failed"
+    assert reason["issue_ref"] == "#1"
+    assert "grep" in reason["detail"]
+
+
+def test_plan_success_clears_stale_block_reason(db):
+    """After an operator replan lifts a blocked workflow and planning
+    succeeds, the stale block reason must not keep being served."""
+    wf = _wf(db)
+    s = Settings(_env_file=None)
+    assert plan_workflow(db, ScriptedP(["garbage", "garbage"]), s,
+                         wf, "o/r") == "blocked"
+    assert repo_workflows.get_workflow(db, wf)["failure_reason_json"]
+    assert plan_workflow(db, ScriptedP([GOOD]), s, wf, "o/r") == "running"
+    assert repo_workflows.get_workflow(db, wf)["failure_reason_json"] is None
+
+
 # ------------------------------------------- transient infra must not wedge (§13)
 # Regression for workflow 5dba1d8b (claudio#136): a momentary claudio-planner
 # outage parked a zero-task, no-plan workflow in 'blocked' — a dead end the
