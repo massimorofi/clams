@@ -202,9 +202,11 @@ def test_changed_improvement_is_reanalyzed_alone(conn):
     state_before = analysis.load_state(conn)
     rows_before = analysis.list_results(conn)
 
-    conn.execute(
-        "UPDATE improvement_proposals SET detail=? WHERE id=1",
-        ("Rewritten: the lease died while the session was still growing.",))
+    # the canonical content-change path: update_detail re-derives the stored
+    # content hash, which is what marks the row as changed for the next pass.
+    assert repo.update_detail(
+        conn, 1,
+        "Rewritten: the lease died while the session was still growing.")
 
     result = analysis.analyze_backlog(conn)
 

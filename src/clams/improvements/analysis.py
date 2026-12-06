@@ -20,12 +20,15 @@ union-find so transitive links still become one group, and grouping never
 crosses targets.
 
 Incremental by design. Every collected improvement carries a **content hash**
-(sha256 over its normalized target/title/detail) persisted in
-``improvement_analysis_state``, one row per improvement. Each run
+(sha256 over its normalized content, stored on the row by 029) and a
+``last_analyzed_at`` stamp, and the hash actually analyzed in each pass is
+recorded per improvement in ``improvement_analysis_state``. Each run
 
-1. selects only the improvements **added or changed** since the previous
-   successful analysis (recorded hash != current content hash),
-2. records the analyzed hash for **every item it processes**, and
+1. selects only the improvements **never analyzed** (``last_analyzed_at`` is
+   null) or **changed** since the previous analysis (the stored content hash
+   differs from the hash recorded at the last analysis),
+2. records the analyzed hash and stamps ``last_analyzed_at`` on **every item
+   it processes**, and
 3. applies its consolidations **idempotently**: a proposal is identified by
    ``sha256(target | normalized title)`` and stored in
    ``improvement_analysis_results`` under a ``UNIQUE`` key, so a consolidation
@@ -37,8 +40,9 @@ new improvement makes the next run analyze only that item.
 
 Everything the pass writes lives in the two tables this module owns (created
 by :func:`ensure_schema`, statement-by-statement so it is safe inside an
-open transaction); the collected queue itself is never mutated — absorbed
-members stay queued for the operator's existing dismiss/file actions.
+open transaction); on the collected queue it only stamps the analysis fields
+(``last_analyzed_at``, plus a missing ``content_hash``) — absorbed members
+stay queued for the operator's existing dismiss/file actions.
 """
 from __future__ import annotations
 
@@ -146,13 +150,20 @@ def improvement_key(record: Any) -> str:
 
 
 def content_hash(record: Any) -> str:
-    """The semantic content hash of one collected improvement.
+    """The content hash of one collected improvement, as the pass sees it.
 
-    sha256 over the normalized target, title and detail: a re-wording that
-    normalization folds (case, punctuation, stop words) is the same content
-    and is not re-analyzed, while any change the analysis would actually see
-    produces a new hash.
+    The stored ``content_hash`` column (029) is the row's content identity —
+    derived at intake and re-derived whenever compaction rewrites the detail —
+    so it is what the pass compares against the hash recorded at the last
+    analysis. A record without a stored hash (a posted or legacy row) falls
+    back to sha256 over the normalized target, title and detail: a re-wording
+    that normalization folds (case, punctuation, stop words) is the same
+    content and is not re-analyzed, while any change the analysis would
+    actually see produces a new hash.
     """
+    stored = _field(record, "content_hash").strip()
+    if stored:
+        return stored
     seed = (f"{_target(record)}|{normalize_text(_field(record, 'title'))}"
             f"|{normalize_text(_field(record, 'detail'))}")
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()
@@ -491,10 +502,11 @@ def analyze_backlog(conn, backlog: Optional[Iterable[Any]] = None, *,
 
     *backlog* defaults to the canonical queue (``improvement_proposals``,
     every status; terminal rows are skipped). Each run selects only the
-    improvements whose content hash is missing or differs from the recorded
-    analyzed hash — added or changed since the previous successful analysis —
-    groups them, applies one consolidation per group idempotently, and
-    records the analyzed hash for every item it processed. An unchanged
+    improvements whose ``last_analyzed_at`` is null (never analyzed) or whose
+    stored content hash differs from the hash recorded at the previous
+    analysis — added or changed since then — groups them, applies one
+    consolidation per group idempotently, records the analyzed hash and
+    stamps ``last_analyzed_at`` on every item it processed. An unchanged
     backlog selects nothing: zero new proposals, stored results untouched.
 
     The thresholds default to the module constants; non-positive values are
@@ -526,8 +538,15 @@ def analyze_backlog(conn, backlog: Optional[Iterable[Any]] = None, *,
     result = IncrementalResult(scanned=len(records), skipped=skipped)
     state = load_state(conn)
     hashes = {improvement_key(rec): content_hash(rec) for rec in candidates}
-    selected = [rec for rec in candidates
-                if state.get(improvement_key(rec)) != hashes[improvement_key(rec)]]
+
+    def _in_analysis_scope(rec: Any) -> bool:
+        """Never analyzed (no ``last_analyzed_at``) or changed since."""
+        if not _field(rec, "last_analyzed_at").strip():
+            return True
+        key = improvement_key(rec)
+        return state.get(key) != hashes[key]
+
+    selected = [rec for rec in candidates if _in_analysis_scope(rec)]
     result.selected = [improvement_key(rec) for rec in selected]
 
     if selected:
@@ -547,6 +566,13 @@ def analyze_backlog(conn, backlog: Optional[Iterable[Any]] = None, *,
         # already applied — the hash marks it analyzed, not unproposed.
         record_state(conn, {improvement_key(rec): hashes[improvement_key(rec)]
                             for rec in selected}, analyzed_at=stamp)
+        # and the queue row itself carries the stamp: last_analyzed_at plus
+        # the analyzed hash on rows that were missing one.
+        stamped = [(int(_field(rec, "id")), hashes[improvement_key(rec)])
+                   for rec in selected
+                   if _field(rec, "id").strip().isdigit()]
+        if stamped:
+            repo_improvements.mark_analyzed(conn, stamped, analyzed_at=stamp)
 
     result.improvements = list_results(conn)
     log.info("incremental improvement analysis: scanned %d, skipped %d, "

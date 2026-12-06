@@ -37,7 +37,9 @@ stable sha256 over the normalized improvement content
 and case-folded), so identical content always hashes identically and any
 content change changes the hash; ``last_analyzed_at`` is the UTC timestamp of
 the last time that content was produced or rewritten (intake at insert,
-compaction merge at :func:`update_detail`). :func:`insert_proposal` computes
+compaction merge at :func:`update_detail`) or last consumed by the analysis
+pass (:func:`mark_analyzed`, which also fills in a hash a legacy row is
+missing). :func:`insert_proposal` computes
 both when the caller does not pass them, and :func:`backfill_content_hashes`
 fills them onto rows collected before the migration — ``ensure_schema`` runs
 it after growing the columns, so an upgraded store is hashed without a
@@ -415,6 +417,29 @@ def update_detail(conn: sqlite3.Connection, proposal_id: int,
          content_hash_for(row["title"], detail, row["kind"], row["target"]),
          now_s(), int(proposal_id)))
     return cur.rowcount > 0
+
+
+def mark_analyzed(conn: sqlite3.Connection,
+                  items: Iterable[tuple[int, str]], *,
+                  analyzed_at: str) -> int:
+    """Stamp the analysis pass onto the given proposals.
+
+    ``items`` is an iterable of ``(proposal_id, analyzed_content_hash)``
+    pairs: each row's ``last_analyzed_at`` becomes ``analyzed_at``, and a row
+    still missing its ``content_hash`` (a legacy row the backfill never
+    reached) is filled with the hash that was just analyzed. A row whose hash
+    is already stored keeps it — the hash tracks the content, which has not
+    changed since the pass read it. Returns the number of rows stamped.
+    """
+    rows = [(str(analyzed_at), str(digest or ""), int(proposal_id))
+            for proposal_id, digest in items]
+    if not rows:
+        return 0
+    conn.executemany(
+        f"UPDATE {TABLE} SET last_analyzed_at=?,"
+        " content_hash=CASE WHEN content_hash='' THEN ? ELSE content_hash END"
+        " WHERE id=?", rows)
+    return len(rows)
 
 
 def set_decision(conn: sqlite3.Connection, ids: Iterable[int],
