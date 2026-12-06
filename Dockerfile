@@ -13,6 +13,13 @@ RUN npm run build
 # the binaries run unmodified.
 FROM node:22-bookworm AS nodebin
 
+# Go toolchain for the evidence gate, same invariant as node above: claudio
+# is a Go repo, and #283's first plan had to drop `go build ./...` checks
+# after the gate answered 127 — Go changes were then merged without ever
+# being compiled. GOTOOLCHAIN=auto (the default) lets go fetch a newer
+# toolchain itself if a repo's go.mod pins one; the runner has network.
+FROM golang:1.24-bookworm AS gobin
+
 FROM python:3.12-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git curl sqlite3 \
@@ -40,6 +47,9 @@ COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
 COPY --from=nodebin /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+COPY --from=gobin /usr/local/go /usr/local/go
+RUN ln -sf /usr/local/go/bin/go /usr/local/bin/go \
+    && ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
 COPY clamsctl /usr/local/bin/clamsctl
 RUN chmod +x /usr/local/bin/clamsctl
 ENTRYPOINT ["clams"]
