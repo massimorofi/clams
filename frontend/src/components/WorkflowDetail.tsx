@@ -392,6 +392,51 @@ export function WorkflowDetailView({
           and moves to <span className="font-mono">running</span> on its own — no action needed here.
         </div>
       )}
+      {data.status === 'failed' && data.failure_reason && (
+        <div className="rounded-md border border-rose-300 bg-rose-50 px-4 py-3 text-sm dark:border-rose-800 dark:bg-rose-950">
+          <div className="flex flex-wrap items-baseline gap-2">
+            <span className="font-semibold text-rose-800 dark:text-rose-200">
+              Why this issue was not fixed
+            </span>
+            <span className="rounded bg-rose-100 px-1.5 py-0.5 font-mono text-xs text-rose-700 dark:bg-rose-900 dark:text-rose-300">
+              {data.failure_reason.code}
+            </span>
+          </div>
+          {data.failure_message && (
+            <p className="mt-1 text-rose-800 dark:text-rose-200">{data.failure_message}</p>
+          )}
+          {(data.failure_reason.missing?.length ?? 0) > 0 && (
+            <div className="mt-2">
+              <span className="text-xs font-semibold uppercase tracking-wide text-rose-700 dark:text-rose-300">
+                Still missing
+              </span>
+              <ul className="mt-1 space-y-0.5">
+                {data.failure_reason.missing!.map((k) => (
+                  <li key={k} className="font-mono text-xs text-rose-800 dark:text-rose-200">
+                    {k}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {(data.failure_reason.rejected?.length ?? 0) > 0 && (
+            <div className="mt-2">
+              <span className="text-xs font-semibold uppercase tracking-wide text-rose-700 dark:text-rose-300">
+                Rejected evidence
+              </span>
+              <ul className="mt-1 space-y-1">
+                {data.failure_reason.rejected!.map((r, i) => (
+                  <li key={i} className="text-xs text-rose-800 dark:text-rose-200">
+                    <span className="font-mono">{r.kind}</span> <span className="font-mono">"{r.reference}"</span>
+                    {' — '}
+                    {r.reason}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
 
       <Card className="p-4">
         <InfoPanel

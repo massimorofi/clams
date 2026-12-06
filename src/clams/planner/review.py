@@ -5,7 +5,7 @@ import json
 import logging
 from typing import Optional
 
-from .. import contracts
+from .. import contracts, fixgate
 from ..db import (repo_alerts, repo_events, repo_executors, repo_outbox,
                   repo_questions, repo_tasks, repo_workflows)
 from ..db.conn import immediate
@@ -266,6 +266,30 @@ def _review_workflow(conn, workflow_id: str, settings,
                                               _wf_repo(conn, wf), "blocked")
         return
     if outcome == "done":
+        # Fix-verification gate (issue #201/#290): every task passed the
+        # activity gate, but that only proves commands exited 0 — not that
+        # the reported defect stopped reproducing. 'done' is reachable only
+        # through this line, so the gate runs here: without at least one
+        # accepted piece of concrete fix evidence the workflow fails closed,
+        # the structured reason is recorded and surfaced by the API/UI, and
+        # the issue stays open. No replan — the work is finished, it is the
+        # verification that is missing; a human decides what to re-task.
+        failure = fixgate.apply_gate(conn, workflow_id)
+        if failure is not None:
+            message = fixgate.FailureReason.from_dict(failure).render()
+            repo_workflows.set_status(conn, workflow_id, "failed")
+            repo_workflows.set_failure(conn, workflow_id, failure)
+            repo_events.append_event(conn, "workflow", workflow_id, "error",
+                                     message, failure)
+            repo_alerts.raise_alert(conn, "workflow", "error",
+                                    f"workflow {workflow_id} failed the "
+                                    f"fix-verification gate: {message}")
+            if gh_enabled:
+                from ..github import projection
+                projection.project_workflow_state(conn, workflow_id,
+                                                  _wf_repo(conn, wf), "failed")
+            return
+        repo_workflows.set_failure(conn, workflow_id, None)
         repo_workflows.set_status(conn, workflow_id, "done")
         repo_events.append_event(conn, "workflow", workflow_id, "info", "done")
         if getattr(settings, "merge_to_base_on_done", False):

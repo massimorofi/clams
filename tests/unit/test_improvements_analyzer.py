@@ -114,6 +114,14 @@ def workflow(db):
                                      "objective", "acceptance", {})
     for status in ("ready", "dispatched", "running", "success"):
         repo_tasks.transition(db, task_id, status)
+    # the fix-verification gate reads run checks from the stored result to
+    # let the workflow reach 'done' (see clams/fixgate.py)
+    db.execute(
+        "UPDATE tasks SET result_json=? WHERE task_id=?",
+        (json.dumps({"outcome": "success", "evidence": {
+            "passed": True,
+            "checks": [{"check": "run", "cmd": "pytest", "exit": 0,
+                        "output_tail": "1 passed"}]}}), task_id))
     return workflow_id
 
 

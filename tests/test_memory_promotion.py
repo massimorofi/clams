@@ -48,9 +48,15 @@ def _drive_to_terminal(db, s, *, outcome="success"):
     started = contracts.TaskStarted(task_id=t, attempt=a, lease_token=tok,
                                     executor_id="e1", session_ref="sess-1")
     assert apply_event(db, started, "m1", s) == "applied"
+    evidence = {"passed": outcome == "success", "summary": "did the thing"}
+    if outcome == "success":
+        # a real executor records its run checks; the fix-verification gate
+        # reads them to let the workflow reach 'done' (clams/fixgate.py)
+        evidence["checks"] = [{"check": "run", "cmd": "echo x", "exit": 0,
+                               "output_tail": "done"}]
     result = contracts.TaskResult(
         task_id=t, attempt=a, lease_token=tok, outcome=outcome,
-        evidence={"passed": outcome == "success", "summary": "did the thing"},
+        evidence=evidence,
         commit_sha="deadbeefcafe" if outcome == "success" else "",
         branch="clams/x", changed_files=["src/a.py"], log_tail="done",
         session_ref="sess-1")

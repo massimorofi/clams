@@ -1,20 +1,27 @@
 #!/bin/sh
 # verify_fix_gate.sh - static gate for the fix-verification work (issue #201).
 #
-# The gate environment has no Go toolchain (invoking `go` exits 127), so this
-# script verifies the fix-verification gate structurally with POSIX sh +
-# python3. It exits non-zero unless ALL of the following hold:
+# The gate is Python — it lives in the running system, not in a parallel
+# language nothing compiles or serves (the former Go reference package was
+# removed; keeping dead parallel code is exactly the clams#272 truth bug).
+# This script verifies the gate structurally with POSIX sh + python3, so it
+# runs anywhere without the project venv. It exits non-zero unless ALL of the
+# following hold:
 #
 #   1. docs/issue-201-root-cause.md exists and is non-empty.
-#   2. The Go success-transition path (Workflow.Complete in
-#      internal/workflow/workflow.go) is guarded by a fix-evidence check:
-#      `w.status = StatusSuccess` may only execute inside a conditional
-#      whose condition tests the accepted-evidence set.
-#   3. The failure path assigns a non-empty structured failure reason
-#      (`w.failure = <reason>` with a non-nil reason whose Code is set)
-#      and moves the workflow to StatusFailed.
-#   4. The gate unit test file internal/workflow/workflow_test.go exists
-#      and exercises the gate (Test functions calling Complete()).
+#   2. src/clams/fixgate.py defines the gate: validate_evidence,
+#      normalize_issue_ref, missing_kinds, apply_gate, and both failure
+#      codes (fix_verification_missing / fix_verification_rejected).
+#   3. The planner's sole success edge is guarded: in
+#      src/clams/planner/review.py the fix-verification gate runs BEFORE the
+#      workflow status is set to 'done', and the rejection path moves the
+#      workflow to 'failed' with a recorded structured reason (set_failure),
+#      an error event and an alert.
+#   4. The vacuous-check detector the gate reuses is still there:
+#      src/clams/contracts.py defines _VACUOUS_RUN_RE and is_vacuous_check.
+#   5. The persistence half exists: repo_workflows.set_failure and
+#      migrations/028_workflow_failure_reason.sql.
+#   6. tests/unit/test_fixgate.py exists and exercises the gate.
 #
 # Any missing marker fails the script.
 
@@ -34,9 +41,13 @@ import sys
 
 root = sys.argv[1]
 DOC = os.path.join(root, "docs", "issue-201-root-cause.md")
-GATE = os.path.join(root, "internal", "workflow", "workflow.go")
-EVIDENCE = os.path.join(root, "internal", "workflow", "evidence.go")
-TEST = os.path.join(root, "internal", "workflow", "workflow_test.go")
+GATE = os.path.join(root, "src", "clams", "fixgate.py")
+REVIEW = os.path.join(root, "src", "clams", "planner", "review.py")
+CONTRACTS = os.path.join(root, "src", "clams", "contracts.py")
+REPO = os.path.join(root, "src", "clams", "db", "repo_workflows.py")
+MIGRATION = os.path.join(root, "migrations",
+                         "028_workflow_failure_reason.sql")
+TEST = os.path.join(root, "tests", "unit", "test_fixgate.py")
 
 failures = []
 
@@ -58,57 +69,6 @@ def read(path):
         return None
 
 
-def strip_go(src):
-    """Remove comments and string/rune literals so brace matching is safe."""
-    out = []
-    i, n = 0, len(src)
-    while i < n:
-        c = src[i]
-        if c == "/" and i + 1 < n and src[i + 1] == "/":
-            j = src.find("\n", i)
-            i = n if j < 0 else j
-            continue
-        if c == "/" and i + 1 < n and src[i + 1] == "*":
-            j = src.find("*/", i + 2)
-            i = n if j < 0 else j + 2
-            continue
-        if c in ('"', "`", "'"):
-            q = c
-            i += 1
-            while i < n:
-                if q == '"' and src[i] == "\\":
-                    i += 2
-                    continue
-                if src[i] == q:
-                    i += 1
-                    break
-                i += 1
-            out.append('""')
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
-def func_body(src, header_re):
-    """Return the brace-delimited body of the first func matching header_re."""
-    m = re.search(header_re, src)
-    if not m:
-        return None
-    start = src.find("{", m.end() - 1)
-    if start < 0:
-        return None
-    depth = 0
-    for i in range(start, len(src)):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start:i + 1]
-    return None
-
-
 # --- 1. root-cause document ------------------------------------------------
 doc = read(DOC)
 if doc is None:
@@ -118,98 +78,93 @@ elif not doc.strip():
 else:
     ok("docs/issue-201-root-cause.md is non-empty (%d bytes)" % len(doc))
 
-# --- Go sources present (language must stay Go) -----------------------------
+# --- 2. the gate module ------------------------------------------------------
 gate_src = read(GATE)
 if gate_src is None:
-    fail("internal/workflow/workflow.go is missing (Go sources must be kept)")
-evid_src = read(EVIDENCE)
-if evid_src is None:
-    fail("internal/workflow/evidence.go is missing (Go sources must be kept)")
-
-if gate_src is not None:
-    clean = strip_go(gate_src)
-
-    body = func_body(
-        clean, r"func\s+\(\s*\w+\s+\*Workflow\s*\)\s+Complete\s*\(\s*\)\s+error\s*\{")
-    if body is None:
-        fail("no Workflow.Complete() gate function found in workflow.go")
-    else:
-        # --- 2. success transition guarded by the evidence check -----------
-        succ = re.search(r"\bw\.status\s*=\s*StatusSuccess\b", body)
-        if not succ:
-            fail("success-transition marker 'w.status = StatusSuccess' "
-                 "is absent from Complete()")
+    fail("src/clams/fixgate.py is missing (the fix-verification gate)")
+else:
+    for name in ("validate_evidence", "normalize_issue_ref", "missing_kinds",
+                 "apply_gate"):
+        if re.search(r"\bdef\s+" + name + r"\b", gate_src):
+            ok("fixgate defines " + name)
         else:
-            # Walk the body tracking if-conditions; the success assignment
-            # must sit inside a conditional testing the accepted evidence.
-            stack = []
-            guarded = False
-            evaluated = False
-            for m in re.finditer(r"\bif\b|\bfor\b|\bswitch\b|[{}]", body):
-                if not evaluated and m.start() >= succ.end():
-                    conds = [c for kind, _, c in stack if kind == "if"]
-                    guarded = any("accepted" in c or "evidence" in c
-                                  for c in conds)
-                    evaluated = True
-                tok = m.group(0)
-                if tok == "if":
-                    stack.append(["if", m.end(), ""])
-                elif tok in ("for", "switch"):
-                    stack.append([tok, m.end(), ""])
-                elif tok == "{":
-                    if stack and stack[-1][0] in ("if", "for", "switch") \
-                            and not stack[-1][2]:
-                        stack[-1][2] = body[stack[-1][1]:m.start()]
-                    else:
-                        stack.append(["block", m.end(), ""])
-                elif tok == "}":
-                    if stack:
-                        stack.pop()
-            if not guarded:
-                fail("success transition in Complete() is NOT guarded by a "
-                     "fix-evidence check (no enclosing if-condition tests "
-                     "the accepted-evidence set)")
-            elif guarded:
-                ok("success transition is guarded by the fix-evidence check")
-
-        # --- 3. failure path sets a non-empty structured reason ------------
-        assigns = re.findall(r"\bw\.failure\s*=\s*([^\n;]+)", body)
-        non_nil = [a for a in assigns if a.strip() != "nil"]
-        if not non_nil:
-            fail("failure path does not assign a failure reason "
-                 "('w.failure = <reason>' with a non-nil value is absent)")
-        elif not re.search(r"\b\w*[Rr]eason\.Code\s*=\s*\w+|\bCode\s*:\s*\w+",
-                           body):
-            fail("failure reason is not structured: no non-empty Code is "
-                 "assigned to the failure reason")
-        elif not re.search(r"\bw\.status\s*=\s*StatusFailed\b", body):
-            fail("failure path does not transition to StatusFailed")
+            fail("fixgate is missing " + name)
+    for code in ("fix_verification_missing", "fix_verification_rejected"):
+        if code in gate_src:
+            ok("fixgate declares failure code " + code)
         else:
-            ok("failure path assigns a non-empty structured failure reason "
-               "and transitions to failed")
-
-    pkg_clean = clean
-    if evid_src is not None:
-        pkg_clean = clean + "\n" + strip_go(evid_src)
-    if not re.search(r"\bfunc\s+ValidateEvidence\b", pkg_clean):
-        fail("ValidateEvidence (fix-evidence validation) is missing from the "
-             "workflow package sources")
+            fail("fixgate does not declare failure code " + code)
+    if "is_vacuous_check" in gate_src:
+        ok("fixgate reuses the vacuous-check detector")
     else:
-        ok("ValidateEvidence is present")
+        fail("fixgate does not reuse contracts.is_vacuous_check")
 
-# --- 4. gate unit tests ------------------------------------------------------
+# --- 3. the sole success edge is guarded -------------------------------------
+review_src = read(REVIEW)
+if review_src is None:
+    fail("src/clams/planner/review.py is missing")
+else:
+    call = re.search(r"fixgate\.apply_gate\(", review_src)
+    done = review_src.find('set_status(conn, workflow_id, "done")')
+    if call is None:
+        fail("review.py never calls fixgate.apply_gate: 'done' is not "
+             "guarded by the fix-verification gate")
+    elif done < 0:
+        fail("review.py has no set_status(..., \"done\") success edge to guard")
+    elif call.start() > done:
+        fail("the gate runs AFTER the success transition: 'done' is "
+             "reachable without fix evidence")
+    else:
+        ok("the fix-verification gate runs before the 'done' transition")
+    failed = re.search(r'set_status\(conn, workflow_id,\s*"failed"\)',
+                       review_src)
+    if failed is None or "set_failure(conn, workflow_id, failure)" not in review_src:
+        fail("the gate rejection path does not fail the workflow with a "
+             "recorded structured reason (set_status failed + set_failure)")
+    elif "append_event" not in review_src or "raise_alert" not in review_src:
+        fail("the gate rejection path records no error event / alert")
+    else:
+        ok("gate rejections land in 'failed' with a recorded reason, "
+           "event and alert")
+
+# --- 4. the vacuous-check detector stays in contracts ------------------------
+contracts_src = read(CONTRACTS)
+if contracts_src is None:
+    fail("src/clams/contracts.py is missing")
+elif "_VACUOUS_RUN_RE" not in contracts_src or \
+        not re.search(r"\bdef\s+is_vacuous_check\b", contracts_src):
+    fail("contracts.py no longer defines _VACUOUS_RUN_RE / is_vacuous_check "
+         "(the gate's vacuous-verification seed)")
+else:
+    ok("contracts.py keeps the vacuous-check detector")
+
+# --- 5. persistence half ------------------------------------------------------
+repo_src = read(REPO)
+if repo_src is None or not re.search(r"\bdef\s+set_failure\b", repo_src):
+    fail("repo_workflows.set_failure is missing (the structured reason "
+         "has nowhere to be recorded)")
+else:
+    ok("repo_workflows.set_failure exists")
+migration = read(MIGRATION)
+if migration is None or "failure_reason_json" not in migration:
+    fail("migrations/028_workflow_failure_reason.sql is missing or does not "
+         "add failure_reason_json")
+else:
+    ok("migration 028 adds workflows.failure_reason_json")
+
+# --- 6. gate tests ------------------------------------------------------------
 test_src = read(TEST)
 if test_src is None:
-    fail("internal/workflow/workflow_test.go (gate unit tests) is missing")
+    fail("tests/unit/test_fixgate.py (gate unit tests) is missing")
 else:
-    tests = re.findall(r"\bfunc\s+(Test\w+)\s*\(", test_src)
+    tests = re.findall(r"\bdef\s+(test_\w+)\s*\(", test_src)
     if not tests:
-        fail("workflow_test.go contains no Test functions")
-    elif "Complete(" not in test_src:
-        fail("workflow_test.go does not exercise the gate (no call to "
-             "Complete())")
+        fail("test_fixgate.py contains no test functions")
+    elif "apply_gate" not in test_src and "validate_evidence" not in test_src:
+        fail("test_fixgate.py does not exercise the gate "
+             "(no call to apply_gate/validate_evidence)")
     else:
-        ok("gate unit tests exist: %d Test function(s) exercising Complete()"
+        ok("gate unit tests exist: %d test function(s) exercising the gate"
            % len(tests))
 
 if failures:

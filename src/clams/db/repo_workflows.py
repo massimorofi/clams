@@ -49,6 +49,23 @@ def set_status(conn: sqlite3.Connection, workflow_id: str, status: str) -> None:
                  (status, utcnow_s(), workflow_id))
 
 
+def set_failure(conn: sqlite3.Connection, workflow_id: str,
+                reason: Optional[dict[str, Any]]) -> None:
+    """Record (or clear) the structured failure reason of a workflow.
+
+    ``reason`` is the dict produced by :func:`clams.fixgate.apply_gate` —
+    code, issue_ref, missing evidence kinds, rejected evidence with
+    reasons — stored as JSON in ``failure_reason_json`` (migration 028).
+    Passing None clears the column, so a workflow that later succeeds does
+    not keep serving a stale failure on the API.
+    """
+    conn.execute(
+        "UPDATE workflows SET failure_reason_json=?, updated_at=? "
+        "WHERE workflow_id=?",
+        (json.dumps(reason) if reason is not None else None,
+         utcnow_s(), workflow_id))
+
+
 def set_plan(conn: sqlite3.Connection, workflow_id: str, plan: dict[str, Any],
              status: str = "running") -> None:
     conn.execute(

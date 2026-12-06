@@ -95,23 +95,30 @@ Rules (fail-closed, mirroring the evidence gate's philosophy):
    postmortem and the GitHub projection can say *what could not be
    verified*, not just "failed".
 
-### Reference implementation
+### Implementation (Python)
 
-`internal/workflow` (Go, stdlib-only): `Workflow` state machine
-(`intake → planning → running → review → success|failed`), `FixEvidence`
-validation (`ValidateEvidence`), the vacuous-command port of
-`contracts.is_vacuous_check`, and `Complete()` — the gate that admits
-`success` only with accepted evidence and otherwise transitions to
-`failed` with a `FailureReason`. `TestWorkflowFailsWithoutFixVerification`
-proves a workflow that records no fix evidence ends in `failed` with a
-non-empty failure reason.
+The gate lives in the running system: `src/clams/fixgate.py` (ported from a
+short-lived Go reference package that was removed — a parallel language
+nothing compiles or serves only hides the truth, which is what clams#272 was
+about). It defines `FixEvidence` validation (`validate_evidence`, reusing
+`contracts.is_vacuous_check` for the vacuous-command rule), `FailureReason`
+(`code`, `issue_ref`, `missing[]`, `rejected[]`, with a non-empty rendered
+message) and `apply_gate`, which derives the workflow's evidence from the
+run checks its tasks already recorded in `tasks.result_json`.
 
-### Integration point in the Python runner
+The enforcement point is the planner's **sole success edge**: in
+`src/clams/planner/review.py`, `fixgate.apply_gate` runs before the only
+`set_status(..., "done")` write. Without accepted evidence the workflow
+lands in `failed` with the structured reason persisted on
+`workflows.failure_reason_json` (migration 028, `repo_workflows.set_failure`),
+an error event and an alert are raised, and the issue stays open. The
+control-plane API (`src/clams/api/app.py`) serves the reason as
+`failure_reason` / `failure_message` on every failed workflow (fallback code
+`failure_unspecified` when no reason was recorded), and the workflow view
+(`frontend/src/components/WorkflowDetail.tsx`) renders it so operators see
+exactly why an issue was not fixed.
 
-Where the gate plugs in once `src/` is in scope: `EvidenceGate.run()` gains
-a fifth mandatory check — *fix evidence present and accepted for
-`workflow.gh_issue_number`* — so `evidence["passed"]` (and therefore
-`on_result`'s `success` edge at `repo_tasks.py:726` and `workflow_outcome`'s
-`done`) cannot be reached without it; the structured reason flows through
-the existing `gate:<reason>` error code (`runner.py:651`) into the attempt
-record and the GitHub projection.
+`tests/unit/test_fixgate.py` proves a workflow that records no accepted fix
+evidence ends in `failed` with a non-empty failure reason, and
+`tests/unit/test_workflow_gate_review.py` proves the review path cannot
+reach `done` without passing the gate.

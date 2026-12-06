@@ -49,10 +49,14 @@ def _started(db, s, t, a, tok, msg_id="m1"):
 
 def _result(t, a, tok, *, outcome="success", **kw):
     kw.setdefault("commit_sha", "deadbeefcafe" if outcome == "success" else "")
+    evidence = {"passed": outcome == "success", "summary": "did the thing"}
+    if outcome == "success":
+        # a real executor records its run checks; the fix-verification gate
+        # reads them to let the workflow reach 'done' (clams/fixgate.py)
+        evidence["checks"] = [{"check": "run", "cmd": "echo x", "exit": 0,
+                               "output_tail": "done"}]
     return contracts.TaskResult(task_id=t, attempt=a, lease_token=tok,
-                                outcome=outcome,
-                                evidence={"passed": outcome == "success",
-                                          "summary": "did the thing"},
+                                outcome=outcome, evidence=evidence,
                                 branch="clams/x", changed_files=["src/a.py"],
                                 log_tail="done", session_ref="sess-1", **kw)
 

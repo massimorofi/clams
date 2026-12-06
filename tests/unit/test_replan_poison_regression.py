@@ -170,13 +170,20 @@ def _run_task(conn, tid: str, *, succeed: bool) -> sqlite3.Row:
                                         claimed["lease_token"], "exec-1",
                                         f"sess-{claimed['attempt']}")
         assert started is not None, "on_started was fenced"
+        result = {"outcome": "success" if succeed else "failure",
+                  "passed": succeed,
+                  "log_tail": "gate green" if succeed else "gate red: boom",
+                  "session_ref": f"sess-{claimed['attempt']}"}
+        if succeed:
+            # a real executor records its run checks; the fix-verification
+            # gate reads them to let the workflow reach 'done'
+            result["evidence"] = {
+                "passed": True,
+                "checks": [{"check": "run", "cmd": "pytest tests/x.py",
+                            "exit": 0, "output_tail": "gate green"}]}
         row = repo_tasks.on_result(
             conn, tid, claimed["attempt"], claimed["lease_token"],
-            "success" if succeed else "failure", succeed,
-            {"outcome": "success" if succeed else "failure",
-             "passed": succeed,
-             "log_tail": "gate green" if succeed else "gate red: boom",
-             "session_ref": f"sess-{claimed['attempt']}"})
+            "success" if succeed else "failure", succeed, result)
         assert row is not None, "on_result was fenced"
     return row
 

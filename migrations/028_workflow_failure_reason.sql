@@ -1,0 +1,17 @@
+-- 028: structured failure reason on workflows (fix-verification gate).
+--
+-- failure_reason_json -- when a workflow lands in 'failed', this column
+-- carries the structured explanation produced by clams.fixgate: code,
+-- issue_ref, the still-missing evidence kinds and each rejected piece of
+-- evidence with its rejection reason. NULL means "no recorded reason":
+-- either the workflow did not fail, or it failed before the gate existed.
+-- The control-plane API renders it as failure_reason / failure_message on
+-- the workflow projection, falling back to code 'failure_unspecified' for
+-- a failed workflow that carries no reason, so operators always see why an
+-- issue was not fixed (issue #201/#290: a workflow must never reach 'done'
+-- without concrete fix evidence, and a failure must never be opaque).
+--
+-- Plain additive ALTER, the same shape as 027: safe on a fresh database
+-- and on an upgraded volume whose workflows table predates this migration.
+-- Existing rows receive the column default (NULL).
+ALTER TABLE workflows ADD COLUMN failure_reason_json TEXT;

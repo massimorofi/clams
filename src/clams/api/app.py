@@ -26,6 +26,7 @@ from ..db import (repo_alerts, repo_commands, repo_events, repo_executors,
                   connect)
 from ..db import outbox_view, repo_handoffs, repo_progress
 from ..db.conn import db_integrity_ok, utcnow_s
+from ..fixgate import FailureReason
 from ..github.webhooks import (DEFAULT_MAX_BODY_BYTES, WebhookError,
                                process_webhook_body)
 from . import service_probe
@@ -770,4 +771,34 @@ def _workflow_row(row, ro: sqlite3.Connection) -> dict:
         d["repository"] = proj["repo"] if proj else None
     if d.get("finished_at") is None and d.get("status") in TERMINAL_WORKFLOW_STATUSES:
         d["finished_at"] = _col(row, "updated_at")
+    _add_failure_reason(d)
     return d
+
+
+def _add_failure_reason(d: dict) -> None:
+    """Project the stored fix-verification failure onto a workflow dict.
+
+    A failed workflow always carries ``failure_reason`` (the structured
+    reason recorded by :mod:`clams.fixgate`: code, issue_ref, missing
+    evidence kinds, rejected evidence) and a human-readable
+    ``failure_message`` — when no reason was recorded (a workflow that
+    failed before the gate existed, or through a path that records none)
+    the fallback code ``failure_unspecified`` is served, so the field is
+    never missing and never empty for a failure. Non-failed workflows carry
+    neither field (the raw ``failure_reason_json`` column is dropped).
+    """
+    raw = d.pop("failure_reason_json", None)
+    if d.get("status") != "failed":
+        return
+    reason = None
+    if raw:
+        try:
+            reason = json.loads(raw)
+        except (TypeError, ValueError):
+            reason = None
+    if not isinstance(reason, dict) or not reason.get("code"):
+        reason = {"code": "failure_unspecified"}
+        if d.get("gh_issue_number"):
+            reason["issue_ref"] = f"#{d['gh_issue_number']}"
+    d["failure_reason"] = reason
+    d["failure_message"] = FailureReason.from_dict(reason).render()

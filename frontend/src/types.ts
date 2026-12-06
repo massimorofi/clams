@@ -200,8 +200,32 @@ export interface RecoveryPreview {
   noop?: boolean | null;
 }
 
+/** One piece of fix evidence the gate refused, with the reason (clams.fixgate). */
+export interface RejectedEvidence {
+  kind: string;
+  reference: string;
+  reason: string;
+}
+
+/** Structured explanation of why a workflow could not be verified as fixed. */
+export interface FailureReason {
+  code: string;
+  issue_ref?: string;
+  missing?: string[];
+  rejected?: RejectedEvidence[];
+}
+
 export interface WorkflowDetail extends Workflow {
   tasks: TaskSummary[];
+  /**
+   * Present only when `status === 'failed'`: the structured reason recorded
+   * by the fix-verification gate (code, issue_ref, still-missing evidence
+   * kinds, rejected evidence) and its human-readable rendering. The backend
+   * always populates both for a failure (fallback code `failure_unspecified`
+   * when no reason was recorded) and omits them otherwise.
+   */
+  failure_reason?: FailureReason | null;
+  failure_message?: string | null;
   /** Server-side recovery preview; absent on older payloads. */
   recovery?: RecoveryPreview | null;
   /** Flat aliases of the preview counts, also optional. */

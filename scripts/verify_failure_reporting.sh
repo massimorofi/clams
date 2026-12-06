@@ -1,26 +1,24 @@
 #!/bin/sh
 # verify_failure_reporting.sh - static gate for failure-reason reporting.
 #
-# The fix-verification gate (internal/workflow) produces a structured
+# The fix-verification gate (src/clams/fixgate.py) produces a structured
 # FailureReason when a workflow cannot be verified as fixed. This script
 # verifies that the reason is propagated through the control-plane API
-# status/detail responses and rendered in the UI workflow view.
+# workflow projection and rendered in the UI workflow view — all in the
+# running Python system (the former Go reference package was removed; dead
+# parallel code is the clams#272 truth bug). It runs with POSIX sh +
+# python3, without the project venv, and exits non-zero unless ALL of the
+# following hold:
 #
-# The gate environment has no Go toolchain (invoking `go` exits 127), so
-# everything is checked structurally with POSIX sh + python3. It exits
-# non-zero unless ALL of the following hold:
-#
-#   1. The API response serialization (internal/workflow/api.go) declares a
-#      failure-reason field with the `failure_reason` JSON tag on the
-#      status/detail response struct, and the projection function includes
-#      it for failed workflows (assigns FailureReason under a StatusFailed
-#      condition) and serializes the detail as JSON.
-#   2. A UI view/template under ui/ or web/ renders that field: it reads
-#      failure_reason and renders its code plus at least one structured
-#      part (missing kinds, rejected evidence or the message).
-#   3. A Go test under internal/ covers the API field (a Test function
-#      exercising the status/detail projection and the failure_reason wire
-#      name).
+#   1. The API projection (src/clams/api/app.py) populates failure_reason
+#      and failure_message on a workflow dict only for the failed status,
+#      with the failure_unspecified fallback when no reason was recorded,
+#      and the shared row projection calls it.
+#   2. The UI workflow view (frontend/src/components/WorkflowDetail.tsx)
+#      reads failure_reason and renders its code plus at least one
+#      structured part (missing kinds, rejected evidence or the message).
+#   3. A test under tests/ covers the wire field (exercises the projection
+#      and the failure_reason name).
 #
 # Any missing marker fails the script.
 
@@ -39,7 +37,10 @@ import re
 import sys
 
 root = sys.argv[1]
-API = os.path.join(root, "internal", "workflow", "api.go")
+API = os.path.join(root, "src", "clams", "api", "app.py")
+UI = os.path.join(root, "frontend", "src", "components",
+                  "WorkflowDetail.tsx")
+TESTDIR = os.path.join(root, "tests")
 
 failures = []
 
@@ -61,131 +62,59 @@ def read(path):
         return None
 
 
-def func_body(src, header_re):
-    """Return the brace-delimited body of the first func matching header_re."""
-    m = re.search(header_re, src)
-    if not m:
-        return None
-    start = src.find("{", m.end() - 1)
-    if start < 0:
-        return None
-    depth = 0
-    for i in range(start, len(src)):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start:i + 1]
-    return None
-
-
-def struct_body(src, name):
-    """Return the brace-delimited body of `type <name> struct { ... }`."""
-    m = re.search(r"\btype\s+" + re.escape(name) + r"\s+struct\s*\{", src)
-    if not m:
-        return None
-    start = m.end() - 1
-    depth = 0
-    for i in range(start, len(src)):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start:i + 1]
-    return None
-
-
-def walk(dirs, pred):
-    out = []
-    for base in dirs:
-        for dirpath, _dirnames, filenames in os.walk(base):
-            for fn in filenames:
-                if pred(fn):
-                    out.append(os.path.join(dirpath, fn))
-    return out
-
-
-# --- 1. API response serialization carries the failure reason ---------------
+# --- 1. the API projection carries the failure reason ------------------------
 api_src = read(API)
 if api_src is None:
-    fail("internal/workflow/api.go is missing (control-plane API "
-         "serialization for workflow status/detail)")
+    fail("src/clams/api/app.py is missing")
 else:
-    struct = struct_body(api_src, "StatusDetail")
-    if struct is None:
-        fail("no StatusDetail response struct found in internal/workflow/api.go")
-    elif not re.search(r"json:\"failure_reason[^\"]*\"", struct):
-        fail("the API response serialization has no failure-reason field: "
-             "StatusDetail carries no `failure_reason` JSON tag")
+    if not re.search(r"\bdef\s+_add_failure_reason\b", api_src):
+        fail("app.py has no _add_failure_reason projection")
+    elif 'd["failure_reason"]' not in api_src or \
+            'd["failure_message"]' not in api_src:
+        fail("the projection never assigns failure_reason / failure_message")
+    elif '"failed"' not in api_src:
+        fail("the projection is not tied to the failed status")
+    elif "failure_unspecified" not in api_src:
+        fail("the projection has no failure_unspecified fallback: a failed "
+             "workflow without a recorded reason would report nothing")
+    elif not re.search(r"_add_failure_reason\(d\)", api_src):
+        fail("_workflow_row never calls _add_failure_reason: the workflow "
+             "projection drops the field")
     else:
-        ok("StatusDetail declares the failure_reason field "
-           "(json:\"failure_reason...\")")
+        ok("app.py projects failure_reason/failure_message for failed "
+           "workflows with the fallback code")
 
-    body = func_body(
-        api_src, r"func\s+DetailFor\s*\(\s*\w+\s+\*Workflow\s*\)")
-    if body is None:
-        fail("no DetailFor(*Workflow) projection found in api.go")
-    elif "StatusFailed" not in body:
-        fail("DetailFor does not special-case failed workflows: the "
-             "failure-reason field is not tied to the failed status")
-    elif not re.search(r"\.\s*FailureReason\s*=", body):
-        fail("DetailFor never assigns FailureReason: the failure-reason "
-             "field is not populated for failed workflows")
-    else:
-        ok("DetailFor includes the failure reason for failed workflows")
-
-    handler = func_body(
-        api_src, r"func\s+WorkflowDetailHandler\b")
-    if handler is None:
-        fail("no WorkflowDetailHandler HTTP handler found in api.go")
-    elif not re.search(r"json\.NewEncoder|json\.Marshal", handler):
-        fail("WorkflowDetailHandler does not serialize the detail as JSON")
-    else:
-        ok("WorkflowDetailHandler serializes the status/detail response")
-
-# --- 2. UI view renders the failure reason ------------------------------------
-ui_files = walk(
-    [os.path.join(root, "ui"), os.path.join(root, "web")],
-    lambda fn: fn.endswith((".html", ".js", ".templ", ".go")))
-ui_files = [p for p in ui_files if not p.endswith("_test.go")]
-if not ui_files:
-    fail("no UI view/template files found under ui/ or web/")
+# --- 2. the UI renders the failure reason -------------------------------------
+ui_src = read(UI)
+if ui_src is None:
+    fail("frontend/src/components/WorkflowDetail.tsx is missing")
+elif "failure_reason" not in ui_src:
+    fail("the workflow view never reads failure_reason")
+elif "code" not in ui_src or not ("missing" in ui_src or "rejected" in ui_src
+                                  or "failure_message" in ui_src):
+    fail("the workflow view does not render the failure reason structurally "
+         "(needs the code plus missing kinds, rejected evidence or message)")
 else:
-    renderer = None
-    for path in ui_files:
-        src = read(path) or ""
-        if "failure_reason" not in src:
-            continue
-        if "code" in src and ("missing" in src or "rejected" in src
-                              or "message" in src):
-            renderer = path
-            break
-    if renderer is None:
-        fail("no UI view/template renders the failure-reason field: no file "
-             "under ui/ or web/ reads failure_reason and renders its code "
-             "plus a structured part (missing/rejected/message)")
-    else:
-        ok("UI view renders failure_reason: "
-           + os.path.relpath(renderer, root))
+    ok("WorkflowDetail.tsx renders failure_reason with its code and "
+       "structured parts")
 
-# --- 3. test covering the API field -------------------------------------------
-test_files = walk([os.path.join(root, "internal")],
-                  lambda fn: fn.endswith("_test.go"))
+# --- 3. a test covers the wire field -------------------------------------------
 cover = None
-for path in test_files:
-    src = read(path) or ""
-    if ("failure_reason" in src and re.search(r"\bfunc\s+Test\w+", src)
-            and ("DetailFor" in src or "StatusDetail" in src)):
-        cover = path
+for dirpath, _dirnames, filenames in os.walk(TESTDIR):
+    for fn in filenames:
+        if not fn.startswith("test_") or not fn.endswith(".py"):
+            continue
+        path = os.path.join(dirpath, fn)
+        src = read(path) or ""
+        if "failure_reason" in src and re.search(r"\bdef\s+test_\w+", src):
+            cover = path
+            break
+    if cover:
         break
 if cover is None:
-    fail("no test covers the API failure-reason field: no *_test.go under "
-         "internal/ exercises DetailFor/StatusDetail and the failure_reason "
-         "wire field")
+    fail("no test under tests/ exercises the failure_reason wire field")
 else:
-    ok("API field test exists: " + os.path.relpath(cover, root))
+    ok("failure-reason test exists: " + os.path.relpath(cover, root))
 
 if failures:
     print("verify_failure_reporting: %d check(s) failed" % len(failures))

@@ -79,7 +79,12 @@ def test_sequential_three_task_plan(loop):
                                           attempt=msg.attempt,
                                           lease_token=msg.lease_token,
                                           outcome="success",
-                                          evidence={"passed": True},
+                                          evidence={"passed": True,
+                                                    "checks": [
+                                                        {"check": "run",
+                                                         "cmd": "pytest",
+                                                         "exit": 0,
+                                                         "output_tail": "ok"}]},
                                           commit_sha="c", branch="b")
             bus.publish(s.stream_events, contracts.dump_message(result))
             executed.append(msg.task_id)

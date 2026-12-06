@@ -53,7 +53,9 @@ def test_result_success_completes_workflow(db):
     _started(db, s, t, a, tok)
     m = contracts.TaskResult(task_id=t, attempt=a, lease_token=tok,
                              outcome="success",
-                             evidence={"passed": True},
+                             evidence={"passed": True, "checks": [
+                                 {"check": "run", "cmd": "pytest tests/x.py",
+                                  "exit": 0, "output_tail": "1 passed"}]},
                              commit_sha="abc", branch="clams/x",
                              session_ref="sess-1")
     assert apply_event(db, m, "m3", s) == "applied"
@@ -309,7 +311,10 @@ def test_stall_alerts_without_killing(db_path):
 def _succeed(db, s, wf, t, a, tok, mid="m9"):
     _started(db, s, t, a, tok, msg_id=mid)
     m = contracts.TaskResult(task_id=t, attempt=a, lease_token=tok,
-                             outcome="success", evidence={"passed": True},
+                             outcome="success",
+                             evidence={"passed": True, "checks": [
+                                 {"check": "run", "cmd": "pytest tests/x.py",
+                                  "exit": 0, "output_tail": "1 passed"}]},
                              commit_sha="abc", branch="clams/x",
                              session_ref="sess-1")
     assert apply_event(db, m, mid + "r", s) == "applied"

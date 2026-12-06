@@ -83,6 +83,43 @@ def test_workflow_detail_ordered_tasks(client):
     assert d["tasks"][0]["status"] == "success"
 
 
+def test_workflow_detail_failure_reason(client):
+    """A gate-rejected workflow carries the structured reason + a rendered
+    message; a healthy one omits both (raw column never leaks)."""
+    c, conn = client
+    wf, _, _ = _seed(conn)
+    reason = {"code": "fix_verification_rejected", "issue_ref": "#3",
+              "missing": ["regression_test"],
+              "rejected": [{"kind": "verification",
+                            "reference": "grep -rq foo src/",
+                            "reason": "vacuous"}]}
+    repo_workflows.set_status(conn, wf, "failed")
+    repo_workflows.set_failure(conn, wf, reason)
+    d = c.get(f"/api/v1/workflows/{wf}").json()
+    assert d["failure_reason"] == reason
+    assert d["failure_message"].startswith("fix_verification_rejected")
+    assert "grep -rq foo src/" in d["failure_message"]
+    assert "failure_reason_json" not in d
+    # done -> field omitted entirely
+    repo_workflows.set_status(conn, wf, "done")
+    repo_workflows.set_failure(conn, wf, None)
+    d = c.get(f"/api/v1/workflows/{wf}").json()
+    assert "failure_reason" not in d
+    assert "failure_message" not in d
+
+
+def test_workflow_detail_failed_without_reason_falls_back(client):
+    """A 'failed' workflow predating the gate (or failed outside it) still
+    explains itself: fallback code, issue tied when known."""
+    c, conn = client
+    wf, _, _ = _seed(conn)
+    repo_workflows.set_status(conn, wf, "failed")
+    d = c.get(f"/api/v1/workflows/{wf}").json()
+    assert d["failure_reason"]["code"] == "failure_unspecified"
+    assert d["failure_reason"]["issue_ref"] == "#3"
+    assert d["failure_message"]
+
+
 def test_task_detail(client):
     c, conn = client
     _, t1, _ = _seed(conn)
