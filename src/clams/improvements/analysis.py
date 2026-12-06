@@ -29,10 +29,11 @@ recorded per improvement in ``improvement_analysis_state``. Each run
    differs from the hash recorded at the last analysis),
 2. records the analyzed hash and stamps ``last_analyzed_at`` on **every item
    it processes**, and
-3. applies its consolidations **idempotently**: a proposal is identified by
-   ``sha256(target | normalized title)`` and stored in
-   ``improvement_analysis_results`` under a ``UNIQUE`` key, so a consolidation
-   that was already applied is never proposed again.
+3. applies its consolidations **idempotently**: a proposal is keyed by the
+   content hashes of its source improvements and stored in
+   ``improvement_analysis_results`` under a ``UNIQUE`` key — a consolidation
+   whose sources have not changed is skipped, and one whose sources changed
+   updates the proposal it supersedes instead of duplicating it.
 
 Re-running the pass over an unchanged backlog therefore selects nothing,
 proposes nothing and leaves the stored results byte-identical; appending one
@@ -249,29 +250,71 @@ def list_results(conn) -> list[dict]:
     return [_decode_result(r) for r in rows]
 
 
-def proposal_key_of(proposal: dict) -> str:
-    """The consolidation identity: target plus normalized canonical title.
+def proposal_key_of(members: Iterable[Any]) -> str:
+    """The consolidation identity: the content hashes of its source improvements.
 
-    Two runs proposing the same consolidation — even from different member
-    ids or raw wordings — derive the same key, which is what makes the apply
-    step idempotent.
+    A proposed consolidation is keyed by *what its sources contain* — the
+    sha256 over the members' content hashes, sorted so member order carries
+    no meaning — not by how one member happens to be worded. Re-analysing the
+    same content derives the same key (the store skips the duplicate), and
+    any source content change derives a new key (the store updates the
+    affected proposal instead of duplicating it), which is what makes
+    repeated runs converge to identical output.
     """
-    seed = (f"{_target(proposal)}|"
-            f"{normalize_text(_field(proposal, 'title'))}")
-    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    seeds = sorted(content_hash(member) for member in members)
+    return hashlib.sha256("|".join(seeds).encode("utf-8")).hexdigest()
+
+
+def _find_affected_result(conn, source_ids: list[str]) -> Optional[dict]:
+    """The stored consolidation a re-proposed consolidation supersedes.
+
+    The key changed because a source improvement's content changed, so the
+    new proposal is matched to the stored row whose lineage shares the most
+    source improvements with it (ties: the oldest row). A proposal whose
+    lineage overlaps nothing stored is new work and matches no row.
+    """
+    wanted = {str(s) for s in source_ids}
+    if not wanted:
+        return None
+    best: Optional[dict] = None
+    best_overlap = 0
+    for row in list_results(conn):
+        overlap = len(wanted & {str(s) for s in row.get("source_ids") or []})
+        if overlap > best_overlap:
+            best, best_overlap = row, overlap
+    return best
 
 
 def _apply_result(conn, proposal: dict, *, analyzed_at: str) -> tuple[bool, dict]:
-    """Store one consolidation unless it was already applied.
+    """Store one consolidation, skipping or upserting duplicates.
 
-    Returns ``(applied, row)``: an existing consolidation is left exactly as
-    it is (never updated, never duplicated), so a re-run over an unchanged
-    backlog cannot re-propose it.
+    Returns ``(applied, row)``. A row already stored under this key
+    describes exactly this source content and is left untouched
+    (``applied=False``) — a re-run over an unchanged backlog cannot re-propose
+    it. When the key is new but an existing proposal already consolidated one
+    of these sources — the content changed since — that affected row is
+    updated in place (same id, new key and content, original ``created_at``,
+    lineage unioned so the merge stays auditable) instead of growing a
+    duplicate. Only a consolidation no stored row covers is inserted.
     """
     key = proposal["proposal_key"]
     existing = get_result_by_key(conn, key)
     if existing is not None:
         return False, existing
+    source_ids = [str(s) for s in (proposal.get("source_ids") or [])]
+    affected = _find_affected_result(conn, source_ids)
+    if affected is not None:
+        merged = list(dict.fromkeys(
+            source_ids + [str(s) for s in affected.get("source_ids") or []]))
+        conn.execute(
+            f"UPDATE {RESULTS_TABLE} SET proposal_key=?, target=?, kind=?,"
+            " title=?, detail=?, source=?, source_ids=?, analyzed_at=?"
+            " WHERE id=?",
+            (key, _field(proposal, "target"), _field(proposal, "kind"),
+             _field(proposal, "title"), _field(proposal, "detail"),
+             _field(proposal, "source") or SOURCE,
+             json.dumps(merged), analyzed_at, int(affected["id"])))
+        return True, _result_row(conn, int(affected["id"]))
     cur = conn.execute(
         f"INSERT INTO {RESULTS_TABLE}(proposal_key, target, kind, title,"
         " detail, source, source_ids, created_at, analyzed_at)"
@@ -408,7 +451,7 @@ def _consolidate(members: list[Any], related: bool) -> dict:
         "source": _field(canonical, "source"),
         "source_ids": _lineage(members),
     }
-    proposal["proposal_key"] = proposal_key_of(proposal)
+    proposal["proposal_key"] = proposal_key_of(members)
     return proposal
 
 

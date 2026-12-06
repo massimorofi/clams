@@ -212,9 +212,18 @@ def test_changed_improvement_is_reanalyzed_alone(conn):
 
     # only the changed improvement is selected; the unchanged siblings are not
     assert result.selected == ["1"]
-    # its consolidation identity already exists -> not proposed again
-    assert result.proposals == []
-    assert len(result.deduped) == 1
+    # the consolidation is keyed by its sources' content hashes: the changed
+    # content derives a new key, so the affected proposal is updated in
+    # place — same row, new content — instead of being duplicated or skipped
+    # with stale text.
+    assert len(result.proposals) == 1
+    assert result.deduped == []
+    updated = result.proposals[0]
+    merged_before = next(r for r in rows_before
+                         if set(r["source_ids"]) == {"1", "2"})
+    assert updated["id"] == merged_before["id"]
+    assert updated["detail"] == (
+        "Rewritten: the lease died while the session was still growing.")
     # the new content hash replaced the old one for the changed item only
     state_after = analysis.load_state(conn)
     assert state_after["1"] != state_before["1"]
@@ -222,7 +231,12 @@ def test_changed_improvement_is_reanalyzed_alone(conn):
     assert state_after["2"] == state_before["2"]
     assert state_after["3"] == state_before["3"]
     assert state_after["4"] == state_before["4"]
-    assert analysis.list_results(conn) == rows_before
+    # updated, not duplicated: same rows, same count, unique keys
+    rows_after = analysis.list_results(conn)
+    assert len(rows_after) == len(rows_before)
+    assert {r["id"] for r in rows_after} == {r["id"] for r in rows_before}
+    keys = [r["proposal_key"] for r in rows_after]
+    assert len(keys) == len(set(keys))
 
 
 # ------------------------------- the Analysis button's handler is incremental
