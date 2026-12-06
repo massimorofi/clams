@@ -287,7 +287,7 @@ export function WorkflowsView({ onOpen }: { onOpen: (workflowId: string) => void
                       </thead>
                       <tbody>
                         {items.map((w) => (
-                          <WorkflowRow key={w.workflow_id} w={w} onOpen={onOpen} />
+                          <WorkflowRow key={w.workflow_id} w={w} onOpen={onOpen} onReplan={setReplanTarget} />
                         ))}
                       </tbody>
                     </table>
