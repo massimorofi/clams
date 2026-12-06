@@ -1,4 +1,5 @@
-# Clams v2 — Planner–Executor orchestrator for Claudio
+# Clams — Planner–Executor orchestrator for Claudio
+![image](frontend/public/Clams_logo.jpeg) 
 
 Clams turns GitHub Issues / Projects V2 boards into a durable work queue and
 drives two Claudio agent backends — a **Planner** (plan generation) and an

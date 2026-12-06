@@ -60,6 +60,15 @@ services:
       # (e.g. agent name) by rename() over config.yaml, which fails EBUSY
       # when the file itself is a bind mount.
       - ./config/agents/planner:/srv/claudio/claudio-backend/config
+      # Host filesystem mirror — plumbing for the backend's on-demand
+      # workspace mounting (agent.workspace_auto_mount): each new session
+      # bind-mounts exactly its workspace directory from /host into the
+      # container at the same absolute path, so any folder on this machine
+      # can be opened from VS Code without redeploying. Needs CAP_SYS_ADMIN
+      # (sudo mount --bind, see docker/backend/Dockerfile).
+      - /:/host:rslave
+    cap_add:
+      - SYS_ADMIN
     healthcheck:
       test: ["CMD", "python", "-c",
              "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8100/healthz').status==200 else 1)"]
@@ -86,6 +95,10 @@ services:
       # image config wins over env vars; bind our copy so /work is an allowed
       # root. Directory mount — see planner note re: rename()/EBUSY.
       - ./config/agents/executor:/srv/claudio/claudio-backend/config
+      # host mirror for on-demand workspace mounting — see planner note
+      - /:/host:rslave
+    cap_add:
+      - SYS_ADMIN
     healthcheck:
       test: ["CMD", "python", "-c",
              "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8100/healthz').status==200 else 1)"]

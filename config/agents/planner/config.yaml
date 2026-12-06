@@ -74,6 +74,12 @@ agent:
   default_workspace_dir: /workspace
   workspace_allowed_roots:
   - /workspace
+  # On-demand workspace mounting: a session created with a path that does not
+  # exist in the container (e.g. the VS Code extension's open folder) is
+  # bind-mounted from the /host mirror at the same absolute path. Mounted
+  # paths bypass workspace_allowed_roots; dangerous roots stay blocked.
+  workspace_auto_mount: true
+  workspace_host_mirror: /host
   context_window: 262144
   compaction_reserve: 8192
   compaction_timeout_seconds: 300
