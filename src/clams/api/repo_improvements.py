@@ -15,16 +15,18 @@ from __future__ import annotations
 
 from ..db.repo_improvements import (  # noqa: F401  (re-export surface)
     DECIDABLE_STATUSES, STATUS_ACCEPTED, STATUS_FILED, STATUS_PENDING,
-    STATUS_REFUSED, TABLE, as_dict, counts_by_status, delete_by_status,
-    delete_proposals, ensure_schema, get_proposal, insert_proposal,
-    list_by_status, list_proposals, mark_accepted, mark_filed, now_s,
-    set_decision, set_lineage,
+    STATUS_REFUSED, TABLE, as_dict, backfill_content_hashes,
+    content_hash_for, counts_by_status, delete_by_status, delete_proposals,
+    ensure_schema, get_proposal, insert_proposal, list_by_status,
+    list_proposals, mark_accepted, mark_filed, normalize_improvement_content,
+    now_s, set_decision, set_lineage,
 )
 
 __all__ = [
     "DECIDABLE_STATUSES", "STATUS_ACCEPTED", "STATUS_FILED", "STATUS_PENDING",
-    "STATUS_REFUSED", "TABLE", "as_dict", "counts_by_status",
-    "delete_by_status", "delete_proposals", "ensure_schema", "get_proposal",
-    "insert_proposal", "list_by_status", "list_proposals", "mark_accepted",
-    "mark_filed", "now_s", "set_decision", "set_lineage",
+    "STATUS_REFUSED", "TABLE", "as_dict", "backfill_content_hashes",
+    "content_hash_for", "counts_by_status", "delete_by_status",
+    "delete_proposals", "ensure_schema", "get_proposal", "insert_proposal",
+    "list_by_status", "list_proposals", "mark_accepted", "mark_filed",
+    "normalize_improvement_content", "now_s", "set_decision", "set_lineage",
 ]

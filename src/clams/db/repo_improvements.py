@@ -31,6 +31,18 @@ proposal returns ``None`` instead of an id so callers count it as a duplicate;
 ``fingerprint`` (``sha1(target|normalised title)``, computed by the analyzer) is
 kept as a second, case-insensitive guard for rows written before the constraint.
 
+Content identity lives in two additive columns (029): ``content_hash`` is a
+stable sha256 over the normalized improvement content
+(:func:`content_hash_for`: target, kind, title and detail, whitespace-collapsed
+and case-folded), so identical content always hashes identically and any
+content change changes the hash; ``last_analyzed_at`` is the UTC timestamp of
+the last time that content was produced or rewritten (intake at insert,
+compaction merge at :func:`update_detail`). :func:`insert_proposal` computes
+both when the caller does not pass them, and :func:`backfill_content_hashes`
+fills them onto rows collected before the migration — ``ensure_schema`` runs
+it after growing the columns, so an upgraded store is hashed without a
+separate step (SQL cannot compute sha256, hence the Python-side backfill).
+
 Compaction lineage lives in two additive columns (027): ``superseded_by`` is
 the successor reference on an absorbed improvement (``''`` when it stands on
 its own), and ``source_ids_json`` is the successor's JSON array of consolidated
@@ -46,6 +58,7 @@ transaction early and break the planner's atomicity.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -64,7 +77,9 @@ STATUS_REFUSED = "refused"
 DECIDABLE_STATUSES = (STATUS_ACCEPTED, STATUS_REFUSED)
 
 # Verbatim copy of the CREATE TABLE in migrations/024_improvement_proposals.sql,
-# plus the two lineage columns added by migrations/027_improvement_lineage.sql.
+# plus the two lineage columns added by migrations/027_improvement_lineage.sql
+# and the two content-identity columns added by
+# migrations/029_improvement_content_hash.sql.
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,6 +97,8 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     decided_at    TEXT,
     superseded_by   TEXT NOT NULL DEFAULT '',
     source_ids_json TEXT NOT NULL DEFAULT '[]',
+    content_hash    TEXT NOT NULL DEFAULT '',
+    last_analyzed_at TEXT,
     UNIQUE(target, title)
 )
 """
@@ -90,11 +107,44 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
 _INDEXES = (
     f"CREATE INDEX IF NOT EXISTS {TABLE}_status ON {TABLE}(status, id DESC)",
     f"CREATE INDEX IF NOT EXISTS {TABLE}_fingerprint ON {TABLE}(fingerprint)",
+    f"CREATE INDEX IF NOT EXISTS {TABLE}_content_hash ON {TABLE}(content_hash)",
 )
 
 def now_s() -> str:
     """UTC timestamp, millisecond precision, comparable as text."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+#: Field separator for the hashed content: a control character that cannot
+#: appear in normalized proposal text, so field boundaries are unambiguous.
+CONTENT_SEPARATOR = "\x1f"
+
+
+def normalize_improvement_content(title: Any, detail: Any,
+                                  kind: Any = "", target: Any = "") -> str:
+    """The canonical text a proposal's content hashes over.
+
+    Each field (target, kind, title, detail) is whitespace-collapsed and
+    case-folded — the same normalization the analyzer's dedupe key applies —
+    and the fields are joined with :data:`CONTENT_SEPARATOR`
+    so no re-bracketing of one proposal's text can spell another's.
+    """
+    fields = (target, kind, title, detail)
+    return CONTENT_SEPARATOR.join(
+        " ".join(str(field or "").split()).casefold() for field in fields)
+
+
+def content_hash_for(title: Any, detail: Any,
+                     kind: Any = "", target: Any = "") -> str:
+    """Stable sha256 (hex) of one proposal's normalized content.
+
+    Identical content always produces the identical hash; any change to any
+    hashed field produces a different one. This is content identity, not
+    dedupe: two proposals with the same content hash the same even when they
+    live in different rows (the row-level dedupe stays ``target``+``title``).
+    """
+    seed = normalize_improvement_content(title, detail, kind, target)
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
@@ -105,18 +155,53 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     transaction implicitly.
     """
     conn.execute(SCHEMA)
-    for ddl in _INDEXES:
-        conn.execute(ddl)
+    # Columns first, indexes second: a queue that predates 029 has no
+    # content_hash column yet, and its index may only be built after the
+    # guard below has added it.
     cols = {r[1] for r in conn.execute(f"PRAGMA table_info({TABLE})")}
     for name, ddl in (("issue_url", " TEXT NOT NULL DEFAULT ''"),
                       ("decided_at", " TEXT"),
                       # 027's lineage columns: a queue that predates them keeps
                       # its rows valid by taking the same empty defaults.
                       ("superseded_by", " TEXT NOT NULL DEFAULT ''"),
-                      ("source_ids_json", " TEXT NOT NULL DEFAULT '[]'")):
+                      ("source_ids_json", " TEXT NOT NULL DEFAULT '[]'"),
+                      # 029's content-identity columns: same contract, and
+                      # the backfill below fills the hash in (SQL cannot
+                      # compute sha256, so it happens here in Python).
+                      ("content_hash", " TEXT NOT NULL DEFAULT ''"),
+                      ("last_analyzed_at", " TEXT")):
         if name not in cols:
             # A queue created by the pre-migration API copy predates these.
             conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN {name}{ddl}")
+    for ddl in _INDEXES:
+        conn.execute(ddl)
+    backfill_content_hashes(conn)
+
+
+def backfill_content_hashes(conn: sqlite3.Connection) -> int:
+    """Hash every collected improvement that has no ``content_hash`` yet.
+
+    Rows written before 029 (by the migration's ALTER default, or by a queue
+    that predates the columns entirely) carry the empty string; each gets the
+    same hash :func:`insert_proposal` would have computed, and
+    ``last_analyzed_at`` falls back to the row's ``created_at`` — the content
+    has not been rewritten since it was collected. Returns the number of rows
+    backfilled; a second call is a no-op.
+    """
+    rows = conn.execute(
+        f"SELECT id, target, kind, title, detail FROM {TABLE}"
+        " WHERE content_hash=''").fetchall()
+    for row in rows:
+        conn.execute(
+            f"UPDATE {TABLE} SET content_hash=?,"
+            " last_analyzed_at=COALESCE(last_analyzed_at, created_at)"
+            " WHERE id=?",
+            (content_hash_for(row["title"], row["detail"], row["kind"],
+                              row["target"]), row["id"]))
+    conn.execute(f"UPDATE {TABLE}"
+                 " SET last_analyzed_at=created_at"
+                 " WHERE last_analyzed_at IS NULL")
+    return len(rows)
 
 
 def _decode_json_list(raw: Any) -> list:
@@ -142,6 +227,10 @@ def as_dict(row: Any) -> dict:
     d["evidence"] = _decode_json_list(d.pop("evidence_json", None))
     d["source_ids"] = _decode_json_list(d.pop("source_ids_json", None))
     d.setdefault("superseded_by", "")
+    # Content identity (029): '' / None when the row predates the columns and
+    # nothing has ensured the schema yet.
+    d.setdefault("content_hash", "")
+    d.setdefault("last_analyzed_at", None)
     return d
 
 
@@ -228,7 +317,9 @@ def insert_proposal(conn: sqlite3.Connection, title: str, kind: str,
                     evidence: Any = None, status: str = STATUS_PENDING,
                     created_at: Optional[str] = None,
                     superseded_by: str = "",
-                    source_ids: Optional[Iterable[str]] = None) -> Optional[int]:
+                    source_ids: Optional[Iterable[str]] = None,
+                    content_hash: Optional[str] = None,
+                    last_analyzed_at: Optional[str] = None) -> Optional[int]:
     """Queue one proposal; ``None`` when ``target``+``title`` is already stored.
 
     The positional order matches the analyzer's call site
@@ -240,6 +331,12 @@ def insert_proposal(conn: sqlite3.Connection, title: str, kind: str,
     successor reference on an absorbed improvement, and the successor's list of
     consolidated source ids. Both default to empty, so a plain intake keeps the
     pre-lineage shape.
+
+    ``content_hash``/``last_analyzed_at`` carry the content identity (029):
+    the sha256 of the normalized content and the timestamp of its last
+    analysis. Left unset they are derived — the hash from the stored
+    target/kind/title/detail, the timestamp from ``created_at`` — so every
+    intake row is hashed without the caller having to remember.
     """
     if fingerprint:
         if conn.execute(f"SELECT id FROM {TABLE} WHERE fingerprint=?",
@@ -248,17 +345,22 @@ def insert_proposal(conn: sqlite3.Connection, title: str, kind: str,
     if conn.execute(f"SELECT id FROM {TABLE} WHERE target=? AND title=?",
                     (target, title)).fetchone() is not None:
         return None
+    created = created_at or now_s()
+    if content_hash is None:
+        content_hash = content_hash_for(title, detail, kind, target)
+    if last_analyzed_at is None:
+        last_analyzed_at = created
     try:
         cur = conn.execute(
             f"INSERT INTO {TABLE}(target, kind, title, detail, source,"
             " workflow_id, fingerprint, evidence_json, status, created_at,"
-            " superseded_by, source_ids_json)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            " superseded_by, source_ids_json, content_hash, last_analyzed_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (target, kind, title, detail, source, workflow_id, fingerprint,
              json.dumps(evidence) if evidence is not None else None,
-             status, created_at or now_s(), superseded_by or "",
+             status, created, superseded_by or "",
              json.dumps([str(s) for s in source_ids]) if source_ids
-             else "[]"))
+             else "[]", content_hash, last_analyzed_at))
     except sqlite3.IntegrityError:
         return None
     return int(cur.lastrowid)
@@ -296,10 +398,22 @@ def update_detail(conn: sqlite3.Connection, proposal_id: int,
 
     Compaction (:mod:`clams.improvements.compaction`) folds a related group's
     bodies into its successor's detail this way; every other field of the row
-    -- identity, status, lineage -- is left untouched.
+    -- identity, status, lineage -- is left untouched. The content changed,
+    so the content hash is recomputed over the new text and
+    ``last_analyzed_at`` is re-stamped: the row was just analyzed and merged.
     """
-    cur = conn.execute(f"UPDATE {TABLE} SET detail=? WHERE id=?",
-                       (str(detail or ""), int(proposal_id)))
+    detail = str(detail or "")
+    row = conn.execute(
+        f"SELECT target, kind, title FROM {TABLE} WHERE id=?",
+        (int(proposal_id),)).fetchone()
+    if row is None:
+        return False
+    cur = conn.execute(
+        f"UPDATE {TABLE} SET detail=?, content_hash=?, last_analyzed_at=?"
+        " WHERE id=?",
+        (detail,
+         content_hash_for(row["title"], detail, row["kind"], row["target"]),
+         now_s(), int(proposal_id)))
     return cur.rowcount > 0
 
 
