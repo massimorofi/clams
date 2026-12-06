@@ -38,6 +38,7 @@ class FakeP:
 @pytest.fixture()
 def loop(tmp_path):
     s = Settings(_env_file=None, db_path=str(tmp_path / "c.db"),
+                 data_dir=str(tmp_path),
                  planner_cycle_s=0.01, events_block_ms=0,
                  watchdog_probe_interval_s=0, model_server_url="")
     bus = InMemoryBus()
