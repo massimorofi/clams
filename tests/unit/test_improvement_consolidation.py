@@ -211,6 +211,248 @@ def test_string_ids_are_accepted(db):
     assert repo.get_proposal(db, b)["superseded_by"] == str(a)
 
 
+# ------------------------------------------------- relations: subsumption,
+# ------------------------------------------------------------------ conflicts
+def test_subsumption_honours_the_named_successor(db):
+    """A subsumption group makes the subsuming proposal the successor even
+    when it is not the oldest member: the narrower row is absorbed into the
+    broader one that already covers it."""
+    a = _queue(db, *LEARNING_A)   # older, but the narrower ask
+    b = _queue(db, *LEARNING_B)   # newer, named subsumer
+    llm = StubLLM(json.dumps({"groups": [{
+        "member_ids": [a, b], "relation": "subsumption", "successor_id": b,
+        "why": "b already covers a"}]}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert result.error == "" and result.subsumptions == 1
+    assert result.applied[0].successor_id == b
+    assert repo.get_proposal(db, b)["superseded_by"] == ""
+    assert "Merged from" in repo.get_proposal(db, b)["detail"]
+    assert repo.get_proposal(db, a)["superseded_by"] == str(b)
+
+
+def test_subsumption_with_foreign_successor_falls_back(db):
+    """A successor_id the planner invented cannot hijack the lineage: the
+    group still merges, oldest-first, with a warning naming the bad id."""
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    llm = StubLLM(json.dumps({"groups": [{
+        "member_ids": [a, b], "relation": "subsumption",
+        "successor_id": 99999, "why": "x"}]}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert any("successor_id 99999" in w for w in result.warnings)
+    assert result.subsumptions == 0
+    assert result.applied[0].successor_id == a
+    assert repo.get_proposal(db, b)["superseded_by"] == str(a)
+
+
+def test_subsumption_without_successor_degrades_to_merge(db):
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    llm = StubLLM(json.dumps({"groups": [{
+        "member_ids": [a, b], "relation": "subsumption"}]}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert any("without a member successor_id" in w for w in result.warnings)
+    assert result.subsumptions == 0
+    assert repo.get_proposal(db, b)["superseded_by"] == str(a)
+
+
+def test_conflicts_are_flagged_not_merged(db):
+    """A conflict is operator context only: the pair is validated, sorted
+    and deduped, malformed entries drop with warnings, and the queue is
+    left exactly as it was."""
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    llm = StubLLM(json.dumps({
+        "groups": [],
+        "conflicts": [
+            {"member_ids": [b, a], "why": "opposite retry policies"},
+            {"member_ids": [a, b], "why": "the same pair again"},
+            {"member_ids": [a], "why": "a singleton"},
+            {"member_ids": [a, 4242], "why": "hallucinated id"}]}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert result.conflicts == [{"member_ids": [a, b],
+                                 "why": "opposite retry policies"}]
+    assert any("4242" in w for w in result.warnings)
+    assert any("fewer than two" in w for w in result.warnings)
+    assert repo.get_proposal(db, a)["superseded_by"] == ""
+    assert repo.get_proposal(db, b)["superseded_by"] == ""
+
+
+def test_conflicts_survive_an_unusable_grouping(db):
+    """A reply whose groups are junk still tells the operator about a
+    conflict it spotted: the flags are recorded before the parse warning
+    returns."""
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    llm = StubLLM(json.dumps({
+        "groups": [{"member_ids": [a, 99999]}],
+        "conflicts": [{"member_ids": [a, b], "why": "mutually exclusive"}]}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert result.conflicts == [{"member_ids": [a, b],
+                                 "why": "mutually exclusive"}]
+    assert result.applied == []
+
+
+def test_group_naming_a_conflicted_proposal_is_dropped(db):
+    """The conflict invariant is enforced against the grouping: a model
+    that both merges and flags the same pair must not get the merge —
+    the operator decides between conflicting proposals."""
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    llm = StubLLM(json.dumps({
+        "groups": [{"member_ids": [a, b], "relation": "similar"}],
+        "conflicts": [{"member_ids": [a, b], "why": "opposite asks"}]}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert result.applied == []
+    assert any("reported as a conflict" in w for w in result.warnings)
+    assert result.conflicts == [{"member_ids": [a, b],
+                                 "why": "opposite asks"}]
+    assert repo.get_proposal(db, b)["superseded_by"] == ""
+
+
+def test_group_with_conflict_relation_is_dropped(db):
+    """A model that expresses the conflict as a group relation gets the
+    opposite of a merge: the group drops with a warning, never coerced
+    into a silent similar-merge."""
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    llm = StubLLM(json.dumps({"groups": [
+        {"member_ids": [a, b], "relation": "conflict", "why": "x"}]}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert result.applied == []
+    assert any("belongs under conflicts" in w for w in result.warnings)
+    assert repo.get_proposal(db, b)["superseded_by"] == ""
+
+
+def test_unknown_relation_warns_and_merges_as_similar(db):
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    llm = StubLLM(json.dumps({"groups": [
+        {"member_ids": [a, b], "relation": "duplicate"}]}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert any("unknown relation" in w for w in result.warnings)
+    assert result.absorbed == 1
+
+
+def test_subsumptions_zero_when_the_apply_fails(db, monkeypatch):
+    """A failed apply rolls the stage back: the response must not report
+    subsumptions that never happened."""
+    from clams.improvements import consolidate
+
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    monkeypatch.setattr(consolidate, "apply_groups",
+                        _explode, raising=True)
+    llm = StubLLM(json.dumps({"groups": [{
+        "member_ids": [a, b], "relation": "subsumption",
+        "successor_id": b}]}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert "boom" in result.error
+    assert result.applied == [] and result.subsumptions == 0
+
+
+def _explode(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+def test_apply_groups_revalidates_members_at_write_time(db):
+    """The semantic pass's pool was read before the (minutes-long) LLM call;
+    a member that left the queue in that window must not be absorbed: the
+    lineage writes re-check every member inside the apply transaction."""
+    from clams.improvements.analyzer import resolve_store
+    from clams.improvements.compaction import apply_groups
+
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    stale = [repo.get_proposal(db, a), repo.get_proposal(db, b)]
+    repo.mark_accepted(db, [b])
+    repo.mark_filed(db, b, "https://example.invalid/issues/1")
+
+    compacted, _d, _m = apply_groups(db, resolve_store(), [(stale, True)])
+
+    assert compacted == []
+    assert repo.get_proposal(db, a)["source_ids"] == []
+    assert repo.get_proposal(db, b)["superseded_by"] == ""
+
+
+def test_understanding_is_kept_for_the_operator(db):
+    """The phase-1 lines come back keyed to real ids; unknown ids, repeats
+    and empty lines are dropped silently — context, not a write."""
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    llm = StubLLM(json.dumps({
+        "understanding": [
+            {"id": a, "asks": "add a learning query interface"},
+            {"id": a, "asks": "a repeat, dropped"},
+            {"id": 99999, "asks": "hallucinated id"},
+            {"id": b, "asks": "   "}],
+        "groups": []}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert result.understanding == [
+        {"id": a, "asks": "add a learning query interface"}]
+
+
+def test_reply_without_new_keys_stays_compatible(db):
+    """An older override template that answers only {"groups": [...]} still
+    consolidates: conflicts and understanding default to empty."""
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+    llm = StubLLM(json.dumps({"groups": [{"member_ids": [a, b]}]}))
+
+    result = consolidate_queue(db, client=llm)
+
+    assert result.absorbed == 1
+    assert result.conflicts == [] and result.understanding == []
+    assert result.subsumptions == 0
+
+
+def test_analysis_timeout_comes_from_settings(db):
+    """The consolidation request is bounded by the editable setting, not
+    by the old hard-coded constant."""
+    from clams.improvements.analyzer import ANALYSIS_TIMEOUT_S
+
+    a = _queue(db, *LEARNING_A)
+    b = _queue(db, *LEARNING_B)
+
+    class RecordingStub(StubLLM):
+        def __init__(self):
+            super().__init__(json.dumps({"groups": []}))
+            self.kwargs: list[dict] = []
+
+        def chat(self, message, **kwargs):
+            self.kwargs.append(kwargs)
+            return super().chat(message, **kwargs)
+
+    llm = RecordingStub()
+    consolidate_queue(db, SimpleNamespace(
+        claudio_planner_url="http://planner.invalid",
+        claudio_planner_token="t",
+        improvements_analysis_timeout_s=900), client=llm)
+
+    assert llm.kwargs[0]["timeout"] == 900.0
+    assert ANALYSIS_TIMEOUT_S == 120.0  # the fallback stays what it was
+
+
 # ------------------------------------------------------------------ failure paths
 def test_unparsable_reply_warns_and_writes_nothing(db):
     a = _queue(db, *LEARNING_A)
@@ -316,4 +558,7 @@ def test_consolidate_prompt_is_registered_and_valid():
     rendered = spec.default.format(**spec.sample)
     assert "{proposals}" not in rendered
     # the JSON shape in the template survived the brace escaping
-    assert '{"groups": [{"member_ids": [<id>, <id>]' in rendered
+    assert '"understanding": [{"id": <id>, "asks": "<one line>"}]' in rendered
+    assert '"groups": [{"member_ids": [<id>, <id>],' in rendered
+    assert '"successor_id": <member id or null>' in rendered
+    assert '"conflicts": [{"member_ids": [<id>, <id>],' in rendered

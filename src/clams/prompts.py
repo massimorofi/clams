@@ -207,11 +207,25 @@ run."""
 
 CONSOLIDATE_DEFAULT = """
 You are consolidating the Clams improvement queue. The proposals below were
-collected from workflow postmortems; several may ask for the same change in
-different words, or be parts of one coherent change.
+collected from workflow postmortems. Work in two phases, in order.
 
-Group the proposals that ask for the same change, or that only make sense
-together, even when they share few words. Judge by meaning, not vocabulary.
+Phase 1 — understand each proposal on its own, before comparing anything.
+For every proposal write one line stating what change it actually asks for
+and which component it targets. Relations judged without this grounding
+are guesses; several proposals look different in wording yet ask for one
+change, and some look alike yet pull in opposite directions.
+
+Phase 2 — relate the proposals to each other by meaning, not vocabulary:
+- similar: two or more proposals ask for the same change, or only make
+  sense together. Put them in one group.
+- subsumption: one proposal fully contains another — doing the broader
+  one delivers the narrower one as a part of it. Group them and name the
+  broader proposal as the successor (successor_id), so the narrower row is
+  absorbed into the one that already covers it.
+- conflict: two proposals cannot both be done — carrying out one undoes
+  or contradicts the other (opposite guidance, incompatible behaviour,
+  one removes what the other adds). Never group conflicting proposals;
+  report them under conflicts so a human decides between them.
 
 Rules:
 - Only group proposals that share the same target. Proposals for different
@@ -220,11 +234,19 @@ Rules:
   an id in more than one group.
 - A group needs at least two distinct ids. Leave a proposal that stands
   alone out of every group.
-- When in doubt, leave proposals ungrouped: merging unrelated work hides it.
+- When in doubt, leave proposals ungrouped: merging unrelated work hides
+  it. A conflict you are unsure about is still worth reporting.
+- Every proposal gets exactly one understanding entry.
 
 Reply with one JSON object and nothing else, in this exact shape:
-{{"groups": [{{"member_ids": [<id>, <id>], "why": "<one sentence>"}}]}}
-If nothing is related, reply {{"groups": []}}.
+{{"understanding": [{{"id": <id>, "asks": "<one line>"}}],
+ "groups": [{{"member_ids": [<id>, <id>],
+             "relation": "similar" | "subsumption",
+             "successor_id": <member id or null>, "why": "<one sentence>"}}],
+ "conflicts": [{{"member_ids": [<id>, <id>], "why": "<one sentence>"}}]}}
+"successor_id" is required for a subsumption group and must be one of that
+group's member ids; it is null or omitted for a similar group. If nothing
+relates, reply {{"understanding": [...], "groups": [], "conflicts": []}}.
 
 Proposals:
 
@@ -282,11 +304,13 @@ PROMPTS: dict[str, PromptSpec] = {
         name="consolidate",
         label="Improvements — semantic consolidation",
         description="Sent to the planner agent when the Analysis button runs: "
-                    "groups the in-scope improvement proposals by meaning, so "
-                    "related-but-differently-worded rows consolidate even "
-                    "though lexical similarity never links them. Only member "
-                    "ids are taken from the reply; the successor, the folded "
-                    "detail and the lineage stay deterministic.",
+                    "first understands each in-scope improvement proposal on "
+                    "its own, then relates them by meaning — similar rows "
+                    "merge, a subsuming row absorbs the rows it already "
+                    "covers (successor_id names the subsumer), and conflicting "
+                    "rows are reported for a human instead of merged. Only "
+                    "member ids are taken from the reply; the successor, the "
+                    "folded detail and the lineage stay deterministic.",
         placeholders=("proposals",),
         default=CONSOLIDATE_DEFAULT,
         sample={"proposals": "id: 42\ntarget: clams\ntitle: sample title\n"

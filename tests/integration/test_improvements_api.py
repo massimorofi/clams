@@ -5,6 +5,8 @@ control plane needs: listing the queue and recording accept/refuse decisions.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -257,3 +259,146 @@ def test_analyze_empty_improvements_list_is_not_a_store_scan(client):
     _seed(conn, ("o/r", "prompt", "Tighten briefs"))
     r = c.post("/api/improvements/analyze", json={"improvements": []}).json()
     assert r["improvements"] == [] and r["scanned"] == 0
+
+
+# ------------------------------------------------------------- analysis lock
+def _set_lock(conn, started_at):
+    """Stamp the analysis lock the way a running pass would (empty releases)."""
+    from clams.db.conn import set_runtime_state
+    from clams.api.improvements_api import ANALYSIS_LOCK_KEY
+    set_runtime_state(conn, ANALYSIS_LOCK_KEY,
+                      json.dumps({"started_at": started_at}) if started_at else "")
+
+
+def test_analysis_status_reports_idle(client):
+    c, _ = client
+    body = c.get("/api/improvements/analysis-status").json()
+    assert body == {"running": False, "started_at": ""}
+
+
+def test_analysis_lock_blocks_decisions_actions_and_analyze(client):
+    """While a pass runs the queue is frozen for everything that edits it:
+    every mutating route answers 409 and names itself as the reason."""
+    from clams.api.improvements_api import _utc_now_iso
+
+    c, conn = client
+    ids = _seed(conn, ("o/r", "prompt", "Tighten briefs"))
+    _set_lock(conn, _utc_now_iso())
+
+    r = c.post("/api/improvements/decisions",
+               json={"ids": ids, "decision": "refuse"})
+    assert r.status_code == 409 and r.json()["analysis_running"] is True
+    # the SPA's send() surfaces `detail`: the lock reason must reach it
+    assert r.json()["detail"] == r.json()["error"]
+    r = c.post("/api/improvements/actions",
+               json={"id": ids[0], "action": "dismiss"})
+    assert r.status_code == 409 and r.json()["analysis_running"] is True
+    r = c.post("/api/improvements/analyze", json={})
+    assert r.status_code == 409 and r.json()["analysis_running"] is True
+    assert c.get("/api/improvements/analysis-status").json()["running"] is True
+
+    # the queue itself is untouched while locked
+    assert [row["id"] for row in c.get("/api/improvements").json()] == ids
+
+    _set_lock(conn, "")
+    r = c.post("/api/improvements/decisions",
+               json={"ids": ids, "decision": "refuse"})
+    assert r.status_code == 200 and r.json()["refused"] == 1
+
+
+def test_stale_analysis_lock_is_ignored(client):
+    """A stamp left by a pass whose process died must not lock the queue
+    forever: past the staleness horizon the queue reads as free."""
+    c, conn = client
+    ids = _seed(conn, ("o/r", "prompt", "Tighten briefs"))
+    _set_lock(conn, "2020-01-01T00:00:00.000Z")
+
+    assert c.get("/api/improvements/analysis-status").json()["running"] is False
+    r = c.post("/api/improvements/decisions",
+               json={"ids": ids, "decision": "refuse"})
+    assert r.status_code == 200
+
+
+def test_analyze_store_passes_take_and_release_the_lock(client):
+    """A full analyze run holds the lock for its duration and leaves the
+    queue free afterwards, even though no planner is configured here."""
+    from clams.db.conn import get_runtime_state
+    from clams.api.improvements_api import ANALYSIS_LOCK_KEY
+
+    c, conn = client
+    _seed(conn, ("o/r", "prompt", "Tighten briefs"),
+          ("o/r", "config", "Raise max wall"))
+    r = c.post("/api/improvements/analyze", json={})
+    assert r.status_code == 200
+    assert "consolidation" in r.json()
+    assert (get_runtime_state(conn, ANALYSIS_LOCK_KEY) or "") == ""
+    assert c.get("/api/improvements/analysis-status").json()["running"] is False
+
+
+def test_boot_clears_a_leftover_analysis_lock(app_db):
+    """A fresh stamp can only belong to a dead process: a new boot clears
+    it instead of waiting out the horizon."""
+    conn, path = app_db
+    _set_lock(conn, "2030-01-01T00:00:00.000Z")
+
+    s = Settings(_env_file=None, db_path=path, api_token=TOKEN)
+    with TestClient(create_app(s)) as c:
+        c.headers["Authorization"] = f"Bearer {TOKEN}"
+        assert c.get("/api/improvements/analysis-status").json() == \
+            {"running": False, "started_at": ""}
+
+
+def test_analysis_lock_horizon_is_frozen_at_acquisition(client):
+    """The staleness horizon belongs to the pass that took the lock: a
+    mid-pass timeout decrease must not declare the running pass stale, and
+    a foreign stamp must not release someone else's lock."""
+    from types import SimpleNamespace
+
+    from clams.api.improvements_api import (_acquire_lock, _lock_running,
+                                            _release_lock)
+    from clams.db.conn import set_runtime_state
+
+    c, conn = client
+    settings = SimpleNamespace(improvements_analysis_timeout_s=600)
+    stamp = _acquire_lock(conn, settings)
+
+    # the operator lowers the editable timeout to the minimum mid-pass
+    set_runtime_state(conn, "settings_overrides",
+                      json.dumps({"improvements_analysis_timeout_s": 30}))
+    assert _lock_running(conn, settings) == (True, stamp)
+
+    # compare-and-clear: a stale pass finishing late cannot wipe the lock
+    _release_lock(conn, "2020-01-01T00:00:00.000Z")
+    assert _lock_running(conn, settings)[0] is True
+    _release_lock(conn, stamp)
+    assert _lock_running(conn, settings) == (False, "")
+
+
+def test_legacy_lock_stamp_falls_back_to_live_horizon(client):
+    """A stamp written without the frozen horizon (pre-upgrade) still works:
+    the staleness check falls back to the live computation."""
+    c, conn = client
+    _set_lock(conn, "2020-01-01T00:00:00.000Z")  # old, no stale_after field
+    assert c.get("/api/improvements/analysis-status").json()["running"] is False
+    _set_lock(conn, "2999-01-01T00:00:00.000Z")  # future, no stale_after
+    assert c.get("/api/improvements/analysis-status").json()["running"] is True
+
+
+def test_decisions_skip_rows_absorbed_mid_flight(client):
+    """The lock check is seconds stale by the time the write lands: the
+    decision write itself must skip rows an analysis pass absorbed in the
+    meantime, instead of resurrecting them beside their successor."""
+    c, conn = client
+    a, b = _seed(conn, ("o/r", "prompt", "Tighten briefs"),
+                 ("o/r", "config", "Raise max wall"))
+    repo_improvements.set_lineage(conn, b, superseded_by=str(a))
+
+    r = c.post("/api/improvements/decisions",
+               json={"ids": [a, b], "decision": "accept"}).json()
+    assert r["accepted"] == 1 and r["not_found"] == [b]
+    assert repo_improvements.get_proposal(conn, b)["status"] == "pending"
+
+    r = c.post("/api/improvements/decisions",
+               json={"ids": [b], "decision": "refuse"}).json()
+    assert r["refused"] == 0 and r["not_found"] == [b]
+    assert repo_improvements.get_proposal(conn, b) is not None

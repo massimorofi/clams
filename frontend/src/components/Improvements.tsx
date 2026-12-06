@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api } from '../api';
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { api, ApiError } from '../api';
 import type {
   ImprovementAction,
   ImprovementAnalysis,
@@ -51,16 +51,31 @@ function isProposal(item: ImprovementItem): item is ImprovementProposal {
   return !isLearning(item);
 }
 
+/**
+ * A 409 is the server's authoritative "an analysis pass holds the queue"
+ * refusal: refresh the status query immediately so the lock banner and the
+ * disabled controls appear at once, instead of letting the operator click
+ * into repeated 409s until the next poll lands.
+ */
+function refreshLockOn409(qc: QueryClient, e: unknown): void {
+  if (e instanceof ApiError && e.status === 409) {
+    void qc.invalidateQueries({ queryKey: ['improvement-analysis-status'] });
+  }
+}
+
 function ProposalRow({
   proposal,
   checked,
   onToggle,
   onOpenWorkflow,
+  locked,
 }: {
   proposal: ImprovementProposal;
   checked: boolean;
   onToggle: (id: number, next: boolean) => void;
   onOpenWorkflow?: (workflowId: string) => void;
+  /** An analysis pass is running: the queue is locked for editing. */
+  locked: boolean;
 }) {
   const id = Number(proposal.id);
   const workflowId = proposal.workflow_id ?? '';
@@ -71,11 +86,12 @@ function ProposalRow({
         title="Proposal"
         description="One self-improvement proposal. Select it and use Accept or Refuse in the header: accepting files a GitHub backlog issue, refusing deletes it."
       />
-      <label className="flex cursor-pointer items-start gap-3 pr-8">
+      <label className={`flex items-start gap-3 pr-8${locked ? '' : ' cursor-pointer'}`}>
         <input
           type="checkbox"
-          className="mt-1 h-4 w-4 shrink-0 accent-emerald-600"
+          className="mt-1 h-4 w-4 shrink-0 accent-emerald-600 disabled:cursor-not-allowed"
           checked={checked}
+          disabled={locked}
           onChange={(e) => onToggle(id, e.target.checked)}
           aria-label={`Select proposal ${id}: ${proposal.title}`}
         />
@@ -143,10 +159,13 @@ function LearningRow({
   learning,
   checked,
   onToggle,
+  locked,
 }: {
   learning: ImprovementLearning;
   checked: boolean;
   onToggle: (id: number, next: boolean) => void;
+  /** An analysis pass is running: the queue is locked for editing. */
+  locked: boolean;
 }) {
   const qc = useQueryClient();
   const [project, setProject] = useState<ImprovementProject>('Claudio');
@@ -157,7 +176,7 @@ function LearningRow({
   const id = Number(learning.id);
 
   async function act(action: ImprovementAction) {
-    if (busy) return;
+    if (busy || locked) return;
     setBusy(action);
     setError(null);
     try {
@@ -165,6 +184,7 @@ function LearningRow({
       setDone(true);
       await qc.invalidateQueries({ queryKey: ['improvements'] });
     } catch (e) {
+      refreshLockOn409(qc, e);
       setError(e);
     } finally {
       setBusy(null);
@@ -183,8 +203,9 @@ function LearningRow({
       <div className="flex flex-wrap items-start justify-between gap-3 pr-8">
         <input
           type="checkbox"
-          className="mt-1 h-4 w-4 shrink-0 accent-emerald-600"
+          className="mt-1 h-4 w-4 shrink-0 accent-emerald-600 disabled:cursor-not-allowed"
           checked={checked}
+          disabled={locked}
           onChange={(e) => onToggle(id, e.target.checked)}
           aria-label={`Select learning ${id}`}
         />
@@ -209,8 +230,9 @@ function LearningRow({
               project{' '}
               <select
                 value={project}
+                disabled={locked}
                 onChange={(e) => setProject(e.target.value as ImprovementProject)}
-                className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
               >
                 {PROJECTS.map((p) => (
                   <option key={p} value={p}>
@@ -221,14 +243,16 @@ function LearningRow({
             </label>
             <button
               onClick={() => void act('create_skill')}
-              disabled={busy !== null}
+              disabled={busy !== null || locked}
+              title={locked ? 'Locked while an analysis pass is running' : undefined}
               className={`${btn} bg-emerald-600 hover:bg-emerald-700`}
             >
               {busy === 'create_skill' ? 'Creating…' : 'Create skill'}
             </button>
             <button
               onClick={() => void act('create_issue')}
-              disabled={busy !== null}
+              disabled={busy !== null || locked}
+              title={locked ? 'Locked while an analysis pass is running' : undefined}
               className={`${btn} bg-sky-600 hover:bg-sky-700`}
             >
               {busy === 'create_issue' ? 'Creating…' : 'Create issue'}
@@ -261,6 +285,17 @@ export function ImprovementsView({
     queryFn: () => api.improvements('pending'),
     refetchInterval: 30000,
   });
+
+  // The server holds an exclusive lock while an analysis pass rewrites the
+  // queue; decisions and actions are refused with 409 until it finishes.
+  // Polling the status (instead of only tracking the local click) keeps the
+  // edit lock honest across page reloads and a second browser tab.
+  const { data: statusData } = useQuery({
+    queryKey: ['improvement-analysis-status'],
+    queryFn: () => api.improvementAnalysisStatus(),
+    refetchInterval: 5000,
+  });
+  const locked = analyzing || Boolean(statusData?.running);
 
   const items = useMemo<ImprovementItem[]>(() => data ?? [], [data]);
   const proposals = useMemo(() => items.filter(isProposal), [items]);
@@ -309,7 +344,7 @@ export function ImprovementsView({
    * id never blocks the rest; successes always leave the selection.
    */
   async function decide(decision: ImprovementDecision) {
-    if (busy || selectedCount === 0) return;
+    if (busy || locked || selectedCount === 0) return;
     setBusy(decision);
     setError(null);
     const failures: string[] = [];
@@ -318,6 +353,7 @@ export function ImprovementsView({
         try {
           await api.improvementDecisions(selected, decision);
         } catch (e) {
+          refreshLockOn409(qc, e);
           failures.push(`proposals: ${String((e as Error)?.message ?? e)}`);
         }
       }
@@ -353,7 +389,7 @@ export function ImprovementsView({
    * queue yields zero new consolidations.
    */
   async function analyze() {
-    if (analyzing) return;
+    if (locked) return;
     setAnalyzing(true);
     setAnalysisError(null);
     try {
@@ -364,6 +400,8 @@ export function ImprovementsView({
       setAnalysisError(e);
     } finally {
       setAnalyzing(false);
+      // reflect the released lock immediately instead of after the next poll
+      void qc.invalidateQueries({ queryKey: ['improvement-analysis-status'] });
     }
   }
 
@@ -378,7 +416,7 @@ export function ImprovementsView({
       <Card className="p-4">
         <InfoPanel
           title="Self-improvement"
-          description="Proposals from the postmortem loop and learnings synced from the Claudio agents. Select any of them: Accept files a GitHub issue (proposals in their target, learnings in the chosen project); Refuse deletes a proposal or dismisses a learning. Analyze runs the consolidation passes over the queue: duplicates and related rows fold into successors, then the planner agent groups proposals that describe one change in different words. Absorbed rows leave the pending list; their merge lineage stays auditable."
+          description="Proposals from the postmortem loop and learnings synced from the Claudio agents. Select any of them: Accept files a GitHub issue (proposals in their target, learnings in the chosen project); Refuse deletes a proposal or dismisses a learning. Analyze runs the consolidation passes over the queue: duplicates and related rows fold into successors, then the planner agent understands each surviving proposal and relates them — similar rows merge, a subsuming row absorbs what it already covers, and conflicting rows are flagged for you instead of merged. The queue is locked for editing while an analysis runs, so decisions cannot race the passes. Absorbed rows leave the pending list; their merge lineage stays auditable."
         />
         <div className="flex flex-wrap items-center justify-between gap-3 pr-10">
           <div>
@@ -396,8 +434,9 @@ export function ImprovementsView({
             <label className="mr-1 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
               <input
                 type="checkbox"
-                className="h-4 w-4 accent-emerald-600"
+                className="h-4 w-4 accent-emerald-600 disabled:cursor-not-allowed"
                 checked={allChecked}
+                disabled={locked}
                 onChange={(e) => toggleAll(e.target.checked)}
               />
               select all ({selectedCount}/{totalCount})
@@ -407,8 +446,9 @@ export function ImprovementsView({
                 accept into{' '}
                 <select
                   value={bulkProject}
+                  disabled={locked}
                   onChange={(e) => setBulkProject(e.target.value as ImprovementProject)}
-                  className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                  className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
                 >
                   {PROJECTS.map((p) => (
                     <option key={p} value={p}>
@@ -420,21 +460,23 @@ export function ImprovementsView({
             )}
             <button
               onClick={() => void decide('accept')}
-              disabled={selectedCount === 0 || busy !== null}
+              disabled={selectedCount === 0 || busy !== null || locked}
+              title={locked ? 'Locked while an analysis pass is running' : undefined}
               className={`${btn} bg-emerald-600 hover:bg-emerald-700`}
             >
               {busy === 'accept' ? 'Accepting…' : `Accept (${selectedCount})`}
             </button>
             <button
               onClick={() => void decide('refuse')}
-              disabled={selectedCount === 0 || busy !== null}
+              disabled={selectedCount === 0 || busy !== null || locked}
+              title={locked ? 'Locked while an analysis pass is running' : undefined}
               className={`${btn} bg-rose-600 hover:bg-rose-700`}
             >
               {busy === 'refuse' ? 'Refusing…' : `Refuse (${selectedCount})`}
             </button>
             <button
               onClick={() => void analyze()}
-              disabled={analyzing}
+              disabled={locked}
               title="Run the analysis passes: deterministic compaction of duplicates/related rows, then planner-driven semantic consolidation of the survivors"
               className={`${btn} bg-violet-600 hover:bg-violet-700`}
             >
@@ -442,6 +484,12 @@ export function ImprovementsView({
             </button>
           </div>
         </div>
+        {locked ? (
+          <p className="mt-3 rounded-md border border-violet-300 bg-violet-50 px-3 py-2 text-xs text-violet-800 dark:border-violet-800 dark:bg-violet-950/40 dark:text-violet-300">
+            Analysis in progress — the queue is locked for editing until it
+            completes, so decisions cannot race the consolidation passes.
+          </p>
+        ) : null}
         {error ? <ErrorNote error={error} /> : null}
       </Card>
 
@@ -459,7 +507,11 @@ export function ImprovementsView({
                 ? ` Queue compaction: ${analysis.queue_compaction.compacted} group(s) folded into successors, ${analysis.queue_compaction.absorbed} row(s) absorbed.`
                 : ''}
               {analysis.consolidation
-                ? ` Planner consolidation: ${analysis.consolidation.applied.length} semantic group(s) merged, ${analysis.consolidation.absorbed} proposal(s) absorbed.`
+                ? ` Planner consolidation: ${analysis.consolidation.applied.length} semantic group(s) merged${
+                    analysis.consolidation.subsumptions
+                      ? `, ${analysis.consolidation.subsumptions} by subsumption`
+                      : ''
+                  }, ${analysis.consolidation.absorbed} proposal(s) absorbed.`
                 : ''}
             </p>
             <button
@@ -470,6 +522,38 @@ export function ImprovementsView({
               Dismiss
             </button>
           </div>
+          {analysis.consolidation?.conflicts && analysis.consolidation.conflicts.length > 0 ? (
+            <div className="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 dark:border-amber-800 dark:bg-amber-950/40">
+              <p className="text-xs font-semibold text-amber-800 dark:text-amber-300">
+                {analysis.consolidation.conflicts.length} conflicting proposal
+                group(s) — these were NOT merged; one excludes the other, so
+                decide between them:
+              </p>
+              <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs text-amber-800 dark:text-amber-300">
+                {analysis.consolidation.conflicts.map((c, i) => (
+                  <li key={i}>
+                    <span className="font-mono">#{c.member_ids.join(', #')}</span>
+                    {c.why ? ` — ${c.why}` : ''}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {analysis.consolidation?.understanding &&
+          analysis.consolidation.understanding.length > 0 ? (
+            <details className="mt-2">
+              <summary className="cursor-pointer text-xs font-medium text-slate-500 dark:text-slate-400">
+                What each proposal asks for ({analysis.consolidation.understanding.length})
+              </summary>
+              <ul className="mt-1 space-y-0.5 pl-1 text-xs text-slate-600 dark:text-slate-300">
+                {analysis.consolidation.understanding.map((u) => (
+                  <li key={u.id}>
+                    <span className="font-mono">#{u.id}</span> {u.asks}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
           {analysis.warnings.length > 0 ? (
             <ul className="mt-2 list-disc space-y-0.5 pl-5 text-xs text-amber-700 dark:text-amber-300">
               {analysis.warnings.map((w, i) => (
@@ -497,6 +581,7 @@ export function ImprovementsView({
           checked={checkedIds.has(Number(p.id))}
           onToggle={toggle}
           onOpenWorkflow={onOpenWorkflow}
+          locked={locked}
         />
       ))}
 
@@ -511,6 +596,7 @@ export function ImprovementsView({
           learning={l}
           checked={checkedLearningIds.has(Number(l.id))}
           onToggle={toggleLearning}
+          locked={locked}
         />
       ))}
     </div>

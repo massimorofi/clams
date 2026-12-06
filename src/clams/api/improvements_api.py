@@ -41,19 +41,32 @@ Routes
     records the analyzed hash for every item it processes and applies its
     consolidations idempotently, so re-running over an unchanged backlog
     produces zero new proposals and leaves the stored results untouched.
+    The whole store run holds an exclusive **queue lock**
+    (``runtime_state.improvements_analysis_running``): while a pass runs,
+    decisions, actions and further analyses are refused with 409, because
+    the passes rewrite queue rows and deciding on a row the same pass is
+    about to absorb is a conflict. A lock older than twice the analysis
+    timeout is treated as stale, and a boot clears it.
     (2) The deterministic compaction
     (:func:`clams.improvements.compaction.compact_queue`) folds duplicate
     and related *queued* rows into successors with auditable lineage
     (``superseded_by``/``source_ids``), which is what makes the pending
     listing itself compact. (3) The semantic consolidation
-    (:mod:`clams.improvements.consolidate`) asks the planner agent to group
-    proposals that describe one change in different words — rows lexical
-    similarity never links — and applies the grouping it returns through the
-    same lineage writes; only member ids are taken from the reply, and
-    anything it cannot honour becomes a warning. Answers the compacted list
-    (``improvements``), this run's new ``proposals``, the analyzed
-    ``selected`` keys, the pass counters, the ``queue_compaction`` and
-    ``consolidation`` stage reports, and a merged ``warnings`` list.
+    (:mod:`clams.improvements.consolidate`) asks the planner agent to first
+    understand each proposal on its own and then relate them by meaning —
+    similar rows group, a subsuming row absorbs what it already covers, and
+    conflicting rows are flagged for a human instead of merged — and applies
+    the grouping it returns through the same lineage writes; only member ids
+    are taken from the reply, and anything it cannot honour becomes a
+    warning. Answers the compacted list (``improvements``), this run's new
+    ``proposals``, the analyzed ``selected`` keys, the pass counters, the
+    ``queue_compaction`` and ``consolidation`` stage reports (the latter
+    including the structured ``conflicts`` and per-proposal
+    ``understanding``), and a merged ``warnings`` list.
+``GET /api/improvements/analysis-status``
+    ``{"running": bool, "started_at": str}`` — whether an analysis pass
+    currently holds the queue lock. The improvements UI polls this so the
+    edit lock survives a page reload.
 
 Every applied decision appends a domain event to ``events`` exactly as the
 planner does for workflows, tasks and questions; that table is what the SSE
@@ -64,7 +77,8 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from typing import Any, List, Optional
+from datetime import datetime, timezone
+from typing import Any, List, Optional, Tuple
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
@@ -72,9 +86,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from ..db import repo_events, repo_learnings
-from ..db.conn import connect
+from ..db.conn import connect, get_runtime_state, immediate, set_runtime_state
 from ..improvements import actions
 from ..improvements import analysis as backlog_analysis
+from ..improvements.analyzer import analysis_timeout_s
 from ..improvements.compaction import compact_queue
 from ..improvements.consolidate import consolidate_queue
 from . import repo_improvements as repo
@@ -91,6 +106,153 @@ EVENT_SCOPE = "improvement"
 #: collected queue (the wire shape mirrors the improvements UI's expectations:
 #: ``improvements`` is the compacted list, ``source_ids`` the merge lineage).
 ANALYZE_PATH = "/api/improvements/analyze"
+
+#: Where the UI can ask whether an analysis pass currently holds the queue.
+ANALYSIS_STATUS_PATH = "/api/improvements/analysis-status"
+
+#: ``runtime_state`` key holding the analysis lock: a JSON
+#: ``{"started_at": <iso>}`` while a pass runs, empty when the queue is free.
+#: The lock exists because the analysis rewrites queue rows (merges absorb
+#: them): deciding on a row the same pass is about to absorb is a conflict,
+#: so decisions, actions and further analyses are refused while it runs.
+ANALYSIS_LOCK_KEY = "improvements_analysis_running"
+
+
+class AnalysisLocked(Exception):
+    """Raised inside the store passes when another pass already holds the
+    queue; the endpoint answers 409."""
+
+    def __init__(self, started_at: str):
+        super().__init__(f"improvement analysis started at {started_at}")
+        self.started_at = started_at
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _lock_running(conn: sqlite3.Connection, settings) -> Tuple[bool, str]:
+    """Whether an analysis pass currently holds the queue.
+
+    A lock older than its own staleness horizon is treated as stale — a
+    pass whose process died mid-run must not lock the queue forever — and
+    reported as free (the next analyze acquires the lock afresh and
+    overwrites the stamp). The horizon is frozen into the stamp at
+    acquisition (``stale_after`` seconds): the running pass bounded its LLM
+    request by the timeout in effect when it started, and the editable
+    setting can change mid-pass — recomputing the horizon from the live
+    value would let a timeout decrease declare a running pass stale and
+    admit a second one over the same rows. Stamps written before the field
+    existed fall back to the live computation.
+    """
+    raw = get_runtime_state(conn, ANALYSIS_LOCK_KEY)
+    if not raw:
+        return False, ""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    started = str(data.get("started_at") or "")
+    if not started:
+        return True, ""
+    try:
+        stamp = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - stamp).total_seconds()
+    except (TypeError, ValueError):
+        age = float("inf")
+    try:
+        stale_after = float(data.get("stale_after"))
+        if stale_after <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        stale_after = analysis_timeout_s(settings, conn) * 2 + 120
+    return age <= stale_after, started
+
+
+def _acquire_lock(conn: sqlite3.Connection, settings) -> str:
+    """Take the analysis lock atomically (check + stamp in one transaction).
+
+    Raises :class:`AnalysisLocked` when a fresh lock is already held, so two
+    operators clicking Analyze at once never run two passes over the queue.
+    The stamp freezes the staleness horizon (twice the effective analysis
+    timeout plus two minutes) next to ``started_at`` and the stamp is
+    returned, so the release can be a compare-and-clear.
+    """
+    with immediate(conn):
+        running, started = _lock_running(conn, settings)
+        if running:
+            raise AnalysisLocked(started)
+        stamp = _utc_now_iso()
+        set_runtime_state(conn, ANALYSIS_LOCK_KEY, json.dumps({
+            "started_at": stamp,
+            "stale_after": analysis_timeout_s(settings, conn) * 2 + 120,
+        }))
+        return stamp
+
+
+def _release_lock(conn: sqlite3.Connection, stamp: str) -> None:
+    """Compare-and-clear: release only the lock this pass wrote.
+
+    A pass whose lock went stale must not wipe the stamp of the pass that
+    took it over: if the stored ``started_at`` is no longer this pass's
+    stamp, the lock belongs to someone else and stays.
+    """
+    try:
+        with immediate(conn):
+            raw = get_runtime_state(conn, ANALYSIS_LOCK_KEY)
+            try:
+                held = str(json.loads(raw or "").get("started_at") or "")
+            except (TypeError, ValueError, AttributeError):
+                held = ""
+            if held == stamp:
+                set_runtime_state(conn, ANALYSIS_LOCK_KEY, "")
+    except Exception:  # noqa: BLE001 - a stuck lock goes stale on its own
+        log.warning("could not release the improvement analysis lock")
+
+
+def _locked_response(started_at: str) -> JSONResponse:
+    msg = ("an improvement analysis pass is running"
+           + (f" (since {started_at})" if started_at else "")
+           + "; the queue is locked for decisions and actions until "
+             "it completes")
+    # ``detail`` as well as ``error``: the SPA's send() surfaces ``detail``
+    # (the file's convention for SPA-consumed failures), and without it the
+    # operator sees a bare "Conflict" instead of the reason and the retry.
+    return JSONResponse(
+        {"error": msg, "detail": msg,
+         "analysis_running": True, "started_at": started_at},
+        status_code=409)
+
+
+def _decide_active(conn: sqlite3.Connection, ids: List[int],
+                   decision: str) -> dict:
+    """Record an accept/refuse decision guarded against a concurrent pass.
+
+    The endpoint's lock check is seconds stale by the time the write lands
+    (a pass can start right after the check): the write runs inside one
+    transaction and skips rows an analysis pass absorbed meanwhile —
+    accepting an absorbed row would resurrect it beside its successor,
+    and deleting one would dangle the successor's lineage. Absorbed ids
+    surface as ``not_found``.
+    """
+    ids = [int(i) for i in ids]
+    if not ids:
+        return {"requested": 0, "changed": 0, "changed_ids": [],
+                "not_found": []}
+    marks = ",".join("?" * len(ids))
+    with immediate(conn):
+        live = [r["id"] for r in conn.execute(
+            f"SELECT id FROM {repo.TABLE} WHERE id IN ({marks})"
+            " AND COALESCE(superseded_by,'')=''", ids)]
+        if decision == "refuse":
+            repo.delete_proposals(conn, live)
+        else:
+            repo.mark_accepted(conn, live)
+    return {"requested": len(ids), "changed": len(live),
+            "changed_ids": live,
+            "not_found": [i for i in ids if i not in live]}
 
 
 class DecisionBody(BaseModel):
@@ -181,8 +343,27 @@ def accept_atomically(conn, settings, client, proposal_ids) -> dict:
             errors.append({"id": pid,
                            "error": "GitHub returned no issue: left pending"})
             continue
-        repo.mark_accepted(conn, [pid])
-        repo.mark_filed(conn, pid, result.get("url") or "")
+        # The issue exists now, but the endpoint's lock check is seconds
+        # stale by this point: an analysis pass that started while the
+        # GitHub call was in flight may have absorbed this row meanwhile.
+        # Land the flip atomically, guarded on the row still being a live
+        # pending proposal; an absorbed row is reported, not resurrected
+        # (the orphan issue is unavoidable given the external call).
+        with immediate(conn):
+            cur = conn.execute(
+                f"UPDATE {repo.TABLE} SET status=?, decided_at=?"
+                f" WHERE id=? AND COALESCE(superseded_by,'')=''"
+                f" AND status=?",
+                (repo.STATUS_ACCEPTED, repo.now_s(), pid,
+                 repo.STATUS_PENDING))
+            if cur.rowcount == 0:
+                errors.append({"id": pid,
+                               "error": "no longer a live pending proposal "
+                                        "(absorbed by an analysis pass or "
+                                        "already decided); the created "
+                                        "issue is orphaned"})
+                continue
+            repo.mark_filed(conn, pid, result.get("url") or "")
         changed.append(pid)
         filed.append(result)
     outcome = {"requested": len(requested), "changed": len(changed),
@@ -218,6 +399,9 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
         err = check_auth(request, settings.api_token)
         if err is not None:
             return err
+        running, started = _lock_running(writer, settings)
+        if running:
+            return _locked_response(started)
 
         decision = str(body.decision or "").strip().lower()
         if decision not in DECISIONS:
@@ -237,7 +421,7 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
                 # through the outbox relay (the only path to GitHub there).
                 log.info("no GitHub client configured; accepted proposals "
                          "left for the file_improvements command")
-                outcome = repo.mark_accepted(writer, ids)
+                outcome = _decide_active(writer, ids, "accept")
             else:
                 # Acceptance is atomic per suggestion: the issue is created
                 # first and only a suggestion whose issue exists leaves the
@@ -246,7 +430,7 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
                 outcome, filed, errors = (result["outcome"], result["filed"],
                                           result["errors"])
         else:
-            outcome = repo.delete_proposals(writer, ids)
+            outcome = _decide_active(writer, ids, "refuse")
 
         event_id = None
         if outcome["changed"]:
@@ -299,11 +483,14 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
         and the consolidations are applied idempotently; (2) the
         deterministic queue compaction — duplicate/related queued rows fold
         into successors with auditable lineage; (3) the semantic
-        consolidation — the planner agent groups the survivors by meaning
-        and the validated grouping is applied through the same lineage
-        writes. An unchanged backlog yields zero new consolidations, and
-        every stage failure or dropped planner group is merged into the
-        ``warnings`` list — nothing is ever silent.
+        consolidation — the planner agent understands each survivor and
+        groups them by meaning (similar, subsumption with a named
+        subsumer) while flagging conflicts, and the validated grouping is
+        applied through the same lineage writes. An unchanged backlog yields
+        zero new consolidations, and every stage failure or dropped planner
+        group is merged into the ``warnings`` list — nothing is ever silent.
+        The store run holds the queue lock: a second analyze while one is
+        running answers 409, as do decisions and actions.
 
         A POST carrying a JSON body with an ``improvements`` array instead
         compacts the POSTED records (they win over the stored queue) and
@@ -324,11 +511,38 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
             # records: keep it off the event loop, same as the store passes
             return await run_in_threadpool(
                 backlog_analysis.compact_records, posted)
-        return await run_in_threadpool(_store_passes, writer, settings)
+        try:
+            return await run_in_threadpool(_store_passes, writer, settings)
+        except AnalysisLocked as exc:
+            return _locked_response(exc.started_at)
+
+    @app.get(ANALYSIS_STATUS_PATH)
+    def analysis_status(request: Request,
+                        writer: sqlite3.Connection = Depends(writer_dep)):
+        """Whether an analysis pass currently holds the queue. The UI locks
+        editing on this and re-checks it after a reload, so a refresh in the
+        middle of a pass cannot smuggle edits past the lock."""
+        err = check_auth(request, settings.api_token)
+        if err is not None:
+            return err
+        running, started = _lock_running(writer, settings)
+        return {"running": running, "started_at": started}
 
     def _store_passes(writer: sqlite3.Connection, settings) -> dict:
         """The three store passes behind the endpoint (runs in a worker
-        thread; the LLM round-trips block)."""
+        thread; the LLM round-trips block). The queue lock is held for the
+        whole run — acquired atomically up front (a fresh lock already held
+        raises :class:`AnalysisLocked`), released however the passes end
+        via compare-and-clear, so a pass whose lock went stale cannot wipe
+        the lock of the pass that took it over."""
+        stamp = _acquire_lock(writer, settings)
+        try:
+            return _store_passes_locked(writer, settings)
+        finally:
+            _release_lock(writer, stamp)
+
+    def _store_passes_locked(writer: sqlite3.Connection, settings) -> dict:
+        """The passes themselves, running under the analysis lock."""
         result = backlog_analysis.analyze_backlog(writer)
         queue_result = compact_queue(writer)
         semantic = consolidate_queue(writer, settings)
@@ -357,6 +571,9 @@ def register_improvements_routes(app: FastAPI, settings, *, ro_dep,
         err = check_auth(request, settings.api_token)
         if err is not None:
             return err
+        running, started = _lock_running(writer, settings)
+        if running:
+            return _locked_response(started)
         try:
             return actions.apply_action(writer, settings, body.id, body.action,
                                         body.project)
@@ -393,6 +610,11 @@ def _ensure_queue(settings) -> None:
             repo.ensure_schema(conn)
             repo_learnings.ensure_schema(conn)
             backlog_analysis.ensure_schema(conn)
+            # The analysis lock is process-local work: a pass can only run
+            # in this API process, so a stamp left by a previous (crashed or
+            # restarted) boot is always stale. Clear it so the queue is not
+            # locked out until the staleness horizon.
+            set_runtime_state(conn, ANALYSIS_LOCK_KEY, "")
         finally:
             conn.close()
     except Exception as exc:  # a broken DB must not stop the API from booting

@@ -5,6 +5,7 @@ import type {
   CommandRequest,
   ImprovementAction,
   ImprovementAnalysis,
+  ImprovementAnalysisStatus,
   ImprovementActionResult,
   ImprovementDecision,
   ImprovementDecisionResult,
@@ -94,6 +95,7 @@ async function send<T>(fullPath: string, init?: RequestInit): Promise<T> {
       const d = data as Record<string, unknown>;
       if (typeof d.detail === 'string') msg = d.detail;
       else if (typeof d.message === 'string') msg = d.message;
+      else if (typeof d.error === 'string') msg = d.error;
     }
     if (res.status === 401 || res.status === 403) {
       msg = 'Unauthorized — set the API bearer token in Settings.';
@@ -280,6 +282,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+
+  /**
+   * Whether an analysis pass currently holds the queue lock (GET
+   * /api/improvements/analysis-status). The server refuses decisions and
+   * actions with 409 while it runs; the UI polls this so the edit lock
+   * survives a page reload mid-analysis.
+   */
+  improvementAnalysisStatus: () =>
+    requestAbsolute<ImprovementAnalysisStatus>(
+      '/api/improvements/analysis-status',
+    ),
 
   // ------------------------------------------------------- memory management
   // /api/v1/memory/* (spec: todo/memory_management_specs.md). Reads are plain

@@ -271,3 +271,32 @@ def test_analysis_never_breaks_the_terminal_path(db, store, workflow):
 
     assert repo_workflows.get_workflow(db, workflow)["status"] == "done"
     assert store.rows == []
+
+
+# ---------------------------------------------------------- analysis timeout
+def test_analysis_timeout_resolution(db):
+    """The effective timeout is the editable setting when present — and a
+    persisted settings_patch override wins over the boot-time object, which
+    the API process never sees refreshed — falling back to the historical
+    constant for anything unusable."""
+    from clams.db.conn import set_runtime_state
+    from clams.improvements.analyzer import ANALYSIS_TIMEOUT_S, analysis_timeout_s
+
+    assert analysis_timeout_s() == ANALYSIS_TIMEOUT_S
+    assert analysis_timeout_s(StubSettings()) == ANALYSIS_TIMEOUT_S
+    assert analysis_timeout_s(
+        SimpleNamespace(improvements_analysis_timeout_s=300)) == 300.0
+    # garbage and non-positive values fall back rather than disable the bound
+    assert analysis_timeout_s(
+        SimpleNamespace(improvements_analysis_timeout_s="soon")) == ANALYSIS_TIMEOUT_S
+    assert analysis_timeout_s(
+        SimpleNamespace(improvements_analysis_timeout_s=0)) == ANALYSIS_TIMEOUT_S
+
+    set_runtime_state(db, "settings_overrides",
+                      json.dumps({"improvements_analysis_timeout_s": 450}))
+    assert analysis_timeout_s(
+        SimpleNamespace(improvements_analysis_timeout_s=300), db) == 450.0
+    # a corrupt override blob must not wedge the resolver either
+    set_runtime_state(db, "settings_overrides", "{not json")
+    assert analysis_timeout_s(
+        SimpleNamespace(improvements_analysis_timeout_s=300), db) == 300.0

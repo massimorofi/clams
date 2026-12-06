@@ -167,6 +167,14 @@ def register_improvements_ui(app: FastAPI, settings, *, ro_dep,
             return err
 
         query = {"token": supplied} if supplied else {}
+        from .improvements_api import _lock_running
+        running, started = _lock_running(writer, settings)
+        if running:
+            query["error"] = ("an improvement analysis pass is running"
+                              + (f" (since {started})" if started else "")
+                              + "; the queue is locked until it completes")
+            return RedirectResponse(f"{UI_PATH}?{urlencode(query)}",
+                                    status_code=303)
         try:
             actions.apply_action(writer, settings, int(fields.get("id") or 0),
                                  fields.get("action", ""),

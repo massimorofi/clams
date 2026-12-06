@@ -60,8 +60,38 @@ VALID_KINDS: tuple[str, ...] = ("enhancement", "bugfix")
 SOURCE = "workflow-postmortem"
 
 #: Bound the single analysis request so a slow agent can never hold the
-#: planner open indefinitely.
+#: planner open indefinitely. The effective value comes from the editable
+#: setting ``improvements_analysis_timeout_s`` (see :func:`analysis_timeout_s`);
+#: this constant is only the fallback when neither is available.
 ANALYSIS_TIMEOUT_S = 120.0
+
+
+def analysis_timeout_s(settings: Any = None, conn: Any = None) -> float:
+    """The effective analysis request timeout, in seconds.
+
+    Resolution order: the runtime override persisted by ``settings_patch``
+    (read from ``runtime_state.settings_overrides`` when a *conn* is given —
+    the API process keeps its boot-time Settings object, so a timeout
+    changed in the configuration UI only reaches it through the store), then
+    the ``improvements_analysis_timeout_s`` attribute of *settings* (the
+    planner applies overrides onto its own object each cycle), and finally
+    :data:`ANALYSIS_TIMEOUT_S`. Non-positive or unparseable values fall back.
+    """
+    value = getattr(settings, "improvements_analysis_timeout_s", None)
+    if conn is not None:
+        try:
+            from ..db.conn import get_runtime_state
+            overrides = json.loads(
+                get_runtime_state(conn, "settings_overrides") or "{}")
+            if "improvements_analysis_timeout_s" in overrides:
+                value = overrides["improvements_analysis_timeout_s"]
+        except Exception:  # noqa: BLE001 - a broken override must not stop a pass
+            pass
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return ANALYSIS_TIMEOUT_S
+    return seconds if seconds > 0 else ANALYSIS_TIMEOUT_S
 
 #: Module-level injection points. ``None`` means "resolve the production
 #: default at call time"; tests assign stubs here (or pass the equivalent
@@ -164,7 +194,7 @@ def resolve_client(settings: Any, explicit: Any = None) -> Any:
     if not url:
         return None
     token = str(getattr(settings, "claudio_planner_token", "") or "")
-    return ClaudioClient(url, token, timeout=ANALYSIS_TIMEOUT_S)
+    return ClaudioClient(url, token, timeout=analysis_timeout_s(settings))
 
 
 def _try_call(fn: Callable, conn: Any, workflow_id: str) -> Any:
@@ -728,7 +758,7 @@ def analyze_workflow(conn: Any, workflow_id: str, settings: Any, *,
     prompt = build_prompt(workflow, postmortem, feedback,
                           evidence_text=evidence_text)
     try:
-        response = _send(cl, prompt)
+        response = _send(cl, prompt, analysis_timeout_s(settings, conn))
     except Exception as exc:
         result.error = f"claudio analysis request failed: {exc}"
         log.warning("improvement analysis failed for %s: %s", workflow_id, exc)
@@ -755,10 +785,13 @@ def analyze_workflow(conn: Any, workflow_id: str, settings: Any, *,
     return result
 
 
-def _send(client: Any, prompt: str) -> Any:
-    """One chat request, bounded by ``ANALYSIS_TIMEOUT_S`` when supported."""
+def _send(client: Any, prompt: str, timeout: Optional[float] = None) -> Any:
+    """One chat request, bounded by the effective analysis timeout when
+    supported (``ANALYSIS_TIMEOUT_S`` when the caller passed none)."""
+    if timeout is None:
+        timeout = ANALYSIS_TIMEOUT_S
     try:
-        return client.chat(prompt, approval_mode="off", timeout=ANALYSIS_TIMEOUT_S)
+        return client.chat(prompt, approval_mode="off", timeout=timeout)
     except TypeError:
         return client.chat(prompt)
 

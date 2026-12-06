@@ -213,6 +213,12 @@ class Settings(BaseSettings):
     # answer is stored as improvement proposals. Off by default: it costs an
     # agent run per finished workflow and every proposal needs triage.
     improvements_analysis_enabled: bool = False
+    # Request timeout (s) for the improvements analysis calls to the planner
+    # agent: the workflow-postmortem analysis and the Analysis button's
+    # semantic consolidation pass. A full-backlog consolidation prompt is
+    # large and the agent may reason for minutes over it; 120 s was too
+    # tight and the pass died in timeout. Editable from the configuration UI.
+    improvements_analysis_timeout_s: int = 600
 
     # --- misc ----------------------------------------------------------------------------
     role: str = "planner"
@@ -365,6 +371,9 @@ EDITABLE_SETTINGS: dict[str, dict] = {
                              "label": "Alert: oldest ready task age (s)"},
     "min_free_disk_mb": {"type": "int", "min": 50, "max": 10_000_000,
                          "label": "Alert: minimum free disk (MB)"},
+    "improvements_analysis_timeout_s": {
+        "type": "int", "min": 30, "max": 3600,
+        "label": "Improvements analysis timeout (s)"},
 }
 
 
@@ -425,6 +434,7 @@ SETTINGS_GROUPS: dict[str, str] = {
     "context_retention_days": "retention",
     "retry_keep_dirty": "executor", "workspace_lock_timeout_s": "executor",
     "improvements_analysis_enabled": "planner loop",
+    "improvements_analysis_timeout_s": "planner loop",
     "role": "misc",
 }
 

@@ -461,15 +461,42 @@ export interface ImprovementConsolidationGroup {
   title: string;
 }
 
+/** One conflict the planner flagged: proposals that cannot both be done.
+ *  Never merged — reported for the operator to decide between them. */
+export interface ImprovementConsolidationConflict {
+  member_ids: number[];
+  why: string;
+}
+
+/** The planner's one-line understanding of one proposal (phase 1 of the
+ *  consolidation prompt: understand each item before relating them). */
+export interface ImprovementConsolidationUnderstanding {
+  id: number;
+  asks: string;
+}
+
 /** The semantic consolidation stage of the analyze pass: the planner agent
- *  grouped the survivors of the deterministic compaction by meaning. */
+ *  understood the survivors of the deterministic compaction and related them
+ *  by meaning — similar groups merge, subsumption groups absorb into the
+ *  named subsumer, conflicts are flagged for a human. */
 export interface ImprovementConsolidation {
   scanned: number;
   candidates: number;
   absorbed: number;
+  /** Applied groups whose relation was ``subsumption``. */
+  subsumptions?: number;
   applied: ImprovementConsolidationGroup[];
+  conflicts?: ImprovementConsolidationConflict[];
+  understanding?: ImprovementConsolidationUnderstanding[];
   warnings: string[];
   error: string;
+}
+
+/** Response of GET /api/improvements/analysis-status: whether an analysis
+ *  pass currently holds the queue lock (the UI locks editing while true). */
+export interface ImprovementAnalysisStatus {
+  running: boolean;
+  started_at: string;
 }
 
 /** The deterministic queue-compaction stage: duplicate/related queued rows

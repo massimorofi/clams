@@ -339,10 +339,28 @@ def _compact(conn: Any, store_obj: Any,
              groups: list[tuple[list[dict], bool]]) -> tuple[
                  list[Compaction], int, int]:
     """Write the lineage of every group of two or more. Called inside the
-    caller's transaction; raises on failure so the whole pass rolls back."""
+    caller's transaction; raises on failure so the whole pass rolls back.
+
+    Each member is re-read at write time and dropped from its group when it
+    no longer passes :func:`in_scope`: the semantic pass's pool was read
+    before the (minutes-long) LLM round-trip, and a decision landing in
+    that window may have accepted or filed a member meanwhile. Absorbing a
+    row that left the queue on its own would dangle the successor's lineage
+    and hide the decided row, so the grouping is honoured only against rows
+    still live when the write commits; a group left with fewer than two
+    live members is skipped.
+    """
     compacted: list[Compaction] = []
     duplicates = merges = 0
+    getter = getattr(store_obj, "get_proposal", None)
     for members, related in groups:
+        if getter is not None:
+            fresh: list[dict] = []
+            for member in members:
+                current = getter(conn, int(member.get("id") or 0))
+                if current is not None and in_scope(current):
+                    fresh.append(current)
+            members = fresh
         if len(members) < 2:
             continue
         successor = members[0]
