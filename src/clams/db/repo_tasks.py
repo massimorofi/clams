@@ -211,15 +211,20 @@ def unblock_stranded(conn: sqlite3.Connection, workflow_id: str) -> list[str]:
     later pass could rescue them. Back to 'pending' rather than straight to
     'ready' so the single existing promotion rule (``deps_satisfied``) stays
     authoritative about ordering. Direct UPDATE, as in block_dependents.
+
+    Tasks blocked by a missing environment prerequisite are left alone: this
+    pass revives graph damage, and an absent binary is not graph damage.
     """
     unblocked: list[str] = []
     while True:
         rows = conn.execute(
-            "SELECT task_id, depends_on FROM tasks "
+            "SELECT task_id, depends_on, result_json FROM tasks "
             "WHERE workflow_id=? AND status='blocked'",
             (workflow_id,)).fetchall()
         progressed = False
         for r in rows:
+            if is_environment_blocked(r):
+                continue
             deps = json.loads(r["depends_on"])
             if deps:
                 marks = ",".join("?" * len(deps))
@@ -687,6 +692,63 @@ def clear_session(conn: sqlite3.Connection, task_id: str) -> None:
 CONFIG_CLASS_ERRORS = ("claudio:auth", "claudio:config", "infra:config",
                        "gate:missing_tool")
 
+#: Subset of ``CONFIG_CLASS_ERRORS`` that is an *environment* gap: a
+#: verification command whose binary is absent (exit 127 / "command not
+#: found"). Like every config-class error it skips the retry ladder, but it
+#: parks the task on 'blocked' with a root cause instead of 'failed', because
+#: the work was never wrong — the prerequisite is missing and only a human
+#: (or a toolchain-aware replan) can supply it.
+ENV_CLASS_ERRORS = repo_attempts.ENV_CLASS_ERRORS
+
+#: the shell's "command not found" status; mirrors
+#: ``executor.evidence.ENV_EXIT_CODE`` (the repo layer never imports the
+#: executor, which is DB-free by design).
+ENV_EXIT_CODE = 127
+
+
+def environment_root_cause(result: Optional[dict[str, Any]],
+                           error_code: str = "") -> str:
+    """The root-cause sentence for an environment-blocked task.
+
+    The evidence gate owns the precise wording ("environment prerequisite
+    missing: npm not found (exit 127)") because it is the component that saw
+    the exit code; this reads it back off the result and falls back to a
+    generic sentence, so a task can never be blocked without a reason.
+    """
+    res = result if isinstance(result, dict) else {}
+    ev = res.get("evidence")
+    ev = ev if isinstance(ev, dict) else {}
+    rc = str(res.get("root_cause") or ev.get("root_cause") or "").strip()
+    if rc:
+        return rc
+    suffix = f" [{error_code}]" if error_code else ""
+    return (f"{repo_attempts.ENV_ROOT_CAUSE_PREFIX}: verification command "
+            f"not found (exit {ENV_EXIT_CODE}){suffix}")
+
+
+def is_environment_blocked(row: Any) -> bool:
+    """True when a blocked task was blocked by a missing environment
+    prerequisite rather than by a stranded dependency.
+
+    ``promote_ready`` runs every planner cycle and revives any dependency-less
+    blocked task; an absent binary does not come back on its own, so reviving
+    it would restart the very ladder the gate just aborted. Only an operator
+    retry (``commands`` kind=retry, which writes the row directly to 'ready')
+    clears it.
+    """
+    raw = _field(row, "result_json") or "{}"
+    try:
+        res = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(res, dict):
+        return False
+    ev = res.get("evidence")
+    ev = ev if isinstance(ev, dict) else {}
+    rc = str(res.get("root_cause") or ev.get("root_cause") or "")
+    return rc.startswith(repo_attempts.ENV_ROOT_CAUSE_PREFIX)
+
+
 #: transient infrastructure faults (claudio container down/unreachable):
 #: not the agent's fault — requeue WITHOUT burning the attempt. Infinite
 #: retry is safe because the watchdog pauses dispatch while claudio is
@@ -702,6 +764,11 @@ def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,
 
     Retry policy: a config-class error_code skips the retry ladder entirely
     (fail fast + alert); any other failure retries while attempts remain.
+
+    An *environment*-class error_code (a verification command whose binary is
+    absent: exit 127 / "command not found") also skips the ladder, but lands on
+    'blocked' with a root cause naming the missing command and its exit code
+    instead of 'failed' — the work was never wrong, the prerequisite is.
     """
     row = get_task(conn, task_id)
     if row is None or row["attempt"] != attempt or row["lease_token"] != lease_token:
@@ -724,6 +791,7 @@ def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,
         "branch": result.get("branch") or "",
     }
     config_class = error_code.startswith(CONFIG_CLASS_ERRORS)
+    env_class = bool(error_code) and error_code.startswith(ENV_CLASS_ERRORS)
     if outcome == "success" and gate_passed:
         dst = "success"
     elif outcome == "needs_input":
@@ -744,6 +812,16 @@ def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,
         extra["lease_expires_at"] = None
         extra["executor_id"] = None
         dst = "ready"
+    elif env_class:
+        # environment prerequisite missing (exit 127 / "command not found"):
+        # the same command in the same image fails identically forever, so the
+        # remaining attempts are aborted and the task is parked on 'blocked'
+        # with a root cause naming the missing command and its exit code.
+        # 'blocked' (not 'failed') because the agent's work was never wrong.
+        root_cause = environment_root_cause(result, error_code)
+        extra["error_log"] = root_cause
+        extra["result_json"] = json.dumps({**result, "root_cause": root_cause})
+        dst = "blocked"
     else:
         extra["error_log"] = str(result.get("log_tail", ""))[:4000]
         dst = "failed"

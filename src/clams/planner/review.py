@@ -155,6 +155,19 @@ def _apply(conn, msg, settings, *, gh_enabled: bool) -> str:
                 f"task {msg.task_id} failed with config-class error "
                 f"{msg.error_code} — fix the configuration, retries were "
                 f"skipped: {msg.log_tail[:200]}")
+        env_blocked = (row["status"] == "blocked"
+                       and getattr(msg, "error_code", "")
+                       and msg.error_code.startswith(repo_tasks.ENV_CLASS_ERRORS))
+        if env_blocked:
+            # the gate aborted the ladder: a human has to provision the
+            # missing prerequisite, so say which one and with what exit code.
+            root_cause = repo_tasks.environment_root_cause(
+                {"evidence": msg.evidence}, msg.error_code)
+            repo_alerts.raise_alert(
+                conn, f"env:{msg.task_id}", "error",
+                f"task {msg.task_id} blocked: {root_cause} — install the "
+                "prerequisite in the gate image and retry; remaining attempts "
+                "were skipped")
         infra_requeue = (row["status"] == "ready" and getattr(msg, "error_code", "")
                          and msg.error_code.startswith(repo_tasks.INFRA_ERROR_CODES))
         if infra_requeue:
@@ -170,7 +183,10 @@ def _apply(conn, msg, settings, *, gh_enabled: bool) -> str:
             + (" (infra requeue, attempt preserved)" if infra_requeue else "")
             + (f" ({msg.evidence.get('reason', '')})"
                if row["status"] == "ready" and not infra_requeue else ""))
-        if row["status"] == "failed":
+        if row["status"] in ("failed", "blocked"):
+            # a task blocked by a missing prerequisite strands its dependents
+            # exactly like a failed one; they are revived by unblock_stranded
+            # once the operator retries the root task.
             strand_dependents(conn, row["workflow_id"])
         if gh_enabled:
             from ..github import projection

@@ -23,6 +23,7 @@ from ..claudio_client import (ChatResponse, ClaudioClient, ClaudioError,
                               ClaudioUnavailable, SessionNotFound)
 from ..context.sessions import EXECUTOR_SCOPE
 from ..context.workspace import WorkflowLock
+from . import evidence as evidence_mod
 from .evidence import EvidenceGate
 from .worktree import WorktreeManager
 
@@ -649,15 +650,18 @@ class ExecutorRunner:
                                 decision_event=self._decision_event(msg, final))
             outcome = "success" if evidence["passed"] else "failed"
             gate_code = "" if outcome == "success" else \
-                f"gate:{str(evidence.get('reason', ''))[:40]}"
-            if gate_code and any(c.get("missing_tool")
-                                 for c in evidence.get("checks", [])
-                                 if isinstance(c, dict)):
+                evidence_mod.gate_error_code(evidence)
+            if gate_code == evidence_mod.GATE_ENV_ERROR_CODE:
                 # A binary absent from the gate env fails identically on
-                # every retry: config-class skips the attempt ladder so the
+                # every retry: env-class skips the attempt ladder so the
                 # workflow reaches a human (or a toolchain-aware replan)
                 # after one attempt instead of max_attempts x (replans+1).
-                gate_code = "gate:missing_tool"
+                # The root cause names the missing prerequisite and the exit
+                # code so the blocked task is actionable without the log.
+                evidence["root_cause"] = (
+                    evidence.get("root_cause")
+                    or evidence_mod.environment_root_cause(
+                        evidence.get("checks", [])))
             commit_sha = ""
             try:
                 commit_sha = self.wt.head_commit(worktree)
@@ -872,6 +876,10 @@ class ExecutorRunner:
         # keep only `reason`, so "run: empty output" arrived with every check
         # discarded and no way to tell WHICH command failed (claudio#133).
         reason = str((evidence or {}).get("reason") or outcome)[:300]
+        # survives every trim stage: the root cause is the one line a human
+        # needs on a task blocked by a missing environment prerequisite, and
+        # the ladder must never land on 'blocked' without it.
+        root_cause = str((evidence or {}).get("root_cause") or "")[:300]
         fails = []
         for c in ((evidence or {}).get("checks") or []):
             if c.get("ok"):
@@ -902,10 +910,12 @@ class ExecutorRunner:
                                "(list omitted)"],
              "log_tail": ""},
             {**base, "evidence": {"reason": reason, "failed": fails,
+                                  "root_cause": root_cause,
                                   "trimmed": True},
              "changed_files": [], "log_tail": ""},
             # guaranteed to fit: reason alone, so the ladder can never exhaust
-            {**base, "evidence": {"reason": reason, "trimmed": True},
+            {**base, "evidence": {"reason": reason, "root_cause": root_cause,
+                                  "trimmed": True},
              "changed_files": [], "log_tail": ""},
         ]
         for i, extra in enumerate(attempts):

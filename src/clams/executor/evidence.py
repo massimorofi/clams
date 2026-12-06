@@ -36,6 +36,68 @@ from .worktree import WorktreeManager
 _MISSING_TOOL_RE = re.compile(
     r"([\w.+-]+): (?:not found|command not found)[ \t]*$", re.M)
 
+#: the shell's "command not found" status. A check that dies this way is an
+#: environment gap, not bad work: no retry of the identical command can pass.
+ENV_EXIT_CODE = 127
+
+#: some shells and wrappers print the phrase without setting 127.
+_COMMAND_NOT_FOUND_RE = re.compile(r"command not found", re.I)
+
+#: error_code the runner reports for an environment gap; mirrors
+#: ``db.repo_tasks.ENV_CLASS_ERRORS`` (the executor never touches the DB, so
+#: the literal is duplicated rather than imported).
+GATE_ENV_ERROR_CODE = "gate:missing_tool"
+
+#: prefix of the root-cause sentence recorded on a task blocked by an
+#: environment gap; mirrors ``db.repo_attempts.ENV_ROOT_CAUSE_PREFIX``.
+ENV_ROOT_CAUSE_PREFIX = "environment prerequisite missing"
+
+
+def is_environment_failure(exit_code: Optional[int], output: str = "") -> bool:
+    """True when a failed check failed because the environment lacks a tool.
+
+    Exit 127 is the shell's "command not found" status; the phrase alone also
+    counts, because a wrapper (``set -o pipefail``, a make recipe) can surface
+    it under a different exit code.
+    """
+    if exit_code == ENV_EXIT_CODE:
+        return True
+    return bool(_COMMAND_NOT_FOUND_RE.search(output or ""))
+
+
+def environment_root_cause(checks: Optional[list[dict[str, Any]]]) -> str:
+    """The root cause naming the missing command and its exit code, or ''.
+
+    ``'environment prerequisite missing: npm not found (exit 127)'`` — the
+    sentence a human needs on the task record: which binary, which exit code.
+    Falls back to the command's own program name when the shell did not print
+    one (``sh -c`` on a bare path exits 127 silently).
+    """
+    for c in checks or []:
+        if not isinstance(c, dict) or c.get("ok") or not c.get("env_failure"):
+            continue
+        program = str(c.get("missing_tool") or "").strip()
+        if not program:
+            argv = str(c.get("cmd") or "").strip().split()
+            program = argv[0] if argv else "unknown command"
+        return (f"{ENV_ROOT_CAUSE_PREFIX}: {program} not found "
+                f"(exit {c.get('exit', ENV_EXIT_CODE)})")
+    return ""
+
+
+def gate_error_code(evidence: dict[str, Any]) -> str:
+    """The runner's ``error_code`` for a failed gate verdict.
+
+    Environment gaps get the env-class code (the ladder cannot fix them);
+    everything else keeps the generic ``gate:<reason>`` code so the retry
+    budget still applies.
+    """
+    checks = (evidence or {}).get("checks") or []
+    if any(isinstance(c, dict) and (c.get("missing_tool") or c.get("env_failure"))
+           for c in checks):
+        return GATE_ENV_ERROR_CODE
+    return f"gate:{str((evidence or {}).get('reason') or '')[:40]}"
+
 #: Binaries the gate may install itself when a plan's check needs one that is
 #: absent (binary -> apt packages). The executor container runs as root with
 #: network access by design: the operator's call is that isolation buys the
@@ -198,6 +260,16 @@ class EvidenceGate:
                         # check that can only repeat (claudio-vscode #1: 3
                         # attempts x 2 plans all died on `npm: not found`).
                         entry["missing_tool"] = tool
+            if not err and rc != 0 and is_environment_failure(rc, output):
+                # Environment gap, not bad work: the same command in the same
+                # image fails identically on every retry, so the ladder is
+                # aborted (see ``gate_error_code``) and the task is blocked
+                # with a root cause naming the missing prerequisite.
+                entry["env_failure"] = True
+                if "missing_tool" not in entry:
+                    tool = _missing_tool_name(output)
+                    if tool:
+                        entry["missing_tool"] = tool
             if err:
                 entry.update(ok=False, detail=err)
             else:
@@ -270,6 +342,7 @@ class EvidenceGate:
             f"{c['check']}: {c.get('detail', 'failed')}"
             for c in checks if not c.get("ok"))
         return {"passed": passed, "reason": reason[:1000], "checks": checks,
+                "root_cause": "" if passed else environment_root_cause(checks),
                 "changed_files": changed}
 
     def _env(self) -> dict[str, str]:
