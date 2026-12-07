@@ -21,7 +21,7 @@ from .. import contracts
 from ..db import (repo_attempts, repo_events, repo_outbox, repo_skills,
                   repo_tasks, repo_workflows)
 from ..db.conn import immediate, utcnow_s
-from . import premise
+from . import criteria, premise
 
 log = logging.getLogger("clams.dispatch")
 
@@ -183,14 +183,39 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
         task_id = row["task_id"]
         if row["workflow_id"] in inflight:
             continue
+        # Pre-dispatch acceptance-criteria gate (#313): a spec must declare
+        # its language/stack and concrete required outputs before it may
+        # reach an executor. A spec missing them, or whose only criterion is
+        # generic ("works"), gives the completion gate nothing to verify, so
+        # it is rejected here; a declared stack that conflicts with the
+        # codebase evidence is flagged as drift.
+        wf = repo_workflows.get_workflow(conn, row["workflow_id"])
+        ws_path = _wf_get(wf, "workspace_path")
+        spec = criteria.check_spec(json.loads(row["brief_json"]), ws_path)
+        if spec.status == criteria.REJECTED:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "blocked",
+                                      error_log=spec.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"acceptance criteria gate rejected task before dispatch: "
+                    f"{spec.reason}")
+            continue
+        if spec.status == criteria.DRIFT:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "blocked",
+                                      error_log=spec.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"stack drift flagged before dispatch: {spec.reason}")
+            continue
         # Pre-dispatch premise gate (#311): resolve the task's file, symbol
         # and consumer references against the workflow's workspace BEFORE the
         # claim, so a task built on a false premise never reaches an
         # executor. Fixable references are corrected into the stored brief;
         # unresolvable ones block the task with the reason recorded on it.
-        wf = repo_workflows.get_workflow(conn, row["workflow_id"])
         verdict = premise.check_brief(json.loads(row["brief_json"]),
-                                      _wf_get(wf, "workspace_path"))
+                                      ws_path)
         if verdict.status == premise.DROPPED:
             with immediate(conn):
                 repo_tasks.transition(conn, task_id, "blocked",
