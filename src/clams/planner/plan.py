@@ -12,7 +12,7 @@ import uuid
 from typing import Any, Optional
 
 from .. import contracts, fixgate, prompts
-from ..claudio_client import ClaudioUnavailable
+from ..claudio_client import ClaudioUnavailable, is_agent_not_running
 from ..contracts import Plan, PlanTask, PlanValidationError, validate_plan
 from ..config import MAX_PLAN_TASKS
 from ..db import (repo_alerts, repo_events, repo_tasks, repo_workflows)
@@ -278,6 +278,7 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
     errors: list[str] = []
     plan: Optional[Plan] = None
     transient = False
+    agent_stopped = False
     vacuous = False
     vacuous_repairs = 0
     attempt = 0
@@ -298,6 +299,7 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
             # budget instead of consuming the single structural retry, and
             # must never block the workflow on the spot (#325).
             transient = False
+            agent_stopped = False
             vacuous = True
             errors.append(str(exc)[:300])
             plan = None
@@ -308,8 +310,11 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
                                                   error=errors[-1])
         except Exception as exc:  # noqa: BLE001 - any LLM failure -> repair retry
             # an unreachable/timed-out endpoint is an infra fault, not a bad
-            # goal; it must not be treated the same as an invalid plan
-            transient = isinstance(exc, ClaudioUnavailable)
+            # goal; it must not be treated the same as an invalid plan. A
+            # stopped agent runtime is the same class: operator-startable,
+            # so defer and let the next cycle plan (#334).
+            agent_stopped = is_agent_not_running(exc)
+            transient = isinstance(exc, ClaudioUnavailable) or agent_stopped
             errors.append(str(exc)[:300])
             plan = None
             if attempt >= 2:  # initial + one repair retry
@@ -332,8 +337,9 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
             with immediate(conn):
                 n = repo_workflows.bump_replans(conn, workflow_id)
                 repo_workflows.set_status(conn, workflow_id, "planning")
-                why = ("claudio planner unreachable" if transient else
-                       "planner kept proposing a vacuous check")
+                why = ("claudio planner agent is stopped" if agent_stopped
+                       else "claudio planner unreachable" if transient
+                       else "planner kept proposing a vacuous check")
                 repo_alerts.raise_alert(
                     conn, "plan", "warn",
                     f"workflow {workflow_id}: planning deferred, {why} "

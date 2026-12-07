@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from clams.config import Settings
-from clams.claudio_client import ChatResponse, ClaudioUnavailable
+from clams.claudio_client import ChatResponse, ClaudioError, ClaudioUnavailable
 from clams.db import repo_projects, repo_tasks, repo_workflows, repo_alerts
 from clams.planner.plan import plan_workflow, extract_json
 
@@ -218,6 +218,50 @@ def test_plan_success_clears_deferral_alert(db):
     assert repo_alerts.open_count(db) == 1
     assert plan_workflow(db, ScriptedP([GOOD]), s, wf, "o/r") == "running"
     assert repo_alerts.open_count(db) == 0
+
+
+# ------------------------------------- stopped planner agent: defer, don't block (#334)
+
+def test_plan_agent_stopped_defers_like_infra(db):
+    """#334: a stopped planner agent (409 agent_not_running) is an
+    operator-startable infra state, not an unplanable goal: the workflow
+    defers in 'planning' (replan-bounded) instead of blocking with a
+    misleading plan_validation_failed — once the agent is started, the next
+    cycle plans it with no operator replan."""
+    wf = _wf(db)
+    s = Settings(_env_file=None)
+    err = ClaudioError('claudio chat failed 409: {"error":{"code":'
+                       '"agent_not_running","message":"Agent runtime is '
+                       'stopped.","retryable":false}}', status=409)
+    status = plan_workflow(db, ScriptedP([err, err]), s, wf, "o/r")
+    assert status == "planning"
+    row = repo_workflows.get_workflow(db, wf)
+    assert row["status"] == "planning"
+    assert row["replans"] == 1             # bounded by the replan budget
+    assert row["failure_reason_json"] is None
+    assert repo_alerts.open_count(db) == 1
+
+
+def test_plan_agent_stopped_recovers_when_agent_starts(db):
+    """The deferral pays off: the cycle after the operator starts the agent
+    plans the workflow and clears the alert."""
+    wf = _wf(db)
+    s = Settings(_env_file=None)
+    err = ClaudioError('claudio chat failed 409: {"error":{"code":'
+                       '"agent_not_running"}}', status=409)
+    assert plan_workflow(db, ScriptedP([err, err]), s, wf, "o/r") == "planning"
+    assert plan_workflow(db, ScriptedP([GOOD]), s, wf, "o/r") == "running"
+    assert repo_alerts.open_count(db) == 0
+
+
+def test_plan_other_409_is_not_deferred(db):
+    """Only agent_not_running is the stopped-runtime class; another 409 is a
+    real planning failure and still blocks (#334)."""
+    wf = _wf(db)
+    s = Settings(_env_file=None)
+    err = ClaudioError('claudio chat failed 409: {"error":{"code":'
+                       '"agent_already_running"}}', status=409)
+    assert plan_workflow(db, ScriptedP([err, err]), s, wf, "o/r") == "blocked"
 
 
 def test_plan_rejects_cyclic(db):

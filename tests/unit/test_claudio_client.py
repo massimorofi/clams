@@ -11,7 +11,21 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from clams.claudio_client import ChatResponse, ClaudioClient, ClaudioError, SessionNotFound
+from clams.claudio_client import (ChatResponse, ClaudioClient, ClaudioError,
+                                  SessionNotFound, is_agent_not_running)
+
+
+def test_is_agent_not_running():
+    """#334: only the stopped-runtime 409 is the operator-startable infra
+    class; other 409s and other errors are not."""
+    assert is_agent_not_running(ClaudioError(
+        'claudio chat failed 409: {"error":{"code":"agent_not_running",'
+        '"message":"Agent runtime is stopped."}}', status=409))
+    assert not is_agent_not_running(ClaudioError(
+        'claudio chat failed 409: {"error":{"code":"agent_already_running"}}',
+        status=409))
+    assert not is_agent_not_running(ClaudioError("boom", status=500))
+    assert not is_agent_not_running(ValueError("agent_not_running"))
 
 
 def make_client(handler):

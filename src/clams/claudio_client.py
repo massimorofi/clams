@@ -40,6 +40,16 @@ class SessionNotFound(ClaudioError):
     only, so only a new session can proceed)."""
 
 
+def is_agent_not_running(exc: BaseException) -> bool:
+    """True when a claudio chat failed because the agent runtime is stopped
+    (409 agent_not_running). That is an operator-startable infra state, not
+    a bad goal or bad work — callers that defer transient faults treat it as
+    one (#334)."""
+    return (isinstance(exc, ClaudioError)
+            and getattr(exc, "status", 0) == 409
+            and "agent_not_running" in str(exc))
+
+
 @dataclass
 class ChatResponse:
     run_id: str
