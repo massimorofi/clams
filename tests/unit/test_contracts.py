@@ -150,16 +150,48 @@ def test_is_vacuous_check_piped_grep_polarity():
     assert c.is_vacuous_check("cat x | if true; then echo ok; fi")
 
 
+def test_is_vacuous_check_scoped_grep_is_honest():
+    """#325: a grep reading explicit plain files fails when the file or its
+    content is missing — honest verification, not a tree-wide search."""
+    assert not c.is_vacuous_check(
+        "grep -qiE '^#+[[:space:]].*telegram' README.md")
+    assert not c.is_vacuous_check("grep -qF 'exact sentence' docs/guide.md")
+    assert not c.is_vacuous_check(
+        "test -f README.md && grep -q 'setup' README.md")
+    assert not c.is_vacuous_check("grep -q alpha a.txt && grep -q beta b.txt")
+    # tree-walking and non-file operands stay vacuous (fail closed)
+    assert c.is_vacuous_check("grep -rq 'x' .")
+    assert c.is_vacuous_check("grep -q X docs/")
+    assert c.is_vacuous_check("grep -q X .")
+    assert c.is_vacuous_check("grep -q X *.md")
+    assert c.is_vacuous_check("grep -q X README.md && grep -rq Y .")
+    assert c.is_vacuous_check("grep -q --include=*.py X")
+    # a failure swallow makes even a scoped grep vacuous
+    assert c.is_vacuous_check("grep -q X README.md || true")
+    assert c.is_vacuous_check("grep -q X README.md || echo ok")
+
+
 def test_plan_rejects_vacuous_verification():
     """clams#272: a check that can exit zero with the feature absent made
-    Clams close issues as implemented while the served UI had no button."""
+    Clams close issues as implemented while the served UI had no button.
+    #325: the error is a VacuousCheckError so the planner loop can tell a
+    repairable planner mistake from a structurally invalid plan."""
+    assert issubclass(c.VacuousCheckError, c.PlanValidationError)
     for bad in ["grep -rq 'analysis-button' .",
                 "if command -v go >/dev/null 2>&1; then go test ./...; fi",
                 "command -v node && npm test"]:
         p = _plan(1)
         p.tasks[0].run = [bad]
-        with pytest.raises(c.PlanValidationError, match="without proving"):
+        with pytest.raises(c.VacuousCheckError, match="without proving"):
             c.validate_plan(p)
+
+
+def test_plan_accepts_scoped_grep_verification():
+    """#325: the check that blocked workflow 9149ce0d (issue #319) is a
+    file-scoped content check and must validate."""
+    p = _plan(1)
+    p.tasks[0].run = ["grep -qiE '^#+[[:space:]].*telegram' README.md"]
+    c.validate_plan(p)  # must not raise
 
 
 def test_plan_accepts_real_and_negated_checks():

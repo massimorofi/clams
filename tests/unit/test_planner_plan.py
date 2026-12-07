@@ -93,20 +93,75 @@ def test_plan_blocked_after_two_bad(db):
 def test_plan_blocked_records_failure_reason(db):
     """A workflow parked in 'blocked' carries the validation error as its
     structured failure reason (claudio#278/#283/#284): the UI detail page
-    must be able to explain the empty task list instead of showing nothing."""
+    must be able to explain the empty task list instead of showing nothing.
+    Uses a structural defect (duplicate titles) — a vacuous check no longer
+    blocks on the spot (#325)."""
     wf = _wf(db)
     s = Settings(_env_file=None)
-    bad = json.dumps({"tasks": [{
-        "title": "add guidance", "objective": "document it",
-        "acceptance": "text present",
-        "run": ["grep -rqF 'Prefer targeted edits' docs/"],
-        "writable": ["docs/**"], "forbidden": [], "depends_on": []}]})
+    bad = json.dumps({"tasks": [
+        {"title": "dup", "objective": "o", "acceptance": "a",
+         "run": ["pytest -q"], "writable": ["docs/**"], "forbidden": [],
+         "depends_on": []},
+        {"title": "dup", "objective": "o2", "acceptance": "a",
+         "run": ["pytest -q"], "writable": ["docs/**"], "forbidden": [],
+         "depends_on": []}]})
     assert plan_workflow(db, ScriptedP([bad, bad]), s, wf, "o/r") == "blocked"
     row = repo_workflows.get_workflow(db, wf)
     reason = json.loads(row["failure_reason_json"])
     assert reason["code"] == "plan_validation_failed"
     assert reason["issue_ref"] == "#1"
-    assert "grep" in reason["detail"]
+    assert "unique" in reason["detail"]
+
+
+# ------------------------------------- vacuous checks: repair, don't block (#325)
+
+VACUOUS = json.dumps({"tasks": [{
+    "title": "add guidance", "objective": "document it",
+    "acceptance": "text present",
+    "run": ["grep -rqF 'Prefer targeted edits' docs/"],
+    "writable": ["docs/**"], "forbidden": [], "depends_on": []}]})
+
+
+def test_plan_vacuous_check_repaired_not_blocked(db):
+    """A vacuous check is the planner's mistake: the repair prompt gets it
+    fixed and the workflow runs — it must not block (#325)."""
+    wf = _wf(db)
+    s = Settings(_env_file=None)
+    p = ScriptedP([VACUOUS, VACUOUS, GOOD])
+    assert plan_workflow(db, p, s, wf, "o/r") == "running"
+    assert len(p.prompts) == 3  # initial + two vacuous repairs
+    assert "without proving" in p.prompts[1]
+
+
+def test_plan_vacuous_check_defers_instead_of_blocking(db):
+    """A planner that cannot fix the vacuous check keeps the workflow
+    retryable in 'planning' (replan-bounded), never parked in 'blocked'
+    on the spot (#325)."""
+    wf = _wf(db)
+    s = Settings(_env_file=None)
+    p = ScriptedP([VACUOUS, VACUOUS, VACUOUS])
+    assert plan_workflow(db, p, s, wf, "o/r") == "planning"
+    row = repo_workflows.get_workflow(db, wf)
+    assert row["status"] == "planning"
+    assert row["replans"] == 1            # bounded by the replan budget
+    assert row["plan_json"] is None       # still no plan, but retryable
+    assert repo_alerts.open_count(db) == 1
+
+
+def test_plan_vacuous_blocks_only_when_replan_budget_spent(db):
+    """The deferral is bounded: a planner that keeps proposing vacuous
+    checks across the whole replan budget still escalates to 'blocked'
+    instead of hot-looping forever (#325)."""
+    wf = _wf(db)
+    s = Settings(_env_file=None, max_replans=1)
+    assert plan_workflow(db, ScriptedP([VACUOUS] * 3), s,
+                         wf, "o/r") == "planning"
+    assert plan_workflow(db, ScriptedP([VACUOUS] * 3), s,
+                         wf, "o/r") == "blocked"
+    row = repo_workflows.get_workflow(db, wf)
+    reason = json.loads(row["failure_reason_json"])
+    assert reason["code"] == "plan_validation_failed"
+    assert "vacuous" in reason["detail"] or "grep" in reason["detail"]
 
 
 def test_plan_success_clears_stale_block_reason(db):

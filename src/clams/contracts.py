@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional, Union
@@ -343,19 +344,92 @@ class PlanValidationError(Exception):
     pass
 
 
+class VacuousCheckError(PlanValidationError):
+    """A run command is vacuous — a weak verification the planner wrote, not
+    a structurally invalid plan. Subclass of ``PlanValidationError`` so
+    generic handlers keep catching it, while the planner loop can tell the
+    two apart and repair the plan instead of blocking the workflow (#325)."""
+    pass
+
+
 #: A verification command that can exit zero without proving the feature
-#: works: a tree-wide string search (``grep``), a tool-existence guard
-#: (``command -v``), or an ``if ...; then ...; fi`` wrapper whose status is
-#: zero even when the check never ran. These are the checks that let
-#: clams#272 report "implemented" while the served UI had no Analysis
-#: button — the greps matched the agent's own new files, and the go-build
-#: guard skipped entirely because the container has no Go toolchain.
-#: Deliberately anchored on command position, so legitimate patterns do not
-#: match: ``! grep`` (asserting a regression marker is absent — the
-#: deterministic resolution plan relies on it), ``git log --grep=``, a
-#: negation prefix, or a compound that ends in real work
-#: (``go build ./... && go test ./...``).
-_VACUOUS_LEAD_RE = re.compile(r"(?:^|[;&(]\s*)(?:grep\b|command\s+-v\b|if\s)")
+#: works: a tree-wide string search (``grep -r``, a grep over a directory or
+#: glob), a tool-existence guard (``command -v``), or an ``if ...; then ...;
+#: fi`` wrapper whose status is zero even when the check never ran. These
+#: are the checks that let clams#272 report "implemented" while the served
+#: UI had no Analysis button — the greps matched the agent's own new files,
+#: and the go-build guard skipped entirely because the container has no Go
+#: toolchain. Deliberately anchored on command position, so legitimate
+#: patterns do not match: ``! grep`` (asserting a regression marker is
+#: absent — the deterministic resolution plan relies on it), ``git log
+#: --grep=``, a negation prefix, or a compound that ends in real work
+#: (``go build ./... && go test ./...``). A grep scoped to explicit plain
+#: file paths is honest verification — it fails when the file or its
+#: content is missing — and is accepted (#325); see
+#: :func:`_grep_segment_is_scoped`.
+_VACUOUS_LEAD_RE = re.compile(
+    r"(?:^|[;&(]\s*)(grep\b|command\s+-v\b|if\s)")
+
+#: ``cmd || true`` / ``|| :`` / ``|| echo`` / ``|| exit 0`` swallow the
+#: check's failure, so the compound exits zero whatever the check finds.
+#: Matters now that a scoped grep can otherwise pass validation.
+_FAILURE_SWALLOW_RE = re.compile(r"\|\|\s*(?:true|:|echo\b|exit\s+0)\b")
+
+#: long options that make a grep walk the tree or inject the pattern from
+#: elsewhere — the positional operands can no longer be trusted as file
+#: paths, so the check stays vacuous (fail-closed).
+_GREP_UNSAFE_LONG = {"--recursive", "--include", "--exclude", "--exclude-dir",
+                     "--exclude-from", "--include-from", "--regexp",
+                     "--file"}
+
+
+def _cmd_segment(c: str, start: int) -> str:
+    """The command segment of ``c`` starting at ``start``, up to the next
+    shell separator (``;``, ``&``, ``|``, newline)."""
+    end = len(c)
+    for i in range(start, len(c)):
+        if c[i] in ";&|\n":
+            end = i
+            break
+    return c[start:end]
+
+
+def _grep_segment_is_scoped(seg: str) -> bool:
+    """True when a grep invocation reads explicit plain file paths.
+
+    A grep on named files exits non-zero when the file or its content is
+    missing, so it can serve as honest verification and as a file-existence
+    precondition (#325). Everything that could still pass vacuously fails
+    closed: recursive/tree-walking flags, ``-e``/``-f`` pattern injection
+    (operands stop being plain file lists), stdin (no file operand), and
+    directory/glob/``.`` operands.
+    """
+    try:
+        toks = shlex.split(seg)
+    except ValueError:
+        return False
+    positional: list[str] = []
+    end_of_opts = False
+    for t in toks[1:]:
+        if end_of_opts:
+            positional.append(t)
+        elif t == "--":
+            end_of_opts = True
+        elif t.startswith("--"):
+            if t.split("=", 1)[0] in _GREP_UNSAFE_LONG:
+                return False
+        elif t.startswith("-") and len(t) > 1:
+            # r/R: recursive; e: pattern arg; f: patterns from file.
+            # (Upper-case -F is fixed-strings, a legitimate flag.)
+            if any(ch in "rRef" for ch in t[1:]):
+                return False
+        else:
+            positional.append(t)
+    if len(positional) < 2:
+        return False  # pattern only: reads stdin
+    return all(f and f not in (".", "..") and not f.endswith("/")
+               and not any(ch in f for ch in "*?[")
+               for f in positional[1:])
 
 #: A ``grep`` in pipe position is judged by polarity instead of being banned
 #: outright (claudio#283): ``go test ... | grep -q -- '--- PASS: TestX'``
@@ -375,7 +449,12 @@ _SUCCESS_MARKER_RE = re.compile(
 def is_vacuous_check(cmd: str) -> bool:
     """True when ``cmd`` can pass without demonstrating the feature works."""
     c = cmd or ""
-    if _VACUOUS_LEAD_RE.search(c):
+    if _FAILURE_SWALLOW_RE.search(c):
+        return True
+    for m in _VACUOUS_LEAD_RE.finditer(c):
+        if m.group(1).startswith("grep") and _grep_segment_is_scoped(
+                _cmd_segment(c, m.start(1))):
+            continue  # grep on explicit plain files: can fail, honest
         return True
     for m in _VACUOUS_PIPE_RE.finditer(c):
         if _PIPED_GREP_RE.match(m.group(0)) and _SUCCESS_MARKER_RE.search(
@@ -392,6 +471,8 @@ def validate_plan(plan: Plan, max_tasks: int = 7) -> None:
     (implicit by list order, 1-based), depends_on acyclic and referencing
     earlier tasks only, every task has >=1 run command and writable globs,
     and no run command is a vacuous check (see ``is_vacuous_check``).
+    Vacuous checks raise :class:`VacuousCheckError` — a planner mistake to
+    repair, not a reason to block the workflow (#325).
     """
     if not (1 <= len(plan.tasks) <= max_tasks):
         raise PlanValidationError(
@@ -412,7 +493,7 @@ def validate_plan(plan: Plan, max_tasks: int = 7) -> None:
             raise PlanValidationError(f"task {i} needs >=1 non-empty run command")
         for r in t.run:
             if is_vacuous_check(r):
-                raise PlanValidationError(
+                raise VacuousCheckError(
                     f"task {i} ({t.title!r}) has a verification command that "
                     f"can pass without proving the feature works: {r!r}. A "
                     "tree-wide grep, a `command -v` guard, or an "

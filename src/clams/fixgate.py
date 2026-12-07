@@ -65,6 +65,9 @@ CODE_UNSPECIFIED_FAILURE = "failure_unspecified"
 #: Recorded when the planner could not produce a valid plan and the workflow
 #: was parked in 'blocked' — the reason is stored in ``detail`` so the UI can
 #: show why a zero-task workflow is stuck instead of rendering it as empty.
+#: Vacuous-check failures no longer land here on the spot: the planner gets a
+#: repair budget and a replan-bounded deferral first (#325); this code remains
+#: for structurally invalid plans and last-resort budget exhaustion.
 CODE_PLAN_VALIDATION_FAILED = "plan_validation_failed"
 #: Recorded when the automated replan budget ran out (review_workflow's
 #: exhausted branch) — without it the UI shows a bare 'blocked' chip and the

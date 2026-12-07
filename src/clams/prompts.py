@@ -78,17 +78,19 @@ For each task:
   `|| true`. Prefer focused checks for the task; avoid relying on unrelated
   full-suite failures.
 - Verification must be able to fail. A command that only checks whether some
-  text exists somewhere in the tree (`grep`), whether a tool is installed
-  (`command -v`), or that wraps the check in `if ...; then ...; fi` can exit
-  zero even when the feature is absent or the toolchain is missing; Clams
-  rejects such plans. Run the project's real tests or build instead. The
-  acceptance criterion must describe what an operator can observe working,
-  not which strings a file happens to contain.
-- When the deliverable is text — a doc, a guidance line, a prompt — do not
-  verify it with a bare `grep` for the added sentence (Clams rejects that).
-  Assert the content in a runnable check instead, e.g.
+  text exists somewhere in the tree (`grep -r`, a grep over a directory or
+  glob), whether a tool is installed (`command -v`), or that wraps the check
+  in `if ...; then ...; fi` can exit zero even when the feature is absent or
+  the toolchain is missing; Clams rejects such plans. Run the project's real
+  tests or build instead. The acceptance criterion must describe what an
+  operator can observe working, not which strings a file happens to contain.
+- When the deliverable is text — a doc, a guidance line, a prompt — prefer
+  asserting the exact content in a runnable check, e.g.
   `python -c "assert 'exact sentence' in pathlib.Path('docs/guide.md').read_text()"`
-  or a pytest that reads the file and fails when the text is missing.
+  or a pytest that reads the file and fails when the text is missing. A
+  `grep` scoped to the exact file (never the tree) is accepted as a content
+  or file-existence check, but keep the pattern specific enough that the
+  check fails when the deliverable is missing.
 - When the goal names a user-facing surface (a page, button, or endpoint),
   make the writable globs cover the source of the artifact that is actually
   served — for a built SPA that is its frontend source directory, not a

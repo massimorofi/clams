@@ -21,6 +21,12 @@ from . import reconcile
 
 log = logging.getLogger("clams.plan")
 
+#: Extra repair attempts granted when the plan fails validation only because
+#: a run command is vacuous. A vacuous check is the planner's own mistake —
+#: it gets a targeted repair budget instead of blocking the workflow, and
+#: after that the deferral path (replan-bounded) (#325).
+VACUOUS_REPAIR_BUDGET = 2
+
 # The prompt templates are operator-editable (UI Configuration tab ->
 # Prompts); the built-in defaults and the render/override machinery live in
 # clams.prompts.
@@ -240,9 +246,12 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
                   repo: str, base_ref: str = "main") -> str:
     """Plan one workflow. Returns new workflow status.
 
-    Invalid plan -> one repair retry -> else blocked + alert. A workflow
-    whose stored plan carries the deterministic marker is replanned without
-    any LLM call (_deterministic_replan).
+    Invalid plan -> one repair retry -> else blocked + alert — except a
+    vacuous-check failure, which is the planner's mistake to repair: it gets
+    ``VACUOUS_REPAIR_BUDGET`` targeted repairs and, if that runs out, a
+    replan-bounded deferral in 'planning', never an on-the-spot block (#325).
+    A workflow whose stored plan carries the deterministic marker is
+    replanned without any LLM call (_deterministic_replan).
     """
     wf = repo_workflows.get_workflow(conn, workflow_id)
     if wf is None:
@@ -269,7 +278,11 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
     errors: list[str] = []
     plan: Optional[Plan] = None
     transient = False
-    for attempt in range(2):  # initial + one repair retry
+    vacuous = False
+    vacuous_repairs = 0
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             # no timeout: planning is agentic work too; the stall
             # probe alerts if it wedges
@@ -279,12 +292,28 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
             plan = Plan.model_validate(raw)
             validate_plan(plan, max_tasks=max_tasks)
             break
+        except contracts.VacuousCheckError as exc:
+            # A vacuous check is a weak verification command the planner
+            # wrote, not an unplanable goal: it gets a dedicated repair
+            # budget instead of consuming the single structural retry, and
+            # must never block the workflow on the spot (#325).
+            transient = False
+            vacuous = True
+            errors.append(str(exc)[:300])
+            plan = None
+            if vacuous_repairs >= VACUOUS_REPAIR_BUDGET:
+                break
+            vacuous_repairs += 1
+            prompt = base_prompt + prompts.render(conn, "plan_repair",
+                                                  error=errors[-1])
         except Exception as exc:  # noqa: BLE001 - any LLM failure -> repair retry
             # an unreachable/timed-out endpoint is an infra fault, not a bad
             # goal; it must not be treated the same as an invalid plan
             transient = isinstance(exc, ClaudioUnavailable)
             errors.append(str(exc)[:300])
             plan = None
+            if attempt >= 2:  # initial + one repair retry
+                break
             # keep the full original prompt (goal + schema) — a bare error
             # message gives the model nothing to repair against
             prompt = base_prompt + prompts.render(conn, "plan_repair",
@@ -296,18 +325,23 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
         # wedge forever without ever having had a plan. Transient faults stay
         # retryable, bounded by the replan budget so a sustained outage still
         # escalates instead of hot-looping every cycle. (claudio#136 shape.)
-        if transient and wf["replans"] < settings.max_replans:
+        # A planner that keeps proposing vacuous checks is deferred the same
+        # way: the planner owns the mistake and gets another cycle; only a
+        # spent replan budget ends in 'blocked' (#325).
+        if (transient or vacuous) and wf["replans"] < settings.max_replans:
             with immediate(conn):
                 n = repo_workflows.bump_replans(conn, workflow_id)
                 repo_workflows.set_status(conn, workflow_id, "planning")
+                why = ("claudio planner unreachable" if transient else
+                       "planner kept proposing a vacuous check")
                 repo_alerts.raise_alert(
                     conn, "plan", "warn",
-                    f"workflow {workflow_id}: planning deferred, claudio "
-                    f"planner unreachable (retry {n}/{settings.max_replans}): "
+                    f"workflow {workflow_id}: planning deferred, {why} "
+                    f"(retry {n}/{settings.max_replans}): "
                     f"{errors[-1] if errors else 'unknown'}")
                 repo_events.append_event(
                     conn, "workflow", workflow_id, "warn",
-                    f"planning deferred: endpoint unreachable "
+                    f"planning deferred: {why} "
                     f"(retry {n}/{settings.max_replans})")
             return "planning"
         with immediate(conn):
