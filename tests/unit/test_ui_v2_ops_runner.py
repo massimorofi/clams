@@ -223,6 +223,24 @@ def test_run_operation_returns_exactly_the_documented_keys(fake_bin):
     assert result["error"] is None
 
 
+def test_timeout_kills_the_whole_process_tree(fake_bin):
+    # regression (#268): clamsctl is a shell script whose docker-compose
+    # child (e.g. `logs -f`) inherits the stdout pipe. A timeout that killed
+    # only the script left the child streaming, the drain thread blocked on
+    # EOF, and the request hanging forever instead of returning at its budget
+    _write_fake(fake_bin, "clamsctl", """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+print("partial output", flush=True)
+time.sleep(30)
+""")
+    t0 = time.time()
+    result = ops_runner.run_operation("status", timeout=1.0)
+    assert time.time() - t0 < 10, "run_operation hung past its timeout"
+    assert result["error"] == "timed out after 1s"
+    assert "partial output" in result["output"]
+
+
 def test_run_operation_caps_output_at_the_documented_byte_limit(fake_bin):
     filler = ops_runner.MAX_OUTPUT_BYTES + 4096
     _write_fake(fake_bin, "clamsctl",

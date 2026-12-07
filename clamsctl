@@ -65,7 +65,11 @@ for icon, col, name, label, a in out:
     print(f" {col}{icon}{Z} Container {name:<{w}}  {col}{label}{Z}  {a}")
 ' "$ps_json"
            "${DC[@]}" exec -T planner clams status || true ;;
-  logs)    need; "${DC[@]}" logs -f --tail=200 ${2:-} ;;
+  logs)    need
+           # follow only on an interactive terminal: the UI ops runner pipes
+           # output, where -f would stream until the caller's timeout kill
+           if [[ -t 1 ]]; then "${DC[@]}" logs -f --tail=200 ${2:-}
+           else "${DC[@]}" logs --tail=200 ${2:-}; fi ;;
   migrate) need; "${DC[@]}" run --rm planner clams migrate ;;
   backup)  need; mkdir -p backups
            "${DC[@]}" exec -T planner sqlite3 /data/clams.db ".backup /data/backup.db"

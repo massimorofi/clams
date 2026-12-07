@@ -25,8 +25,11 @@ Security contract
    ``password`` / ``api_key`` style pairs, ``Bearer`` values and well-known
    provider key prefixes.
 6. **Destructive and container-escape operations are absent by construction**:
-   no ``down``, no ``nuke``, no ``exec``, no docker socket access, and no way to
-   name an executable or a script from the request.
+   no ``down``, no ``nuke``, no arbitrary ``exec``, and no way to name an
+   executable or a script from the request. The api container mounts the
+   docker socket so the fixed read-only compose commands can run (#268);
+   the request text never reaches the socket directly — only the hard-coded
+   argv lists below do.
 
 The approved operations
 -----------------------
@@ -57,7 +60,9 @@ running" while the UI showed the planner/executor containers healthy.
 """
 from __future__ import annotations
 
+import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -430,6 +435,23 @@ def _drain(stream, cap: int, sink: dict) -> None:
     sink["total"] = total
 
 
+def _kill_tree(proc) -> None:
+    """SIGKILL the child's whole process group (falls back to the child).
+
+    The child is started with ``start_new_session=True`` so it leads its own
+    group; the group kill also reaps grandchildren (e.g. the ``docker compose
+    logs -f`` spawned by ``clamsctl``) that inherit the stdout pipe and would
+    otherwise keep the drain thread blocked on EOF past the timeout (#268).
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:  # pragma: no cover - already gone
+            pass
+
+
 def run_operation(op_id, target=None, *, timeout: float = DEFAULT_TIMEOUT_SECONDS,
                   cwd: Optional[str] = None,
                   max_output_bytes: int = MAX_OUTPUT_BYTES) -> dict:
@@ -486,6 +508,12 @@ def run_operation(op_id, target=None, *, timeout: float = DEFAULT_TIMEOUT_SECOND
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             cwd=cwd or None,
+            # own process group, so a timeout kill reaches the whole tree:
+            # clamsctl is a shell script whose docker-compose child (e.g.
+            # `logs -f`) inherits the stdout pipe — killing only the script
+            # left the child streaming, the drain thread blocked on EOF, and
+            # the request hanging past its timeout (#268)
+            start_new_session=True,
         )
     except FileNotFoundError:
         result["error"] = f"program not found: {op.argv[0]}"
@@ -501,7 +529,7 @@ def run_operation(op_id, target=None, *, timeout: float = DEFAULT_TIMEOUT_SECOND
     try:
         reader.join(budget)
         if reader.is_alive():
-            proc.kill()
+            _kill_tree(proc)
             reader.join(2)
             result["error"] = f"timed out after {budget:g}s"
             sink = sink or {}
@@ -511,7 +539,7 @@ def run_operation(op_id, target=None, *, timeout: float = DEFAULT_TIMEOUT_SECOND
                 result["error"] = "failed reading process output"
     finally:
         if proc.poll() is None:  # pragma: no cover - defensive
-            proc.kill()
+            _kill_tree(proc)
             proc.wait(timeout=5)
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:

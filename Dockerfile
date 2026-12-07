@@ -13,6 +13,13 @@ RUN npm run build
 # the binaries run unmodified.
 FROM node:22-bookworm AS nodebin
 
+# docker CLI for the UI ops runner (#268): the CLI Runner screen runs
+# `clamsctl status|monitor|logs` inside the api container, which talks to the
+# daemon through the mounted socket (see the api service in
+# docker-compose.yml). The compose *plugin* binary is fetched in the main
+# stage below, pinned to the release this stack is developed against.
+FROM docker:29-cli AS dockercli
+
 # Go toolchain for the evidence gate, same invariant as node above: claudio
 # is a Go repo, and #283's first plan had to drop `go build ./...` checks
 # after the gate answered 127 — Go changes were then merged without ever
@@ -24,6 +31,13 @@ FROM python:3.12-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git curl sqlite3 \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
+RUN mkdir -p /usr/local/lib/docker/cli-plugins \
+    && case "$(dpkg --print-architecture)" in \
+         arm64) a=aarch64 ;; *) a=x86_64 ;; esac \
+    && curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
+         "https://github.com/docker/compose/releases/download/v5.8.0/docker-compose-linux-$a" \
+    && chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
@@ -50,7 +64,14 @@ RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 COPY --from=gobin /usr/local/go /usr/local/go
 RUN ln -sf /usr/local/go/bin/go /usr/local/bin/go \
     && ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
-COPY clamsctl /usr/local/bin/clamsctl
-RUN chmod +x /usr/local/bin/clamsctl
+# clamsctl resolves its compose file (and the .env compose needs) next to the
+# script, so the ops runner's working set lives in /opt/clams-ops: the script
+# and a fallback copy of the compose file ship in the image; the api service
+# bind-mounts the live host compose file and .env over them so the in-image
+# view never drifts from the running stack.
+RUN mkdir -p /opt/clams-ops
+COPY clamsctl docker-compose.yml /opt/clams-ops/
+RUN chmod +x /opt/clams-ops/clamsctl \
+    && ln -s /opt/clams-ops/clamsctl /usr/local/bin/clamsctl
 ENTRYPOINT ["clams"]
 CMD ["--help"]

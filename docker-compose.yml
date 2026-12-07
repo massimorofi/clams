@@ -165,7 +165,16 @@ services:
     <<: *clams
     command: ["api"]
     # rw on clams-db is required: the API's only write is INSERT into commands
-    volumes: [clams-db:/data, claudio-sessions:/sessions:ro]
+    volumes:
+      - clams-db:/data
+      - claudio-sessions:/sessions:ro
+      # CLI Runner (#268): clamsctl status/monitor/logs runs inside this
+      # container against the daemon socket. clamsctl reads the compose file
+      # and .env next to the script (/opt/clams-ops); both are bind-mounted
+      # read-only so the in-container view matches the running stack.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./.env:/opt/clams-ops/.env:ro
+      - ./docker-compose.yml:/opt/clams-ops/docker-compose.yml:ro
     ports: ["0.0.0.0:1075:8200"]
     depends_on:
       planner: {condition: service_healthy}
