@@ -32,6 +32,16 @@ case "${1:-}" in
   stop)    need; "${DC[@]}" stop ;;
   restart) need; "${DC[@]}" restart ${2:-} ;;
   rebuild) need; "${DC[@]}" pull --ignore-buildable || true
+           # Derived local images: compose never builds them (no build:,
+           # pull_policy never), so an image prune that drops them breaks
+           # `up` with "No such image". Recreate them from their Dockerfiles
+           # when missing.
+           EXEC_IMG="$(grep -m1 '^CLAUDIO_EXECUTOR_IMAGE=' .env 2>/dev/null | cut -d= -f2-)"
+           EXEC_IMG="${EXEC_IMG:-claudio/agent-exec:latest}"
+           docker image inspect "$EXEC_IMG" >/dev/null 2>&1 \
+             || docker build -t "$EXEC_IMG" docker/claudio-exec/
+           docker image inspect claudio/gortex:latest >/dev/null 2>&1 \
+             || docker build -f docker/gortex/Dockerfile -t claudio/gortex:latest .
            "${DC[@]}" build --pull
            "${DC[@]}" up -d --wait --force-recreate ;;
   status)  need

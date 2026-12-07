@@ -42,7 +42,7 @@ Streams: `clams:tasks` (planner → executors, group `executors`),
 | `planner` | clams:local (built) | `clams healthcheck planner` (heartbeat < 60 s) | redis + claudio-planner healthy |
 | `executor-runner` | clams:local | `clams healthcheck executor` (redis ping + claudio-E health) | redis + claudio-executor healthy |
 | `api` | clams:local | — (compose `depends_on` planner healthy) | planner healthy |
-| `gortex` | `claudio/gortex:latest` | `curl :7411/mcp` | — |
+| `gortex` | `claudio/gortex:latest` (built from `docker/gortex/Dockerfile`) | `curl :7411/mcp` | — |
 
 Volumes and bind mounts are listed in
 [System architecture §5](system_architecture.md#5-storage-mounts-and-durable-state).
