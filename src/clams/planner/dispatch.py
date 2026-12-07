@@ -20,7 +20,8 @@ import sqlite3
 from .. import contracts
 from ..db import (repo_attempts, repo_events, repo_outbox, repo_skills,
                   repo_tasks, repo_workflows)
-from ..db.conn import immediate
+from ..db.conn import immediate, utcnow_s
+from . import premise
 
 log = logging.getLogger("clams.dispatch")
 
@@ -182,6 +183,34 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
         task_id = row["task_id"]
         if row["workflow_id"] in inflight:
             continue
+        # Pre-dispatch premise gate (#311): resolve the task's file, symbol
+        # and consumer references against the workflow's workspace BEFORE the
+        # claim, so a task built on a false premise never reaches an
+        # executor. Fixable references are corrected into the stored brief;
+        # unresolvable ones block the task with the reason recorded on it.
+        wf = repo_workflows.get_workflow(conn, row["workflow_id"])
+        verdict = premise.check_brief(json.loads(row["brief_json"]),
+                                      _wf_get(wf, "workspace_path"))
+        if verdict.status == premise.DROPPED:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "blocked",
+                                      error_log=verdict.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"premise check dropped task before dispatch: "
+                    f"{verdict.reason}")
+            continue
+        if verdict.status == premise.REFRAMED:
+            with immediate(conn):
+                conn.execute(
+                    "UPDATE tasks SET brief_json=?, objective=?, "
+                    "acceptance=?, updated_at=? WHERE task_id=?",
+                    (json.dumps(verdict.brief), verdict.brief["objective"],
+                     verdict.brief["acceptance"], utcnow_s(), task_id))
+                repo_events.append_event(
+                    conn, "task", task_id, "info",
+                    "premise check reframed: "
+                    + "; ".join(f"'{o}' -> '{n}'" for o, n in verdict.fixes))
         with immediate(conn):
             claimed = repo_tasks.claim_for_dispatch(conn, task_id,
                                                     settings.lease_dispatch_s)
