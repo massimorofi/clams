@@ -72,6 +72,11 @@ class TelethonTransport(TelegramTransport):
         self._cursor: dict[int, int] = {}
         self._seeded = False
         self._min_date: float = 0.0
+        # chat_id -> ids this transport itself sent (bounded); used to skip
+        # our own replies when polling — in the self-chat (Saved Messages)
+        # they share the sender with the operator's commands, so identity by
+        # sender is impossible; only exact sent-message ids are ours.
+        self._sent_ids: dict[int, set[int]] = {}
 
     # ------------------------------------------------------------------ plumbing
     def _submit(self, coro, ctx: str = "call"):
@@ -101,6 +106,7 @@ class TelethonTransport(TelegramTransport):
         thread.start()
         self._client, self._loop, self._thread = client, loop, thread
         self._cursor.clear()
+        self._sent_ids.clear()
         self._seeded = False
         try:
             self._submit(client.connect(), "connect")
@@ -143,6 +149,8 @@ class TelethonTransport(TelegramTransport):
                 continue
             chat_id = int(chat_id)
             msg_id = int(getattr(msg, "id", 0) or 0)
+            if msg_id in self._sent_ids.get(chat_id, ()):
+                continue  # our own reply — never inbound (echo-loop guard)
             top = max(self._cursor.get(chat_id, 0),
                       batch_top.get(chat_id, 0))
             batch_top[chat_id] = max(top, msg_id)
@@ -172,7 +180,15 @@ class TelethonTransport(TelegramTransport):
     # ---------------------------------------------------------------- outbound
     def send_message(self, chat_id: int, text: str) -> None:
         self._require_connected()
-        self._submit(self._client.send_message(chat_id, text), "send")
+        sent = self._submit(self._client.send_message(chat_id, text), "send")
+        # Remember what we sent so the poll loop can tell our replies apart
+        # from the operator's commands in the self-chat (same sender).
+        msg_id = int(getattr(sent, "id", 0) or 0)
+        if msg_id:
+            ours = self._sent_ids.setdefault(int(chat_id), set())
+            if len(ours) >= 500:  # bounded; oldest eviction is good enough
+                ours.clear()
+            ours.add(msg_id)
 
     def _require_connected(self) -> None:
         if self._client is None or self._loop is None:

@@ -6,6 +6,7 @@ these tests exercise connect/auth/seed/cursor/error-mapping offline.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,6 +59,8 @@ class StubClient:
         if "send" in self.fail:
             raise self.fail["send"]
         self.sent.append((chat_id, text))
+        # Telethon returns the sent Message; the transport records its id
+        return SimpleNamespace(id=5000 + len(self.sent))
 
     async def disconnect(self):
         self.disconnected = True
@@ -116,6 +119,26 @@ class TestFetchUpdates:
         fresh = t.fetch_updates(limit=50)
         assert [m.text for m in fresh] == ["first", "second"]  # oldest first
         assert all(m.chat_id == 100 for m in fresh)
+        t.disconnect()
+
+    def test_own_replies_never_inbound_but_operator_commands_are(self):
+        # regression (#346): in the self-chat (Saved Messages) the operator's
+        # commands and the gateway's replies share one sender, so identity by
+        # sender is impossible — only the ids we sent are ours to skip
+        now = datetime.now(timezone.utc)
+        client = StubClient()
+        t = make_transport(client)
+        t.connect()
+        t.fetch_updates(limit=50)  # seed
+        t.send_message(100, "I only take slash commands. See /help.")
+        sent_id = 5001  # StubClient assigns 5000 + count
+        client.batches.append([
+            StubMsg(sent_id + 1, 100, "/status", date=now, sender_id=780173496),
+            StubMsg(sent_id, 100, "I only take slash commands. See /help.",
+                    date=now, sender_id=780173496),
+        ])
+        fresh = t.fetch_updates(limit=50)
+        assert [m.text for m in fresh] == ["/status"]
         t.disconnect()
 
     def test_messages_older_than_seed_are_dropped(self):

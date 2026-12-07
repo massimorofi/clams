@@ -190,6 +190,17 @@ services:
     depends_on:
       redis: {condition: service_healthy}
 
+  # Telegram inbound consumer (issue #346): answers slash commands by
+  # queueing Clams commands — same sanctioned write path as the API, hence
+  # the same rw clams-db mount rationale.
+  telegram-consumer:
+    <<: *clams
+    profiles: ["telegram"]
+    command: ["telegram-consumer"]
+    volumes: [clams-db:/data]
+    depends_on:
+      redis: {condition: service_healthy}
+
   # Gortex code-intelligence MCP (issue #54, Option B). The service name IS
   # the DNS name the claudio-executor agent config uses
   # (http://gortex:7411/mcp) — keep them in sync. The token must match the

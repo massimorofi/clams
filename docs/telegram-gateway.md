@@ -139,6 +139,27 @@ COMPOSE_PROFILES=telegram   # in .env — starts the telegram-gateway service
 It mounts `./data/telegram` at the container WORKDIR so a repo-relative
 `CLAMS_TELEGRAM_SESSION` resolves inside the container unchanged.
 
+### Inbound consumer (`clams telegram-consumer`)
+
+The companion process (`src/clams/telegram/consumer.py`) closes the loop on
+the core side: it consumes `clams:telegram:inbound` (group `telegram-core`),
+interprets slash commands, and publishes replies to
+`clams:telegram:outbound` for the gateway to deliver back to Telegram.
+
+| Command | Effect |
+|---|---|
+| `/help` | list the commands |
+| `/status` | planner heartbeat age, scheduling flag, workflow counts |
+| `/workflows` | active workflows (id, status, goal) |
+| `/replan <workflow_id>` | queue a replan — same `INSERT INTO commands` path as the UI; planner applies it |
+| `/pause` / `/resume` | queue scheduling pause/resume |
+
+The consumer's only database write is `INSERT INTO commands` (the sanctioned
+API write path); everything else is read-only. Poison payloads are
+dead-lettered to `dlq_stream`. In the Docker stack it is the
+`telegram-consumer` service, under the same `telegram` profile, sharing the
+rw `clams-db` volume with the API.
+
 ## 6. Minimal example
 
 ```dotenv

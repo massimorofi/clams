@@ -128,7 +128,10 @@ prefix.
    `clams telegram` directly. It fails fast at boot if it is enabled but
    `CLAMS_TELEGRAM_API_ID`, `CLAMS_TELEGRAM_API_HASH` or
    `CLAMS_TELEGRAM_SESSION` is missing. Then send a message from an allowed
-   chat and watch it reach the `clams:telegram:inbound` stream.
+   chat and watch it reach the `clams:telegram:inbound` stream. The
+   companion `telegram-consumer` service (same profile) answers slash
+   commands from that stream — `/status`, `/workflows`, `/replan <id>`,
+   `/pause`, `/resume` — and replies arrive back in the chat.
 
 Minimal `.env` block:
 
