@@ -232,4 +232,6 @@ engine:
     config_dir: null
     permission_mode: acceptEdits
     binary: claude
-    allow_openai_endpoint: false
+    # the :8731 gateway serves Anthropic Messages at /v1/messages (verified
+    # live), so the endpoint is declared compatible for the claude_code engine
+    allow_openai_endpoint: true
