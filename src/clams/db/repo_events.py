@@ -30,6 +30,18 @@ def tail_events(conn: sqlite3.Connection, after_id: int,
         (after_id, limit)).fetchall()
 
 
+def list_events_for_workflow(conn: sqlite3.Connection, workflow_id: str,
+                             limit: int = 15) -> list[sqlite3.Row]:
+    """Most recent events for a workflow and its tasks, oldest first."""
+    rows = conn.execute(
+        "SELECT event_id, scope, ref, level, message, ts FROM events "
+        "WHERE ref=? OR ref IN "
+        "(SELECT task_id FROM tasks WHERE workflow_id=?) "
+        "ORDER BY event_id DESC LIMIT ?",
+        (workflow_id, workflow_id, limit)).fetchall()
+    return rows[::-1]
+
+
 def prune_events(conn: sqlite3.Connection, days: int) -> int:
     cutoff = plus_s(-days * 86400)
     cur = conn.execute("DELETE FROM events WHERE ts<?", (cutoff,))

@@ -11,8 +11,8 @@ the HTTP API; the planner applies commands from the queue. Everything else
 is read-only. Poison payloads go to the DLQ, same as the gateway's outbound
 discipline.
 
-Commands: ``/help`` ``/status`` ``/workflows`` ``/replan <id>`` ``/pause``
-``/resume``.
+Commands: ``/help`` ``/status`` ``/workflows`` ``/replan <id>``
+``/cancel <id>`` ``/logs <id>`` ``/pause`` ``/resume``.
 """
 from __future__ import annotations
 
@@ -36,11 +36,20 @@ EXIT_OK = 0
 #: statuses the planner's replan handler accepts (mirrors planner.commands)
 _REPLANNABLE = ("failed", "blocked", "review", "running")
 
+#: a workflow in one of these is finished; cancelling it is a no-op
+#: (mirrors api.app.TERMINAL_WORKFLOW_STATUSES)
+_TERMINAL = ("done", "failed", "blocked", "cancelled")
+
+#: how many timeline events /logs shows (Telegram messages cap at 4096)
+_LOG_LIMIT = 15
+
 HELP = (
     "Clams Telegram commands:\n"
     "/status — planner, scheduling and workflow counts\n"
     "/workflows — active workflows\n"
     "/replan <workflow_id> — re-plan a failed/blocked/review/running workflow\n"
+    "/cancel <workflow_id> — cancel a workflow and its unfinished tasks\n"
+    "/logs <workflow_id> — last events of a workflow's timeline\n"
     "/pause | /resume — pause or resume scheduling\n"
     "Commands are queued like UI commands and applied by the planner."
 )
@@ -48,7 +57,8 @@ HELP = (
 
 def handle_text(conn: sqlite3.Connection, text: str) -> str:
     """Interpret one inbound message; returns the reply text."""
-    from ..db import repo_commands, repo_runtime, repo_workflows
+    from ..db import (repo_commands, repo_events, repo_runtime,
+                      repo_workflows)
 
     text = (text or "").strip()
     if not text.startswith("/"):
@@ -93,6 +103,38 @@ def handle_text(conn: sqlite3.Connection, text: str) -> str:
                                            target=args)
         conn.commit()
         return f"Replan queued (command #{cid}) for {args[:8]} — the planner will pick it up."
+
+    if cmd == "/cancel":
+        if not args:
+            return "Usage: /cancel <workflow_id>"
+        wf = repo_workflows.get_workflow(conn, args)
+        if wf is None:
+            return f"Unknown workflow {args!r}"
+        if wf["status"] in _TERMINAL:
+            return (f"Workflow {args[:8]} is already {wf['status']}; "
+                    f"nothing to cancel.")
+        cid = repo_commands.insert_command(conn, "cancel", {}, "telegram",
+                                           target=args)
+        conn.commit()
+        return (f"Cancel queued (command #{cid}) for {args[:8]} "
+                f"({wf['status']}) — the planner will stop its tasks.")
+
+    if cmd == "/logs":
+        if not args:
+            return "Usage: /logs <workflow_id>"
+        wf = repo_workflows.get_workflow(conn, args)
+        if wf is None:
+            return f"Unknown workflow {args!r}"
+        rows = repo_events.list_events_for_workflow(conn, args,
+                                                    limit=_LOG_LIMIT)
+        head = f"{args[:8]} [{wf['status']}]"
+        if not rows:
+            return f"{head}: no events recorded."
+        lines = []
+        for r in rows:
+            msg = (r["message"] or "").replace("\n", " ")[:90]
+            lines.append(f"{(r['ts'] or '')[11:19]} {r['level']:5} {msg}")
+        return f"{head} — last {len(rows)} event(s):\n" + "\n".join(lines)
 
     if cmd in ("/pause", "/resume"):
         cid = repo_commands.insert_command(conn, cmd[1:], {}, "telegram")

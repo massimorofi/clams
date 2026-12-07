@@ -152,6 +152,8 @@ interprets slash commands, and publishes replies to
 | `/status` | planner heartbeat age, scheduling flag, workflow counts |
 | `/workflows` | active workflows (id, status, goal) |
 | `/replan <workflow_id>` | queue a replan — same `INSERT INTO commands` path as the UI; planner applies it |
+| `/cancel <workflow_id>` | queue a cancel of a non-terminal workflow (stops its unfinished tasks) |
+| `/logs <workflow_id>` | last 15 timeline events of the workflow and its tasks |
 | `/pause` / `/resume` | queue scheduling pause/resume |
 
 The consumer's only database write is `INSERT INTO commands` (the sanctioned

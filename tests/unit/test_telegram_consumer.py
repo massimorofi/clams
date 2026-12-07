@@ -48,7 +48,8 @@ def _wf(conn, status="blocked"):
 class TestHandleText:
     def test_help_lists_commands(self, db):
         reply = handle_text(db, "/help")
-        for cmd in ("/status", "/workflows", "/replan", "/pause", "/resume"):
+        for cmd in ("/status", "/workflows", "/replan", "/cancel", "/logs",
+                    "/pause", "/resume"):
             assert cmd in reply
 
     def test_plain_text_gets_hint(self, db):
@@ -83,6 +84,41 @@ class TestHandleText:
         wf = _wf(db, "intake")
         reply = handle_text(db, f"/replan {wf}")
         assert "replan needs" in reply
+
+    def test_cancel_queues_command(self, db):
+        wf = _wf(db, "running")
+        reply = handle_text(db, f"/cancel {wf}")
+        assert "Cancel queued" in reply
+        row = db.execute(
+            "SELECT * FROM commands WHERE status='new'").fetchone()
+        assert row["kind"] == "cancel"
+        assert row["target"] == wf
+        assert row["issued_by"] == "telegram"
+
+    def test_cancel_unknown_workflow(self, db):
+        assert "Unknown workflow" in handle_text(db, "/cancel nope")
+
+    def test_cancel_rejects_terminal_workflow(self, db):
+        wf = _wf(db, "done")
+        reply = handle_text(db, f"/cancel {wf}")
+        assert "already done" in reply
+        assert db.execute("SELECT COUNT(*) n FROM commands").fetchone()["n"] == 0
+
+    def test_logs_shows_workflow_and_task_events(self, db):
+        from clams.db import repo_events, repo_tasks
+        wf = _wf(db, "running")
+        repo_events.append_event(db, "workflow", wf, "info", "planned 2 tasks")
+        task = repo_tasks.create_task(
+            db, wf, 1, "do it", "objective", "acceptance", {})
+        repo_events.append_event(db, "task", task, "warn", "attempt 1 failed")
+        db.commit()
+        reply = handle_text(db, f"/logs {wf}")
+        assert "planned 2 tasks" in reply
+        assert "attempt 1 failed" in reply
+        assert wf[:8] in reply
+
+    def test_logs_unknown_workflow(self, db):
+        assert "Unknown workflow" in handle_text(db, "/logs nope")
 
     def test_pause_queues_command(self, db):
         reply = handle_text(db, "/pause")
