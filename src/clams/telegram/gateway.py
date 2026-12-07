@@ -38,7 +38,12 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from ..bus import Bus
-from .config import TelegramSettings
+from .config import (
+    TRANSPORT_BOTAPI,
+    TRANSPORT_TELETHON,
+    TelegramConfigError,
+    TelegramSettings,
+)
 from .transport import (
     InboundMessage,
     OutboundMessage,
@@ -51,7 +56,33 @@ from .transport import (
 log = logging.getLogger("clams.telegram")
 
 __all__ = ["GatewayState", "RoutingDecision", "TelegramGateway",
-           "chunk_message"]
+           "build_transport", "chunk_message"]
+
+
+def build_transport(settings: TelegramSettings) -> TelegramTransport:
+    """Instantiate the transport selected by ``CLAMS_TELEGRAM_TRANSPORT``.
+
+    Gateway startup uses this to pick the implementation from config:
+    ``telethon`` (the default when unset) builds the MTProto user
+    transport; ``botapi`` builds the Bot API transport under a distinct
+    bot identity. The bot token (``CLAMS_TELEGRAM_BOT_TOKEN``) and the
+    per-sender allowlist (``CLAMS_TELEGRAM_ALLOWED_USER_IDS``) travel
+    inside ``settings`` as env-read properties, so the transports read
+    them without extra arguments. Unknown values raise
+    :class:`TelegramConfigError`, the same taxonomy as the boot guard.
+    """
+    transport = settings.transport
+    if transport == TRANSPORT_BOTAPI:
+        from .botapi_transport import BotApiTransport
+        log.info("telegram transport selected: botapi (bot identity)")
+        return BotApiTransport(settings)
+    if transport == TRANSPORT_TELETHON:
+        from .telethon_transport import TelethonTransport
+        log.info("telegram transport selected: telethon (user session)")
+        return TelethonTransport(settings)
+    raise TelegramConfigError(
+        "CLAMS_TELEGRAM_TRANSPORT must be one of "
+        f"{TRANSPORT_TELETHON} or {TRANSPORT_BOTAPI}, got {transport!r}.")
 
 
 class GatewayState:

@@ -139,6 +139,11 @@ COMPOSE_PROFILES=telegram   # in .env — starts the telegram-gateway service
 It mounts `./data/telegram` at the container WORKDIR so a repo-relative
 `CLAMS_TELEGRAM_SESSION` resolves inside the container unchanged.
 
+The transport is selected from config at gateway startup: the default is
+the Telethon user session described above; a distinct bot identity over
+the HTTP Bot API is configured in
+[telegram-botapi.md](telegram-botapi.md).
+
 ### Inbound consumer (`clams telegram-consumer`)
 
 The companion process (`src/clams/telegram/consumer.py`) closes the loop on
