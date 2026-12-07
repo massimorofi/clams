@@ -119,6 +119,39 @@ def test_acceptance_criteria_generic_phrase_fails_gate():
     assert v.generic == ["the code is good"]
 
 
+def test_acceptance_criteria_gate_verifies_declared_criteria(db, tmp_path):
+    """Two specs identical except for the declared criterion: the concrete one
+    dispatches and the generic one is blocked. The verdict comes from the
+    declared criteria, not from generic pass conditions."""
+    s = Settings(_env_file=None)
+    ws = _workspace(tmp_path)
+    wf_good, tid_good = _task(db, ws, _base_brief())
+    assert dispatch_ready(db, InMemoryBus(), s) == [tid_good]
+    assert repo_tasks.get_task(db, tid_good)["status"] == "dispatched"
+    wf_bad, tid_bad = _task(db, ws,
+                            _base_brief(acceptance_criteria=["works"]))
+    assert dispatch_ready(db, InMemoryBus(), s) == []
+    bad = repo_tasks.get_task(db, tid_bad)
+    assert bad["status"] == "blocked"
+    assert "generic" in bad["error_log"]
+    assert _bus_publishes(db) == 1
+
+
+def test_acceptance_criteria_stack_alias_missing_outputs_rejected(db,
+                                                                  tmp_path):
+    """`stack` is an accepted spelling of the declared language."""
+    s = Settings(_env_file=None)
+    brief = _base_brief()
+    brief["stack"] = brief.pop("language")
+    del brief["acceptance_criteria"]
+    wf, tid = _task(db, _workspace(tmp_path), brief)
+    assert dispatch_ready(db, InMemoryBus(), s) == []
+    row = repo_tasks.get_task(db, tid)
+    assert row["status"] == "blocked"
+    assert "required outputs" in row["error_log"]
+    assert "language/stack" not in row["error_log"]
+
+
 # --- stack drift ------------------------------------------------------------
 
 def test_stack_drift_declared_mismatch_flagged(db, tmp_path):
