@@ -36,20 +36,161 @@ Entry dict keys understood by ``reconcile_plan``:
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import sqlite3
 from typing import Any, Optional
 
-from ..db import immediate, repo_events, repo_tasks, repo_workflows
+from ..db import (immediate, repo_events, repo_tasks, repo_workflows,
+                  utcnow_s)
 
 log = logging.getLogger("clams.planner.reconcile")
 
-__all__ = ["apply_replanned_plan"]
+__all__ = ["apply_replanned_plan", "carry_forward_commits",
+           "stop_stale_siblings"]
 
 #: How much of ``tasks.error_log`` is copied into the supersede event payload.
 #: Enough to see the failing command / gate output, small enough that a replan
 #: over a dozen superseded rows cannot bloat the events table.
 ERROR_LOG_EXCERPT_CHARS = 400
+
+#: Statuses whose tasks are still live: a task in one of these states whose
+#: prerequisite work was superseded must be stopped, not left waiting on a
+#: row that will never succeed (#314).
+LIVE_STATUSES = ("pending", "ready", "dispatched", "running", "waiting_input")
+
+
+def _deps_of(row: Any) -> list[int]:
+    try:
+        return [int(d) for d in json.loads(row["depends_on"] or "[]")]
+    except (TypeError, ValueError):
+        return []
+
+
+def _superseded_rows(before: dict[str, Any], stale: list[str]) -> list[Any]:
+    """Pre-flip rows this replan actually superseded.
+
+    A row already terminal ``success`` records delivered work (never
+    superseded), and an already-``cancelled`` row was superseded by an
+    earlier replan; neither starts a new carry-forward or sibling stop.
+    """
+    out = []
+    for task_id in stale:
+        row = before.get(task_id)
+        if row is not None and row["status"] not in ("success", "cancelled"):
+            out.append(row)
+    return out
+
+
+def _successor_by_seq(conn: sqlite3.Connection, workflow_id: str,
+                      created: list[str]) -> dict[int, str]:
+    """Old sequence slot -> the *newly created* task now holding it.
+
+    A replan that renames a task drops the old title (stale -> cancelled) and
+    creates the new one on the same plan slot: the created task sitting on
+    the superseded row's old ``sequence_index`` is what continues its work,
+    so it is the superseding task (#314).
+    """
+    created_set = set(created)
+    holders: dict[int, str] = {}
+    for r in repo_tasks.list_tasks(conn, workflow_id):
+        if r["task_id"] in created_set:
+            holders[r["sequence_index"]] = r["task_id"]
+    return holders
+
+
+def carry_forward_commits(conn: sqlite3.Connection, workflow_id: str,
+                          before: dict[str, Any], stale: list[str],
+                          created: list[str]) -> list[dict[str, str]]:
+    """Hand a superseded task's eligible commits to its superseding task.
+
+    *Eligible* means the predecessor actually produced a commit
+    (``commit_sha`` non-empty) and its work was not delivered as ``success``
+    (delivered work is already on the integration ref and needs no carry).
+    The commit is appended to the superseding task's stored brief as
+    ``prior_commits`` — the planner-side record that this task continues
+    work a cancelled predecessor left behind — and one task-scoped event
+    names the source. Returns one record per carried commit.
+    """
+    holders = _successor_by_seq(conn, workflow_id, created)
+    carried: list[dict[str, str]] = []
+    for row in _superseded_rows(before, stale):
+        sha = str(row["commit_sha"] or "")
+        if not sha:
+            continue
+        into = holders.get(row["sequence_index"])
+        if into is None:
+            continue
+        target = repo_tasks.get_task(conn, into)
+        if target is None:
+            continue
+        try:
+            brief = json.loads(target["brief_json"])
+        except (TypeError, ValueError):
+            brief = {}
+        if not isinstance(brief, dict):
+            brief = {}
+        prior = [str(s) for s in (brief.get("prior_commits") or [])]
+        if sha in prior:
+            continue
+        prior.append(sha)
+        brief["prior_commits"] = prior
+        conn.execute("UPDATE tasks SET brief_json=?, updated_at=? "
+                     "WHERE task_id=?",
+                     (json.dumps(brief), utcnow_s(), into))
+        repo_events.append_event(
+            conn, "task", into, "info",
+            f"carried forward commit {sha[:12]} from superseded task "
+            f"'{row['title']}'",
+            {"superseded_task_id": row["task_id"], "commit_sha": sha,
+             "reason": "supersede_carry_forward"})
+        carried.append({"superseded_task_id": row["task_id"],
+                        "into_task_id": into, "commit_sha": sha})
+    return carried
+
+
+def stop_stale_siblings(conn: sqlite3.Connection, workflow_id: str,
+                        before: dict[str, Any], stale: list[str],
+                        created: list[str]) -> list[str]:
+    """Cancel live tasks whose prerequisite work was superseded (#314).
+
+    A task waiting on a superseded predecessor can never run: its dep slot
+    holds a cancelled row (or the slot was refilled by unrelated work), so
+    leaving it live strands the workflow. Such siblings are cancelled —
+    cascading down the ladder — each with an event naming the superseded
+    dependency. A superseded row that has a positional successor (a created
+    task took its slot, see :func:`carry_forward_commits`) does NOT stop its
+    dependents: the successor continues the work in the same slot and they
+    keep waiting on it. Independent tasks (no dependency on superseded
+    work) are untouched.
+    """
+    holders = _successor_by_seq(conn, workflow_id, created)
+    queue = [row for row in _superseded_rows(before, stale)
+             if holders.get(row["sequence_index"]) is None]
+    seen = {row["task_id"] for row in queue}
+    stopped: list[str] = []
+    while queue:
+        row = queue.pop(0)
+        for other in before.values():
+            if (other["task_id"] == row["task_id"]
+                    or other["task_id"] in seen
+                    or other["status"] not in LIVE_STATUSES
+                    or row["sequence_index"] not in _deps_of(other)):
+                continue
+            seen.add(other["task_id"])
+            current = repo_tasks.get_task(conn, other["task_id"])
+            if current is None or current["status"] not in LIVE_STATUSES:
+                continue
+            conn.execute("UPDATE tasks SET status='cancelled', updated_at=? "
+                         "WHERE task_id=?", (utcnow_s(), other["task_id"]))
+            repo_events.append_event(
+                conn, "task", other["task_id"], "warn",
+                f"stopped: superseded dependency '{row['title']}'",
+                {"superseded_task_id": row["task_id"],
+                 "reason": "superseded_dependency"})
+            stopped.append(other["task_id"])
+            queue.append(other)
+    return stopped
 
 
 def excerpt(text: Optional[str], limit: int = ERROR_LOG_EXCERPT_CHARS) -> str:
@@ -200,6 +341,8 @@ def apply_replanned_plan(conn: sqlite3.Connection, workflow_id: str,
          'cancelled': [task_id, ...],    # superseded, status -> cancelled
          'stale': [task_id, ...],        # alias of 'cancelled'
          'superseded_terminal': [task_id, ...],  # failed/blocked flips
+         'carried_forward': [{superseded_task_id, into_task_id, commit_sha}],
+         'stopped_siblings': [task_id, ...],     # live tasks stopped by #314
          'reused_count': int, 'created_count': int, 'cancelled_count': int}
     """
     with _transaction(conn):
@@ -224,6 +367,15 @@ def apply_replanned_plan(conn: sqlite3.Connection, workflow_id: str,
                 f"-> cancelled",
                 payload)
 
+        # Supersede aftermath (#314): a superseded task's eligible commits
+        # are carried to the task that continues its slot, and live tasks
+        # whose prerequisite was superseded (with no successor) are stopped
+        # instead of being left to wait on a cancelled row forever.
+        carried = carry_forward_commits(conn, workflow_id, before, cancelled,
+                                        created)
+        stopped = stop_stale_siblings(conn, workflow_id, before, cancelled,
+                                      created)
+
         # One timeline line per replan, so the UI shows what the swap did
         # instead of the old "replaced N tasks with M" (which said nothing
         # about how much work was actually re-used). Who asked is kept in
@@ -235,12 +387,14 @@ def apply_replanned_plan(conn: sqlite3.Connection, workflow_id: str,
                                 "cancelled_ids": cancelled,
                                 "superseded_terminal": {
                                     "ids": superseded,
-                                    "count": len(superseded)}}
+                                    "count": len(superseded)},
+                                "carried_forward": len(carried),
+                                "stopped_siblings": stopped}
         if actor:
             data["actor"] = actor
         repo_events.append_event(
             conn, "workflow", workflow_id,
-            "warn" if (cancelled or superseded) else "info",
+            "warn" if (cancelled or superseded or stopped) else "info",
             f"replan: reused {len(reused)}, created {len(created)}, "
             f"cancelled {len(cancelled)}",
             data)
@@ -249,8 +403,9 @@ def apply_replanned_plan(conn: sqlite3.Connection, workflow_id: str,
         # number, so the sub-issue has to be closed explicitly or it sits open
         # on the board claiming work the replan dropped. Guarded - projection
         # is best-effort and a workflow without gh_issue_number / project
-        # config must not raise here.
-        _project_superseded(conn, workflow_id, cancelled)
+        # config must not raise here. Stopped siblings are cancellations too,
+        # so their sub-issues close with them.
+        _project_superseded(conn, workflow_id, cancelled + stopped)
 
         if project and repo:
             wf = repo_workflows.get_workflow(conn, workflow_id)
@@ -264,5 +419,6 @@ def apply_replanned_plan(conn: sqlite3.Connection, workflow_id: str,
 
     return {"created": created, "reused": reused, "cancelled": cancelled,
             "stale": cancelled, "superseded_terminal": superseded,
+            "carried_forward": carried, "stopped_siblings": stopped,
             "reused_count": len(reused), "created_count": len(created),
             "cancelled_count": len(cancelled)}

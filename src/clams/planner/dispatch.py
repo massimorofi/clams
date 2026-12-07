@@ -21,7 +21,7 @@ from .. import contracts
 from ..db import (repo_attempts, repo_events, repo_outbox, repo_skills,
                   repo_tasks, repo_workflows)
 from ..db.conn import immediate, utcnow_s
-from . import criteria, premise
+from . import criteria, dedup, premise
 
 log = logging.getLogger("clams.dispatch")
 
@@ -182,6 +182,37 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
     for row in repo_tasks.by_status(conn, "ready"):
         task_id = row["task_id"]
         if row["workflow_id"] in inflight:
+            continue
+        # Pre-dispatch duplicate gate (#314): a task that repeats a live
+        # sibling's work must never reach an executor. An exact duplicate of
+        # an earlier sibling (or of already-delivered work) is dropped; a
+        # task wholly inside a live sibling is merged into it — the
+        # sibling's stored brief absorbs the extra acceptance — and dropped.
+        dup = dedup.check_task(conn, row)
+        if dup.status == dedup.DROPPED:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "cancelled",
+                                      error_log=dup.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"duplicate task dropped before dispatch: {dup.reason}")
+            continue
+        if dup.status == dedup.MERGED:
+            with immediate(conn):
+                conn.execute(
+                    "UPDATE tasks SET brief_json=?, acceptance=?, "
+                    "updated_at=? WHERE task_id=?",
+                    (json.dumps(dup.merged_brief),
+                     dup.merged_brief.get("acceptance", ""), utcnow_s(),
+                     dup.other_task_id))
+                repo_tasks.transition(conn, task_id, "cancelled",
+                                      error_log=dup.reason)
+                repo_events.append_event(
+                    conn, "task", dup.other_task_id, "info",
+                    f"subsumed task merged in: {dup.reason}")
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"subsumed task dropped before dispatch: {dup.reason}")
             continue
         # Pre-dispatch acceptance-criteria gate (#313): a spec must declare
         # its language/stack and concrete required outputs before it may
