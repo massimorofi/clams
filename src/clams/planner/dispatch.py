@@ -20,7 +20,8 @@ import sqlite3
 from .. import contracts
 from ..db import (repo_attempts, repo_events, repo_outbox, repo_skills,
                   repo_tasks, repo_workflows)
-from ..db.conn import immediate
+from ..db.conn import immediate, utcnow_s
+from . import criteria, dedup, premise
 
 log = logging.getLogger("clams.dispatch")
 
@@ -182,6 +183,100 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
         task_id = row["task_id"]
         if row["workflow_id"] in inflight:
             continue
+        # The ready set was read before this loop started, and a gate below can
+        # rewrite *another* ready task's brief in the same pass: a #314 merge
+        # folds a subsumed task's acceptance into a live sibling that may sit
+        # later in this very list. Re-read the row so every gate judges the
+        # brief that would actually ship (and a task cancelled or dispatched
+        # mid-pass is not gated a second time).
+        current = repo_tasks.get_task(conn, task_id)
+        if current is None or current["status"] != "ready":
+            continue
+        row = current
+        # Pre-dispatch duplicate gate (#314): a task that repeats a live
+        # sibling's work must never reach an executor. An exact duplicate of
+        # an earlier sibling (or of already-delivered work) is dropped; a
+        # task wholly inside a live sibling is merged into it — the
+        # sibling's stored brief absorbs the extra acceptance — and dropped.
+        dup = dedup.check_task(conn, row)
+        if dup.status == dedup.DROPPED:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "cancelled",
+                                      error_log=dup.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"duplicate task dropped before dispatch: {dup.reason}")
+            continue
+        if dup.status == dedup.MERGED:
+            with immediate(conn):
+                conn.execute(
+                    "UPDATE tasks SET brief_json=?, acceptance=?, "
+                    "updated_at=? WHERE task_id=?",
+                    (json.dumps(dup.merged_brief),
+                     dup.merged_brief.get("acceptance", ""), utcnow_s(),
+                     dup.other_task_id))
+                repo_tasks.transition(conn, task_id, "cancelled",
+                                      error_log=dup.reason)
+                repo_events.append_event(
+                    conn, "task", dup.other_task_id, "info",
+                    f"subsumed task merged in: {dup.reason}")
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"subsumed task dropped before dispatch: {dup.reason}")
+            continue
+        # Pre-dispatch acceptance-criteria gate (#313): a spec must declare
+        # its language/stack and concrete required outputs before it may
+        # reach an executor. A spec missing them, or whose only criterion is
+        # generic ("works"), gives the completion gate nothing to verify, so
+        # it is rejected here; a declared stack that conflicts with the
+        # codebase evidence is flagged as drift.
+        wf = repo_workflows.get_workflow(conn, row["workflow_id"])
+        ws_path = _wf_get(wf, "workspace_path")
+        spec = criteria.check_spec(json.loads(row["brief_json"]), ws_path)
+        if spec.status == criteria.REJECTED:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "blocked",
+                                      error_log=spec.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"acceptance criteria gate rejected task before dispatch: "
+                    f"{spec.reason}")
+            continue
+        if spec.status == criteria.DRIFT:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "blocked",
+                                      error_log=spec.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"stack drift flagged before dispatch: {spec.reason}")
+            continue
+        # Pre-dispatch premise gate (#311): resolve the task's file, symbol
+        # and consumer references against the workflow's workspace BEFORE the
+        # claim, so a task built on a false premise never reaches an
+        # executor. Fixable references are corrected into the stored brief;
+        # unresolvable ones block the task with the reason recorded on it.
+        verdict = premise.check_brief(json.loads(row["brief_json"]),
+                                      ws_path)
+        if verdict.status == premise.DROPPED:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "blocked",
+                                      error_log=verdict.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"premise check dropped task before dispatch: "
+                    f"{verdict.reason}")
+            continue
+        if verdict.status == premise.REFRAMED:
+            with immediate(conn):
+                conn.execute(
+                    "UPDATE tasks SET brief_json=?, objective=?, "
+                    "acceptance=?, updated_at=? WHERE task_id=?",
+                    (json.dumps(verdict.brief), verdict.brief["objective"],
+                     verdict.brief["acceptance"], utcnow_s(), task_id))
+                repo_events.append_event(
+                    conn, "task", task_id, "info",
+                    "premise check reframed: "
+                    + "; ".join(f"'{o}' -> '{n}'" for o, n in verdict.fixes))
         with immediate(conn):
             claimed = repo_tasks.claim_for_dispatch(conn, task_id,
                                                     settings.lease_dispatch_s)
