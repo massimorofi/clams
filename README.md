@@ -114,18 +114,21 @@ prefix.
    `CLAMS_TELEGRAM_BACKOFF_BASE_S` (≥ 0, default 2) drive retry and backoff
    of a failing outbound message, and `CLAMS_TELEGRAM_MAX_CONSECUTIVE_ERRORS`
    (≥ 1, default 5) is how many transport failures in a row degrade the
-   gateway before it disconnects.
+   gateway before it disconnects, and `CLAMS_TELEGRAM_POLL_INTERVAL_S`
+   (≥ 1, default 5) is the pause in seconds between poll cycles.
 6. **Point the gateway at the Clams bus (optional).** The defaults are
    usually right: `CLAMS_TELEGRAM_INBOUND_STREAM=clams:telegram:inbound`,
    `CLAMS_TELEGRAM_OUTBOUND_STREAM=clams:telegram:outbound`,
    `CLAMS_TELEGRAM_DLQ_STREAM=clams:dlq`,
    `CLAMS_TELEGRAM_STREAM_GROUP=telegram`,
    `CLAMS_TELEGRAM_CONSUMER=telegram-gateway`.
-7. **Start and verify.** Restart the stack (`./clamsctl restart`). The
-   gateway fails fast at boot if it is enabled but `CLAMS_TELEGRAM_API_ID`,
-   `CLAMS_TELEGRAM_API_HASH` or `CLAMS_TELEGRAM_SESSION` is missing. Then
-   send a message from an allowed chat and watch it reach the
-   `clams:telegram:inbound` stream.
+7. **Start and verify.** The gateway runs as the profile-gated
+   `telegram-gateway` service: add `COMPOSE_PROFILES=telegram` to `.env` and
+   restart the stack (`./clamsctl rebuild && ./clamsctl start`), or run
+   `clams telegram` directly. It fails fast at boot if it is enabled but
+   `CLAMS_TELEGRAM_API_ID`, `CLAMS_TELEGRAM_API_HASH` or
+   `CLAMS_TELEGRAM_SESSION` is missing. Then send a message from an allowed
+   chat and watch it reach the `clams:telegram:inbound` stream.
 
 Minimal `.env` block:
 
@@ -137,6 +140,7 @@ CLAMS_TELEGRAM_SESSION=/data/telegram/clams.session
 CLAMS_TELEGRAM_PHONE=+15550101234
 CLAMS_TELEGRAM_ALLOWED_CHAT_IDS=111111111
 CLAMS_TELEGRAM_DENY_UNLISTED=true
+COMPOSE_PROFILES=telegram
 ```
 
 ## Tests

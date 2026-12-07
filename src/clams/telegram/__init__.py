@@ -39,6 +39,7 @@ from .transport import (
     TelegramTransport,
     TelegramTransportError,
 )
+from .telethon_transport import TelethonTransport
 
 __all__ = [
     "GatewayState",
@@ -54,5 +55,6 @@ __all__ = [
     "TelegramSettings",
     "TelegramTransport",
     "TelegramTransportError",
+    "TelethonTransport",
     "chunk_message",
 ]

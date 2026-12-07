@@ -54,3 +54,11 @@ config/agents/generated/
 
 # gortex daemon writes its repo manifest into the mounted checkout
 .gortex-index.json
+
+#telegram boot credentials (never commit these!)
+telegram.env.md
+# MTProto session files hold the logged-in user account key
+*.session
+*.session-journal
+# throwaway venv for scripts/telegram_login.py
+.venv-tglogin/

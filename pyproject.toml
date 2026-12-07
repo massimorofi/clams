@@ -17,6 +17,7 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.29",
     "PyYAML>=6.0",
+    "telethon>=1.36",
 ]
 
 [project.optional-dependencies]

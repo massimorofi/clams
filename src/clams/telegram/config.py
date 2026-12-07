@@ -59,6 +59,8 @@ class TelegramSettings(BaseSettings):
     # --- routing / limits --------------------------------------------------------
     max_message_length: int = TELEGRAM_MAX_MESSAGE_LENGTH
     poll_limit: int = 50
+    #: seconds the supervisor sleeps between poll+deliver cycles
+    poll_interval_s: int = 5
     #: outbound delivery attempts before the message is dead-lettered
     max_send_attempts: int = 3
     #: exponential backoff base between retries of a failing outbound message
@@ -97,6 +99,14 @@ class TelegramSettings(BaseSettings):
         v = int(v)  # type: ignore[arg-type]
         if not (1 <= v <= 200):
             raise ValueError(f"poll_limit must be between 1 and 200, got {v}")
+        return v
+
+    @field_validator("poll_interval_s", mode="before")
+    @classmethod
+    def _check_poll_interval(cls, v: object) -> int:
+        v = int(v)  # type: ignore[arg-type]
+        if v < 1:
+            raise ValueError(f"poll_interval_s must be >= 1, got {v}")
         return v
 
     @field_validator("backoff_base_s", mode="before")

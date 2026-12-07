@@ -35,6 +35,7 @@ A step-by-step setup walkthrough lives in the README:
 | `deny_unlisted` | `CLAMS_TELEGRAM_DENY_UNLISTED` | bool | `true` | Secure default: with an empty allowlist nothing is admitted. Set `false` only for open/dev deployments. |
 | `max_message_length` | `CLAMS_TELEGRAM_MAX_MESSAGE_LENGTH` | int | `4096` | Outbound chunk size; validated to `1..4096` (Telegram's hard per-message limit). |
 | `poll_limit` | `CLAMS_TELEGRAM_POLL_LIMIT` | int | `50` | Maximum updates fetched per poll; validated to `1..200`. |
+| `poll_interval_s` | `CLAMS_TELEGRAM_POLL_INTERVAL_S` | int | `5` | Seconds the supervisor sleeps between poll+deliver cycles; must be ≥ 1. |
 | `max_send_attempts` | `CLAMS_TELEGRAM_MAX_SEND_ATTEMPTS` | int | `3` | Outbound delivery attempts before the message is dead-lettered; must be ≥ 1. |
 | `backoff_base_s` | `CLAMS_TELEGRAM_BACKOFF_BASE_S` | int | `2` | Backoff base (seconds) between retries of a failing outbound message; must be ≥ 0. |
 | `max_consecutive_errors` | `CLAMS_TELEGRAM_MAX_CONSECUTIVE_ERRORS` | int | `5` | Consecutive transport failures after which the gateway degrades and disconnects; must be ≥ 1. |
@@ -117,7 +118,28 @@ Gateway states: `disconnected`, `connected`, `unauthorized`, `degraded`.
   calls); `status()` returns counters (delivered/rejected/ignored inbound,
   sent/failed/queued outbound, consecutive errors, dead letters).
 
-## 5. Minimal example
+## 5. Running the gateway
+
+The supervisor process is `clams telegram` (same entrypoint as `planner` /
+`executor` / `api`). It builds the production wiring — settings, Redis bus,
+the Telethon transport (`src/clams/telegram/telethon_transport.py`) and the
+routing gateway — then loops `run_once()` every `poll_interval_s` seconds.
+Exit codes: `0` disabled or clean stop (SIGTERM/SIGINT), `2` boot-guard
+failure, `3` parked on auth failure (the session must be re-created with an
+interactive login — `scripts/telegram_login.py`; the transport itself never
+prompts).
+
+In the Docker stack the gateway is the `telegram-gateway` service,
+profile-gated so a stack without Telegram never starts it:
+
+```dotenv
+COMPOSE_PROFILES=telegram   # in .env — starts the telegram-gateway service
+```
+
+It mounts `./data/telegram` at the container WORKDIR so a repo-relative
+`CLAMS_TELEGRAM_SESSION` resolves inside the container unchanged.
+
+## 6. Minimal example
 
 ```dotenv
 CLAMS_TELEGRAM_ENABLED=true
@@ -127,6 +149,7 @@ CLAMS_TELEGRAM_SESSION=/data/telegram/clams.session
 CLAMS_TELEGRAM_PHONE=+15550101234
 CLAMS_TELEGRAM_ALLOWED_CHAT_IDS=111111111
 CLAMS_TELEGRAM_DENY_UNLISTED=true
+COMPOSE_PROFILES=telegram
 ```
 
 With these settings the gateway admits only chat `111111111`, publishes its

@@ -174,6 +174,22 @@ services:
     # makes the UI probe resolve.
     networks: [clams, ui-planner]
 
+  # Telegram gateway (issue #319). Profile-gated: it only starts when
+  # COMPOSE_PROFILES=telegram is set in .env (together with
+  # CLAMS_TELEGRAM_ENABLED=true), so stacks without Telegram never run it and
+  # never restart-loop on the disabled exit. The session file must be
+  # authorized first via scripts/telegram_login.py; /app is the container
+  # WORKDIR, so a repo-relative CLAMS_TELEGRAM_SESSION resolves through this
+  # mount.
+  telegram-gateway:
+    <<: *clams
+    profiles: ["telegram"]
+    command: ["telegram"]
+    volumes:
+      - ./data/telegram:/app/data/telegram
+    depends_on:
+      redis: {condition: service_healthy}
+
   # Gortex code-intelligence MCP (issue #54, Option B). The service name IS
   # the DNS name the claudio-executor agent config uses
   # (http://gortex:7411/mcp) — keep them in sync. The token must match the
