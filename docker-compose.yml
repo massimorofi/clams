@@ -194,6 +194,15 @@ services:
     <<: *clams
     profiles: ["telegram"]
     command: ["telegram"]
+    # Transport selection: telethon (default, user session) or botapi (a
+    # distinct bot identity via a @BotFather token). Values come from .env;
+    # the merge keeps the shared clams environment intact. The token is
+    # never hardcoded here — set CLAMS_TELEGRAM_BOT_TOKEN in .env.
+    # See docs/telegram-botapi.md.
+    environment:
+      <<: *clams-env
+      CLAMS_TELEGRAM_TRANSPORT: ${CLAMS_TELEGRAM_TRANSPORT:-telethon}
+      CLAMS_TELEGRAM_BOT_TOKEN: ${CLAMS_TELEGRAM_BOT_TOKEN:-}
     volumes:
       - ./data/telegram:/app/data/telegram
     depends_on:
