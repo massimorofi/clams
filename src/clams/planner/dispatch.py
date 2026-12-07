@@ -183,6 +183,16 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
         task_id = row["task_id"]
         if row["workflow_id"] in inflight:
             continue
+        # The ready set was read before this loop started, and a gate below can
+        # rewrite *another* ready task's brief in the same pass: a #314 merge
+        # folds a subsumed task's acceptance into a live sibling that may sit
+        # later in this very list. Re-read the row so every gate judges the
+        # brief that would actually ship (and a task cancelled or dispatched
+        # mid-pass is not gated a second time).
+        current = repo_tasks.get_task(conn, task_id)
+        if current is None or current["status"] != "ready":
+            continue
+        row = current
         # Pre-dispatch duplicate gate (#314): a task that repeats a live
         # sibling's work must never reach an executor. An exact duplicate of
         # an earlier sibling (or of already-delivered work) is dropped; a

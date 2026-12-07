@@ -345,3 +345,95 @@ def test_supersede_independent_replan_stops_nothing(db):
     assert out["stopped_siblings"] == [] and out["carried_forward"] == []
     assert repo_tasks.get_task(db, t1)["status"] == "pending"
     assert repo_tasks.get_task(db, t2)["status"] == "pending"
+
+
+# --- supersede: the carry survives a chain of replans -------------------------
+
+def test_supersede_carries_forward_inherited_commits_chain(db):
+    """A superseded task hands on what it inherited, not just its own commit.
+
+    Replan A into B, then B into C: C must see A's commit as well as B's, or
+    every replan after the first silently drops the oldest work.
+    """
+    wf = _wf(db)
+    t1 = _task(db, wf, 1, "Fix the login endpoint", _brief("fix login"))
+    db.execute("UPDATE tasks SET status='running', commit_sha='aa11aa11' "
+               "WHERE task_id=?", (t1,))
+    apply_replanned_plan(db, wf, [_entry("Fix the login endpoint properly")])
+    gen2 = _id_of(db, wf, "Fix the login endpoint properly")
+    assert json.loads(repo_tasks.get_task(db, gen2)["brief_json"]
+                      )["prior_commits"] == ["aa11aa11"]
+
+    db.execute("UPDATE tasks SET status='running', commit_sha='bb22bb22' "
+               "WHERE task_id=?", (gen2,))
+    out = apply_replanned_plan(db, wf, [_entry("Fix the login endpoint right")])
+    gen3 = _id_of(db, wf, "Fix the login endpoint right")
+
+    brief = json.loads(repo_tasks.get_task(db, gen3)["brief_json"])
+    assert brief["prior_commits"] == ["aa11aa11", "bb22bb22"]
+    assert [c["commit_sha"] for c in out["carried_forward"]] == \
+        ["aa11aa11", "bb22bb22"]
+    assert [c["inherited"] for c in out["carried_forward"]] == [True, False]
+    assert any("carried forward commit aa11aa11" in e for e in _events(db, gen3))
+
+
+def test_supersede_carry_forward_does_not_duplicate_known_commits(db):
+    """A commit already on the successor's brief is not carried twice."""
+    wf = _wf(db)
+    t1 = _task(db, wf, 1, "Fix the login endpoint", _brief("fix login"))
+    db.execute("UPDATE tasks SET status='running', commit_sha='aa11aa11' "
+               "WHERE task_id=?", (t1,))
+    apply_replanned_plan(db, wf, [_entry("Fix the login endpoint properly")])
+    gen2 = _id_of(db, wf, "Fix the login endpoint properly")
+    db.execute("UPDATE tasks SET brief_json=? WHERE task_id=?",
+               (json.dumps({**_brief("fix login properly"),
+                            "prior_commits": ["aa11aa11"]}), gen2))
+    db.execute("UPDATE tasks SET status='running' WHERE task_id=?", (gen2,))
+
+    out = apply_replanned_plan(db, wf, [_entry("Fix the login endpoint right")])
+    gen3 = _id_of(db, wf, "Fix the login endpoint right")
+
+    assert [c["commit_sha"] for c in out["carried_forward"]] == ["aa11aa11"]
+    brief = json.loads(repo_tasks.get_task(db, gen3)["brief_json"])
+    assert brief["prior_commits"] == ["aa11aa11"]
+
+
+# --- pre-dispatch dedup: a merged brief is the brief that gets gated ----------
+
+def test_dedup_subsumed_merge_revalidates_covering_sibling(db):
+    """Merging a subsumed task changes the covering sibling's brief, so the
+    criteria gate must judge the merged brief — the one that would ship — and
+    not the stale one read at the top of the dispatch pass."""
+    s = Settings(_env_file=None)
+    wf = _wf(db)
+    # the narrow task opts into #313 with a generic criterion; the broad one
+    # predates the contract, so it only becomes checkable once merged.
+    t1 = _task(db, wf, 1, "auth-narrow",
+               _brief(NARROW, "also validate the session cookie",
+                      writable=("src/auth/**",),
+                      acceptance_criteria=["works"]))
+    t2 = _task(db, wf, 2, "auth-broad",
+               _brief(BROAD, "login form rejects bad input",
+                      writable=("src/auth/**",)))
+
+    assert dispatch_ready(db, InMemoryBus(), s) == []
+
+    assert repo_tasks.get_task(db, t1)["status"] == "cancelled"
+    covering = json.loads(repo_tasks.get_task(db, t2)["brief_json"])
+    assert covering["acceptance_criteria"] == ["works"]
+    assert repo_tasks.get_task(db, t2)["status"] == "blocked"
+    assert "language/stack" in (repo_tasks.get_task(db, t2)["error_log"] or "")
+    assert _publishes(db) == 0
+
+
+def test_dedup_subsumed_across_workflows_are_unaffected(db):
+    """Dedup compares siblings inside one workflow; two workflows asking for
+    the same work both run — cross-workflow duplication is not this gate's."""
+    s = Settings(_env_file=None)
+    wf_a, wf_b = _wf(db), _wf(db)
+    ta = _task(db, wf_a, 1, "auth", _brief(BROAD, "login form rejects bad input"))
+    tb = _task(db, wf_b, 1, "auth", _brief(BROAD, "login form rejects bad input"))
+
+    assert sorted(dispatch_ready(db, InMemoryBus(), s)) == sorted([ta, tb])
+    for tid in (ta, tb):
+        assert repo_tasks.get_task(db, tid)["status"] == "dispatched"

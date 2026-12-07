@@ -99,15 +99,43 @@ def _successor_by_seq(conn: sqlite3.Connection, workflow_id: str,
     return holders
 
 
+def _eligible_commits(row: Any) -> list[dict[str, Any]]:
+    """The commits one superseded row hands on, oldest first.
+
+    Two sources, in order: the ``prior_commits`` the row itself inherited from
+    an earlier supersede, then the commit the row produced. Without the first,
+    a chain of replans loses everything but the last link — A is superseded
+    into B (A's commit lands on B), B is superseded into C, and C would see
+    only B's work while A's silently disappears. Entries are ``{commit_sha,
+    inherited}``, deduped, empty shas dropped.
+    """
+    try:
+        brief = json.loads(row["brief_json"])
+    except (TypeError, ValueError):
+        brief = {}
+    inherited = brief.get("prior_commits") if isinstance(brief, dict) else None
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    pairs = [(str(s), True) for s in (inherited or [])]
+    pairs.append((str(row["commit_sha"] or ""), False))
+    for sha, was_inherited in pairs:
+        sha = sha.strip()
+        if sha and sha not in seen:
+            seen.add(sha)
+            out.append({"commit_sha": sha, "inherited": was_inherited})
+    return out
+
+
 def carry_forward_commits(conn: sqlite3.Connection, workflow_id: str,
                           before: dict[str, Any], stale: list[str],
                           created: list[str]) -> list[dict[str, str]]:
     """Hand a superseded task's eligible commits to its superseding task.
 
     *Eligible* means the predecessor actually produced a commit
-    (``commit_sha`` non-empty) and its work was not delivered as ``success``
-    (delivered work is already on the integration ref and needs no carry).
-    The commit is appended to the superseding task's stored brief as
+    (``commit_sha`` non-empty) or inherited one through an earlier supersede
+    (see :func:`_eligible_commits`), and its work was not delivered as
+    ``success`` (delivered work is already on the integration ref and needs no
+    carry). The commit is appended to the superseding task's stored brief as
     ``prior_commits`` — the planner-side record that this task continues
     work a cancelled predecessor left behind — and one task-scoped event
     names the source. Returns one record per carried commit.
@@ -115,8 +143,8 @@ def carry_forward_commits(conn: sqlite3.Connection, workflow_id: str,
     holders = _successor_by_seq(conn, workflow_id, created)
     carried: list[dict[str, str]] = []
     for row in _superseded_rows(before, stale):
-        sha = str(row["commit_sha"] or "")
-        if not sha:
+        eligible = _eligible_commits(row)
+        if not eligible:
             continue
         into = holders.get(row["sequence_index"])
         if into is None:
@@ -131,21 +159,27 @@ def carry_forward_commits(conn: sqlite3.Connection, workflow_id: str,
         if not isinstance(brief, dict):
             brief = {}
         prior = [str(s) for s in (brief.get("prior_commits") or [])]
-        if sha in prior:
+        missing = [item for item in eligible
+                   if item["commit_sha"] not in prior]
+        if not missing:
             continue
-        prior.append(sha)
+        prior.extend(item["commit_sha"] for item in missing)
         brief["prior_commits"] = prior
         conn.execute("UPDATE tasks SET brief_json=?, updated_at=? "
                      "WHERE task_id=?",
                      (json.dumps(brief), utcnow_s(), into))
-        repo_events.append_event(
-            conn, "task", into, "info",
-            f"carried forward commit {sha[:12]} from superseded task "
-            f"'{row['title']}'",
-            {"superseded_task_id": row["task_id"], "commit_sha": sha,
-             "reason": "supersede_carry_forward"})
-        carried.append({"superseded_task_id": row["task_id"],
-                        "into_task_id": into, "commit_sha": sha})
+        for item in missing:
+            sha = item["commit_sha"]
+            repo_events.append_event(
+                conn, "task", into, "info",
+                f"carried forward commit {sha[:12]} from superseded task "
+                f"'{row['title']}'",
+                {"superseded_task_id": row["task_id"], "commit_sha": sha,
+                 "inherited": item["inherited"],
+                 "reason": "supersede_carry_forward"})
+            carried.append({"superseded_task_id": row["task_id"],
+                            "into_task_id": into, "commit_sha": sha,
+                            "inherited": item["inherited"]})
     return carried
 
 
