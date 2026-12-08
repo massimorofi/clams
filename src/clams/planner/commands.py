@@ -622,16 +622,38 @@ def _resolve_board(gh_client, board_url: str) -> dict:
 
 def _config_patch(conn, payload: dict, issuer: str,
                   gh_client=None) -> dict:
+    """Register/remove projects. Every registration is validated against
+    GitHub (repo reachable with the Clams token, node id resolves to a
+    ProjectV2, Status field carries the expected options) *before* any DB
+    write: a rejected patch leaves the projects table untouched. The
+    validator lives in clams.project_registration and is the single write
+    path (register_project) for GitHub project registration."""
+    from ..project_registration import (register_project,
+                                        supports_registration_validation,
+                                        validate_project_registration)
     projects = payload.get("projects")
     if not isinstance(projects, list):
         raise ValueError("config_patch needs projects: [...]")
-    applied, removed = [], []
+    # pass 1 — resolve + validate everything (read-only; no DB writes here)
+    prepared = []
     for p in projects:
         repo = p.get("repo")
         if not repo or "/" not in repo:
             raise ValueError(f"bad project repo {repo!r}")
         if p.get("gh_board_url") and not p.get("gh_project_node_id"):
             p = {**p, **_resolve_board(gh_client, p["gh_board_url"])}
+        if not p.get("remove"):
+            node_id = p.get("gh_project_node_id")
+            if not node_id and supports_registration_validation(gh_client):
+                # toggling an already-registered project keeps its stored
+                # board binding; a brand-new one must declare one
+                existing = repo_projects.get_project(conn, repo)
+                node_id = existing["gh_project_node_id"] if existing else None
+            validate_project_registration(gh_client, repo, node_id)
+        prepared.append((repo, p))
+    # pass 2 — all checks passed; apply the writes
+    applied, removed = [], []
+    for repo, p in prepared:
         if p.get("remove"):
             existing = repo_projects.get_project(conn, repo)
             if existing is None:
@@ -643,8 +665,8 @@ def _config_patch(conn, payload: dict, issuer: str,
             repo_projects.delete_project(conn, repo)
             removed.append(repo)
             continue
-        repo_projects.upsert_project(
-            conn, repo,
+        register_project(
+            conn, repo, gh=gh_client,
             gh_project_node_id=p.get("gh_project_node_id"),
             status_field_id=p.get("status_field_id"),
             ready_option_id=p.get("ready_option_id"),

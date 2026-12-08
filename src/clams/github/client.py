@@ -85,6 +85,16 @@ class GitHubClient:
             log.warning("github rate limit; sleeping %.0fs", wait)
             time.sleep(wait)
 
+    # ---------------------------------------------------------------- repos
+    def get_repo(self, repo: str) -> dict:
+        """GET /repos/{repo} with the Clams token.
+
+        Returns the repository object on HTTP 200; raises :class:`GitHubError`
+        (carrying ``status``) on 404 (not found) / 401,403 (inaccessible).
+        Used by registration-time validation.
+        """
+        return self._request("GET", f"/repos/{repo}")
+
     # ---------------------------------------------------------------- issues
     def list_issues_by_label(self, repo: str, label: str,
                              state: str = "open") -> list[dict]:
@@ -191,6 +201,36 @@ class GitHubClient:
             return None
 
     # ---------------------------------------------------------- Projects V2
+    def get_project_v2(self, node_id: str) -> Optional[dict]:
+        """Resolve a node id through the Projects GraphQL API.
+
+        Returns ``{node_id, status_field_id, options: {name: option_id}}``
+        when the node exists and is a ProjectV2 (``status_field_id`` is None
+        and ``options`` empty when the project has no Status field), and
+        ``None`` when the node does not resolve to a ProjectV2 (wrong type,
+        deleted, or invisible to the token).
+        """
+        data = self._graphql(
+            "query($id: ID!) { node(id: $id) { __typename ... on ProjectV2 { "
+            "id fields(first: 50) { nodes { ... on "
+            "ProjectV2SingleSelectField { id name options { id name } } } } } } }",
+            {"id": node_id})
+        node = (data or {}).get("node")
+        if not node or node.get("__typename") != "ProjectV2":
+            return None
+        status_field = None
+        for f in node["fields"]["nodes"]:
+            if f.get("name") == "Status":
+                status_field = f
+                break
+        if not status_field:
+            return {"node_id": node["id"], "status_field_id": None,
+                    "options": {}}
+        return {"node_id": node["id"],
+                "status_field_id": status_field["id"],
+                "options": {o["name"]: o["id"]
+                            for o in status_field["options"]}}
+
     def resolve_project(self, owner: str, number: int) -> Optional[dict]:
         """Return {node_id, status_field_id, options: {name: option_id}}."""
         data = self._graphql(
