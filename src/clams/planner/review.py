@@ -239,6 +239,20 @@ def _blocking_info(conn, workflow_id: str,
     return None
 
 
+def _blocking_step_id(conn, workflow_id: str,
+                      statuses: tuple[str, ...]) -> str:
+    """Id of the first task in ``statuses`` — the step that blocks the workflow.
+
+    Used for the block reason when no task carries structured rejections
+    (``_blocking_info`` returns None): the blocking step is still nameable
+    from task status alone, so the block reason never has to invent one.
+    """
+    for t in repo_tasks.list_tasks(conn, workflow_id):
+        if t["status"] in statuses:
+            return t["task_id"]
+    return ""
+
+
 def _stranded_summary(conn, workflow_id: str,
                       statuses: tuple[str, ...]) -> str:
     """Fallback block line when no task carries structured rejections.
@@ -262,17 +276,21 @@ def review_workflow(conn, workflow_id: str, settings,
     """Review a workflow, then run the terminal hooks once if it just became
     terminal.
 
-    Two things fire on the non-terminal -> terminal transition and on nothing
+    These fire on the non-terminal -> terminal transition and on nothing
     else, so each runs exactly once however many times the review path runs
     over a workflow (the core review below also returns early for an
     already-terminal workflow):
 
+    * on a transition into 'blocked': the Planner reviews the recorded
+      ``block_reason`` and its 'how to move forward' reply is stored on the
+      workflow record as ``planner_suggestion``
+      (:func:`clams.planner.suggestion.suggest_how_to_proceed`);
     * the self-improvement analysis, gated by ``improvements_analysis_enabled``;
     * durable memory promotion (``settings.memory_promote``), which feeds the
       finished workflow's small facts into ``project_memories`` through
       :func:`clams.context.promote.promote_workflow_memory`.
 
-    Both are best-effort: they never raise and can never change a workflow's
+    All are best-effort: they never raise and can never change a workflow's
     outcome.
     """
     before = repo_workflows.get_workflow(conn, workflow_id)
@@ -283,6 +301,13 @@ def review_workflow(conn, workflow_id: str, settings,
     after = repo_workflows.get_workflow(conn, workflow_id)
     if after is None or after["status"] not in TERMINAL_WORKFLOW:
         return
+    if after["status"] == "blocked":
+        # the run just blocked: hand the recorded block_reason (blocking step
+        # + cause) back to the Planner and store its 'how to move forward'
+        # suggestion on the workflow record as planner_suggestion. Best-effort
+        # — it never raises and can never change the block itself.
+        from .suggestion import suggest_how_to_proceed
+        suggest_how_to_proceed(conn, workflow_id, settings)
     from ..improvements.analyzer import analyze_on_terminal
     analyze_on_terminal(conn, workflow_id, settings)
     try:
@@ -315,18 +340,24 @@ def _review_workflow(conn, workflow_id: str, settings,
         cause = (fixgate.render_rejection_cause(
             info["rejections"], task_ref=info["task_id"])
             if info else "")
+        detail = (cause
+                  or _stranded_summary(conn, workflow_id,
+                                       ("blocked", "failed"))
+                  or "task(s) need attention")
+        step_id = ((info["task_id"] if info else "")
+                   or _blocking_step_id(conn, workflow_id,
+                                        ("blocked", "failed")))
         repo_workflows.set_status(conn, workflow_id, "blocked")
         repo_workflows.set_failure(conn, workflow_id, fixgate.FailureReason(
             code=fixgate.CODE_TASKS_STRANDED,
             issue_ref=(f"#{wf['gh_issue_number']}"
                        if wf["gh_issue_number"] else ""),
-            detail=(cause
-                    or _stranded_summary(conn, workflow_id,
-                                         ("blocked", "failed"))
-                    or "task(s) need attention"),
+            detail=detail,
             blocking_task_id=info["task_id"] if info else "",
             rejections=info["rejections"] if info else [],
         ).to_dict())
+        # where and why the run blocked, persisted on the workflow record
+        repo_workflows.set_block_reason(conn, workflow_id, step_id, detail)
         repo_alerts.raise_alert(conn, "workflow", "error",
                                 f"workflow {workflow_id} blocked: "
                                 "task(s) need attention")
@@ -421,6 +452,12 @@ def _review_workflow(conn, workflow_id: str, settings,
             blocking_task_id=info["task_id"] if info else "",
             rejections=info["rejections"] if info else [],
         ).to_dict())
+        # where and why the run blocked, persisted on the workflow record
+        repo_workflows.set_block_reason(
+            conn, workflow_id,
+            (info["task_id"] if info else "")
+            or _blocking_step_id(conn, workflow_id, ("failed", "blocked")),
+            detail)
         repo_alerts.raise_alert(conn, "workflow", "error",
                                 f"workflow {workflow_id} blocked after "
                                 f"{settings.max_replans} replans")

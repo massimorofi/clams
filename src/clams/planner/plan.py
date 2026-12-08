@@ -151,23 +151,47 @@ def planner_session(conn, workflow_id: str) -> str:
     return sid
 
 
-def _planner_context(conn, workflow_id: str, prior, settings) -> str:
-    """Replan context: the workflow capsule, with the text summary as fallback.
+def _planner_context(conn, workflow_id: str, prior, settings,
+                     wf=None) -> str:
+    """Replan context: the workflow capsule, with the text summary as fallback,
+    plus the Planner's own block suggestion when the workflow carries one.
 
     The capsule is the same rolling summary the executor gets, so the planner is
     not handed a second, differently-worded account of the same history. The
     per-task text summary is only used while no capsule exists yet.
+
+    A workflow that blocked and is being replanned carries the Planner's 'how
+    to move forward' suggestion recorded at the block
+    (``planner.suggestion.suggest_how_to_proceed``, refreshed from the replan
+    command payload by ``planner.commands``). It rides along with the replan
+    message so the planning conversation continues from the advice it already
+    gave instead of re-deriving it; a successful replan clears it, so it is
+    handed exactly once.
     """
-    if not prior:
-        return ""
-    from ..commands import context_capsule_for
-    capsule = context_capsule_for(conn, workflow_id,
-                                  max_chars=getattr(
-                                      settings, "context_max_wire_bytes", 6144))
-    if capsule.strip():
-        return f"\n\n## Workflow context\n{capsule}\n"
-    lines = [_prior_task_line(t) for t in prior]
-    return prompts.render(conn, "plan_replan", prior="\n".join(lines))
+    ctx = ""
+    if prior:
+        from ..commands import context_capsule_for
+        capsule = context_capsule_for(conn, workflow_id,
+                                      max_chars=getattr(
+                                          settings, "context_max_wire_bytes", 6144))
+        if capsule.strip():
+            ctx = f"\n\n## Workflow context\n{capsule}\n"
+        else:
+            lines = [_prior_task_line(t) for t in prior]
+            ctx = prompts.render(conn, "plan_replan", prior="\n".join(lines))
+    if wf is None:
+        wf = repo_workflows.get_workflow(conn, workflow_id)
+    suggestion = ""
+    if wf is not None:
+        try:
+            if "planner_suggestion" in wf.keys():
+                suggestion = str(wf["planner_suggestion"] or "")
+        except AttributeError:  # pragma: no cover - plain dict in tests
+            suggestion = str(getattr(wf, "planner_suggestion", "") or "")
+    if suggestion.strip():
+        ctx += ("\n\n## Planner suggestion from the block\n"
+                f"{suggestion.strip()}\n")
+    return ctx
 
 
 def _deterministic_replan(conn, workflow_id: str, wf, settings) -> str:
@@ -268,7 +292,7 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
     # replan context: the prior task set is superseded by the new plan (§8:
     # the planner receives goal + prior results so it does not redo successes)
     prior = repo_tasks.list_tasks(conn, workflow_id)
-    prior_ctx = _planner_context(conn, workflow_id, prior, settings)
+    prior_ctx = _planner_context(conn, workflow_id, prior, settings, wf)
     max_tasks = min(settings.max_plan_tasks, MAX_PLAN_TASKS)
     base_prompt = (prompts.render(conn, "plan",
                                   max_tasks=max_tasks,
@@ -362,6 +386,16 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
                            if wf["gh_issue_number"] else ""),
                 detail=(errors[-1] if errors else "unknown")[:400])
             repo_workflows.set_failure(conn, workflow_id, reason.to_dict())
+            # no task exists yet, so the blocking step is the planning step
+            # itself; the validation error is the cause
+            repo_workflows.set_block_reason(conn, workflow_id, "planning",
+                                            reason.detail)
+            # the Planner reviews the block it just hit and leaves a 'how to
+            # move forward' suggestion on the record (best-effort, never
+            # raises); it already holds the planner client for this call
+            from .suggestion import suggest_how_to_proceed
+            suggest_how_to_proceed(conn, workflow_id, settings,
+                                   client=claudio_p)
             repo_alerts.raise_alert(conn, "plan", "error",
                                     f"workflow {workflow_id} unplanable: "
                                     f"{errors[-1] if errors else 'unknown'}")
@@ -374,8 +408,11 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
 
     with immediate(conn):
         # a workflow that was blocked and is now planned (e.g. after an
-        # operator replan) must not keep serving the stale block reason
+        # operator replan) must not keep serving the stale block reason —
+        # or the suggestion that was advice for that stale block
         repo_workflows.set_failure(conn, workflow_id, None)
+        repo_workflows.set_block_reason(conn, workflow_id, None, None)
+        repo_workflows.set_planner_suggestion(conn, workflow_id, None)
         # replan swap: the fresh plan is reconciled into the existing task set
         # rather than replacing it. Deleting the old rows minted a new task_id
         # per replan, which made the gh_subissue outbox key look unseen and

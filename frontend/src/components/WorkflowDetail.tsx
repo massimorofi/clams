@@ -15,6 +15,15 @@ const REPLANNABLE = new Set(['failed', 'blocked', 'review', 'running']);
 const RETRYABLE = new Set(['failed', 'blocked']);
 /** Statuses that mean "queued, not yet handed to an agent". */
 const QUEUED = new Set(['pending', 'ready', 'dispatched']);
+/**
+ * The replan message handed to the Planner with a `replan` command. On a
+ * blocked workflow the Planner's own 'how to move forward' suggestion is sent
+ * alongside it in the payload (`planner_suggestion`), so the replanning
+ * conversation continues from the advice the operator just saw.
+ */
+const REPLAN_MESSAGE =
+  'Operator requested a replan: re-read the goal and the current task ' +
+  'results and propose the next plan.';
 
 /**
  * Task clock line.
@@ -529,6 +538,37 @@ export function WorkflowDetailView({
               {` · workflow id ${id}`}
             </span>
           </div>
+          {data.status === 'blocked' && (
+            <div
+              className="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm dark:border-amber-800 dark:bg-amber-950"
+              data-testid="block-reason"
+            >
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                <span className="font-semibold text-amber-800 dark:text-amber-200">
+                  Blocked at step
+                </span>
+                <span className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-xs text-amber-700 dark:bg-amber-900 dark:text-amber-300">
+                  {data.block_reason?.step_id || '—'}
+                </span>
+              </div>
+              {data.block_reason?.cause && (
+                <p className="mt-1 text-amber-800 dark:text-amber-200">
+                  <span className="font-semibold">Cause:</span>{' '}
+                  {data.block_reason.cause}
+                </p>
+              )}
+              {data.planner_suggestion && (
+                <div className="mt-2 border-t border-amber-200 pt-2 dark:border-amber-900">
+                  <span className="font-semibold text-amber-700 dark:text-amber-300">
+                    Planner suggestion
+                  </span>
+                  <p className="mt-1 whitespace-pre-line text-amber-800 dark:text-amber-200">
+                    {data.planner_suggestion}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
         </div>
         <div className="workflow-info-field">
           <span className="workflow-info-label">Description</span>
@@ -669,7 +709,16 @@ export function WorkflowDetailView({
           confirmLabel="Replan"
           onConfirm={() => {
             setConfirmAction(null);
-            void submit('replan', { target: id, label: `replan ${id.slice(0, 8)}` });
+            void submit('replan', {
+              target: id,
+              // The Planner suggestion recorded at the block travels with the
+              // replan message; null when the workflow carries none.
+              payload: {
+                message: REPLAN_MESSAGE,
+                planner_suggestion: data.planner_suggestion ?? null,
+              },
+              label: `replan ${id.slice(0, 8)}`,
+            });
           }}
           onClose={() => setConfirmAction(null)}
         />

@@ -230,6 +230,20 @@ export interface WorkflowDetail extends Workflow {
    */
   failure_reason?: FailureReason | null;
   failure_message?: string | null;
+  /**
+   * Present when `status === 'blocked'`: where the run blocked (the blocking
+   * task/step id, or `planning` when no plan could be produced) and why. The
+   * backend always populates both keys for a blocked workflow (empty strings
+   * when nothing was recorded) and omits the field for every other status.
+   */
+  block_reason?: { step_id: string; cause: string } | null;
+  /**
+   * The Planner's 'how to move forward' text recorded at the blocked
+   * transition, served only when non-empty (the Planner may have been
+   * unreachable when the block happened). A replan sends it back alongside
+   * the replan message and clears it with the stale block reason.
+   */
+  planner_suggestion?: string | null;
   /** Server-side recovery preview; absent on older payloads. */
   recovery?: RecoveryPreview | null;
   /** Flat aliases of the preview counts, also optional. */
