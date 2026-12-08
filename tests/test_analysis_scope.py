@@ -158,3 +158,119 @@ def test_changed_content_hash_reselects_only_that_item(conn):
     row = repo.get_proposal(conn, 2)
     assert analysis.load_state(conn)["2"] == row["content_hash"]
     assert row["last_analyzed_at"]
+
+
+# ------------------------------------------------- scope boundary cases
+#
+# The compared identity is the row's stored ``content_hash`` column, never a
+# hash recomputed from the raw text: a stored hash that differs from the
+# recorded one reselects the row even when the text is untouched, and text
+# that changed without the stored hash being re-derived stays out of scope.
+# (The superseded pass recomputed sha256 over the record's normalized text
+# on every run, so both of these edges behaved the other way round.)
+
+def test_stored_hash_change_reselects_even_when_text_is_unchanged(conn):
+    _seed(conn, BACKLOG)
+    analysis.analyze_backlog(conn)
+    assert analysis.analyze_backlog(conn).selected == []  # steady state
+
+    # a re-derived stored hash (what the canonical content-change paths
+    # write) puts the row back in scope even though its text never changed:
+    # the pass compares the stored column, it does not recompute from text.
+    row = repo.get_proposal(conn, 2)
+    conn.execute(
+        "UPDATE improvement_proposals SET content_hash=? WHERE id=2",
+        (repo.content_hash_for(row["title"], row["detail"],
+                               row["kind"], row["target"] + "/mirror"),))
+
+    result = analysis.analyze_backlog(conn)
+    assert result.selected == ["2"]
+    # the recorded hash follows the stored column, not the text
+    assert analysis.load_state(conn)["2"] == \
+        repo.get_proposal(conn, 2)["content_hash"]
+
+
+def test_text_change_without_hash_change_is_not_reselected(conn):
+    _seed(conn, BACKLOG)
+    analysis.analyze_backlog(conn)
+
+    # the title was rewritten without re-deriving the stored hash: the stored
+    # column is the content identity, so the row is still out of scope. The
+    # superseded pass recomputed the hash from the text and would have
+    # reselected this row.
+    conn.execute("UPDATE improvement_proposals SET title=? WHERE id=2",
+                 ("Retitled without a hash re-derivation",))
+
+    result = analysis.analyze_backlog(conn)
+    assert result.selected == []
+
+
+def test_missing_state_record_reselects_the_row(conn):
+    _seed(conn, BACKLOG)
+    analysis.analyze_backlog(conn)
+    assert analysis.analyze_backlog(conn).selected == []
+
+    # no recorded hash for this row: the stored hash differs from nothing
+    # recorded, so the row counts as changed and is analyzed again.
+    conn.execute("DELETE FROM improvement_analysis_state"
+                 " WHERE improvement_key='2'")
+
+    result = analysis.analyze_backlog(conn)
+    assert result.selected == ["2"]
+    # and the state record is written back by the pass
+    assert "2" in analysis.load_state(conn)
+
+
+def test_out_of_scope_rows_are_skipped_never_selected_or_stamped(conn):
+    ids = _seed(conn, BACKLOG[:1])
+    blank_title = repo.insert_proposal(
+        conn, title="", kind="bugfix", target="clams",
+        source="test-seed", detail="A row with no title.")
+    blank_target = repo.insert_proposal(
+        conn, title="Needs a target", kind="bugfix", target="",
+        source="test-seed", detail="A row with no target.")
+    filed = repo.insert_proposal(
+        conn, title="Filed already", kind="bugfix", target="clams",
+        source="test-seed", detail="Already has its issue.", status="filed")
+    refused = repo.insert_proposal(
+        conn, title="Refused on purpose", kind="bugfix", target="clams",
+        source="test-seed", detail="Rejected on purpose.", status="refused")
+    out_of_scope = [blank_title, blank_target, filed, refused]
+    for pid in out_of_scope:
+        conn.execute("UPDATE improvement_proposals"
+                     " SET last_analyzed_at=NULL WHERE id=?", (pid,))
+
+    result = analysis.analyze_backlog(conn)
+
+    # counted in the scan, excluded from the compaction scope
+    assert result.scanned == 1 + len(out_of_scope)
+    assert result.skipped == len(out_of_scope)
+    assert result.selected == [str(ids[0])]
+    assert len(result.proposals) == 1
+    # never processed: no stamp on the row, no recorded hash
+    state = analysis.load_state(conn)
+    for pid in out_of_scope:
+        assert repo.get_proposal(conn, pid)["last_analyzed_at"] is None
+        assert str(pid) not in state
+
+
+def test_legacy_row_without_hash_is_hashed_then_converges(conn):
+    # a pre-029 row carries no stored hash and no analysis stamp: the pass
+    # analyzes it (null stamp), fills the missing hash with the analyzed one
+    # and stamps the row — so the next run finds it unchanged and skips it.
+    pid = repo.insert_proposal(
+        conn, title="Backfilled legacy row", kind="bugfix", target="clams",
+        source="test-seed", detail="A pre-029 row carries no hash.",
+        content_hash="")
+    conn.execute("UPDATE improvement_proposals SET last_analyzed_at=NULL"
+                 " WHERE id=?", (pid,))
+
+    first = analysis.analyze_backlog(conn)
+    assert first.selected == [str(pid)]
+    row = repo.get_proposal(conn, pid)
+    assert row["content_hash"]  # mark_analyzed filled the missing hash
+    assert row["last_analyzed_at"]
+    assert analysis.load_state(conn)[str(pid)] == row["content_hash"]
+
+    # converged: the filled hash equals the recorded one, nothing reselected
+    assert analysis.analyze_backlog(conn).selected == []
