@@ -45,10 +45,14 @@ absent).
 """
 from __future__ import annotations
 
+import logging
 import re
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Optional
+
+log = logging.getLogger("clams.executor.evidence")
 
 from ..contracts import is_vacuous_check
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
@@ -164,6 +168,18 @@ def classify_gate_failure(evidence: Optional[dict[str, Any]]) -> str:
                        for c in failing):
         return FAILURE_INCONCLUSIVE
     return FAILURE_CODE
+
+#: Max characters of a ``run:`` command's output kept in the evidence entry
+#: (the transcript). Output over this limit used to be silently cut away; now
+#: the full text is spilled to a durable artifact file and the entry keeps a
+#: bounded excerpt plus ``output_artifact`` pointing at the file, so a whole
+#: pytest-suite failure stays recoverable instead of being truncated away.
+OUTPUT_TAIL_LIMIT = 2000
+
+#: Subdirectory of the work root holding spilled command output. It lives
+#: beside (never inside) the task worktrees: worktrees are removed after a
+#: gate pass, and the artifact must outlive them to stay recoverable.
+SPILL_SUBDIR = ".clams-output-spill"
 
 
 def is_environment_failure(exit_code: Optional[int], output: str = "") -> bool:
@@ -316,7 +332,8 @@ def _missing_tool_name(output: str) -> str:
 
 class EvidenceGate:
     def __init__(self, wt: WorktreeManager,
-                 command_timeout_s: Optional[int] = 900):
+                 command_timeout_s: Optional[int] = 900,
+                 scratch_dir: Optional[str | Path] = None):
         # A per-command timeout is mandatory, not optional: without one a hung
         # check (network stall during npm install) wedges the single-capacity
         # runner indefinitely with no event and no lease expiry.
@@ -327,6 +344,12 @@ class EvidenceGate:
         # attempt per tool per task, not one per check (each attempt is
         # minutes of single-capacity runner stall)
         self._install_failed: set[str] = set()
+        # Where oversized command output is spilled so the full text survives
+        # the transcript's bounded excerpt. Defaults beside the worktrees (the
+        # durable work root), not inside them: a passed task's worktree is
+        # removed, and the artifact must outlive it.
+        self.scratch_dir = (Path(scratch_dir) if scratch_dir is not None
+                            else Path(wt.work_root) / SPILL_SUBDIR)
 
     def _exec(self, cmd: str, worktree: Path) -> tuple[Optional[int], str, str]:
         """Run one check command. Returns (rc, output, error_detail).
@@ -353,6 +376,36 @@ class EvidenceGate:
             return None, partial, f"timeout > {self.command_timeout_s}s"
         except Exception as exc:  # noqa: BLE001
             return None, "", f"unrunnable: {exc}"
+
+    def _record_output(self, entry: dict[str, Any], output: str, *,
+                       cmd_index: int) -> None:
+        """Put a command's output into the evidence entry, spilling overflow.
+
+        Output within ``OUTPUT_TAIL_LIMIT`` is stored verbatim — normal-sized
+        output is untouched. Anything larger keeps only a bounded excerpt in
+        the entry and the full text goes to a scratch artifact file whose path
+        is recorded as ``output_artifact``. A spill failure (read-only volume,
+        disk full) must never fail an otherwise-green check, so it degrades
+        back to the old truncation with a warning.
+        """
+        if len(output) <= OUTPUT_TAIL_LIMIT:
+            entry["output_tail"] = output
+            return
+        entry["output_tail"] = output[-OUTPUT_TAIL_LIMIT:]
+        # Full size of the command's output, recorded even when the spill
+        # itself fails: the transcript keeps only the bounded excerpt, but
+        # the session still produced all of it, and the per-session
+        # transcript budget (executor.budget) accounts spilled output at
+        # this size so a verbose session warns before it outgrows the agent.
+        entry["output_chars"] = len(output)
+        try:
+            self.scratch_dir.mkdir(parents=True, exist_ok=True)
+            path = self.scratch_dir / f"run{cmd_index}-{uuid.uuid4().hex[:12]}.txt"
+            path.write_text(output, encoding="utf-8", errors="replace")
+        except OSError as exc:
+            log.warning("output spill to %s failed: %s", self.scratch_dir, exc)
+            return
+        entry["output_artifact"] = str(path)
 
     def run(self, worktree: Path, brief: dict[str, Any],
             base_ref: str, scope_base: Optional[str] = None,
@@ -440,7 +493,7 @@ class EvidenceGate:
             checks.append({"check": "run_commands", "ok": False,
                            "detail": "no run commands in brief"})
             passed = False
-        for cmd in run_cmds:
+        for cmd_index, cmd in enumerate(run_cmds):
             entry: dict[str, Any] = {"check": "run", "cmd": cmd}
             # Audit flag, not a verdict: the command still runs and its exit
             # code still decides, but the recorded evidence shows that this
@@ -502,8 +555,8 @@ class EvidenceGate:
                         entry["truncated"] = True
             else:
                 entry["exit"] = rc
-                entry["output_tail"] = output[-2000:]
-                if len(output) > 2000:
+                self._record_output(entry, output, cmd_index=cmd_index)
+                if len(output) > OUTPUT_TAIL_LIMIT:
                     # the recorded tail is a cut of a longer log: the verdict
                     # (the exit code) is still complete, but the record is
                     # not — say so instead of letting a trimmed log read as
