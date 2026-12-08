@@ -82,9 +82,21 @@ def _apply(conn, row, *, adhoc_handler=None, gh_client=None,
         # incrementing the counter in review.review_workflow (bump_replans).
         prev_replans = repo_workflows.reset_replan_budget(
             conn, wf["workflow_id"], reason=f"operator_replan by {issuer}")
+        # The replan request hands the Planner's block suggestion back
+        # alongside the replan message: refreshing the stored column from the
+        # payload keeps the advice the operator saw at the block with the
+        # replan, and plan_workflow appends it to the replan context sent to
+        # the Planner (plan._planner_context). A payload without a suggestion
+        # leaves whatever the block transition stored untouched.
+        suggestion = str(payload.get("planner_suggestion") or "").strip()
+        if suggestion:
+            repo_workflows.set_planner_suggestion(conn, wf["workflow_id"],
+                                                  suggestion)
+        message = str(payload.get("message") or "").strip()
         repo_workflows.set_status(conn, wf["workflow_id"], "planning")
         repo_events.append_event(conn, "workflow", wf["workflow_id"], "info",
-                                 f"replan requested by {issuer}")
+                                 f"replan requested by {issuer}"
+                                 + (f": {message[:200]}" if message else ""))
         return {"workflow": wf["workflow_id"], "status": "planning",
                 "replan_budget_reset": prev_replans}
 
@@ -622,16 +634,38 @@ def _resolve_board(gh_client, board_url: str) -> dict:
 
 def _config_patch(conn, payload: dict, issuer: str,
                   gh_client=None) -> dict:
+    """Register/remove projects. Every registration is validated against
+    GitHub (repo reachable with the Clams token, node id resolves to a
+    ProjectV2, Status field carries the expected options) *before* any DB
+    write: a rejected patch leaves the projects table untouched. The
+    validator lives in clams.project_registration and is the single write
+    path (register_project) for GitHub project registration."""
+    from ..project_registration import (register_project,
+                                        supports_registration_validation,
+                                        validate_project_registration)
     projects = payload.get("projects")
     if not isinstance(projects, list):
         raise ValueError("config_patch needs projects: [...]")
-    applied, removed = [], []
+    # pass 1 — resolve + validate everything (read-only; no DB writes here)
+    prepared = []
     for p in projects:
         repo = p.get("repo")
         if not repo or "/" not in repo:
             raise ValueError(f"bad project repo {repo!r}")
         if p.get("gh_board_url") and not p.get("gh_project_node_id"):
             p = {**p, **_resolve_board(gh_client, p["gh_board_url"])}
+        if not p.get("remove"):
+            node_id = p.get("gh_project_node_id")
+            if not node_id and supports_registration_validation(gh_client):
+                # toggling an already-registered project keeps its stored
+                # board binding; a brand-new one must declare one
+                existing = repo_projects.get_project(conn, repo)
+                node_id = existing["gh_project_node_id"] if existing else None
+            validate_project_registration(gh_client, repo, node_id)
+        prepared.append((repo, p))
+    # pass 2 — all checks passed; apply the writes
+    applied, removed = [], []
+    for repo, p in prepared:
         if p.get("remove"):
             existing = repo_projects.get_project(conn, repo)
             if existing is None:
@@ -643,8 +677,8 @@ def _config_patch(conn, payload: dict, issuer: str,
             repo_projects.delete_project(conn, repo)
             removed.append(repo)
             continue
-        repo_projects.upsert_project(
-            conn, repo,
+        register_project(
+            conn, repo, gh=gh_client,
             gh_project_node_id=p.get("gh_project_node_id"),
             status_field_id=p.get("status_field_id"),
             ready_option_id=p.get("ready_option_id"),

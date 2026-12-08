@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from typing import Optional
 
 from ..db import (repo_commands, repo_events, repo_outbox, repo_projects,
-                  repo_workflows)
+                  repo_runtime, repo_workflows)
 from ..db.conn import immediate
 from .client import CLAMS_TASK_LABEL, STATUS_CANCELLED, STATUS_IN_PROGRESS, \
     STATUS_READY
@@ -28,10 +29,40 @@ BOARD_READY = "Ready"
 BOARD_BACKLOG = "Backlog"
 BOARD_IN_PROGRESS = "In progress"
 
+#: Consecutive board-sweep failures tolerated before a project is disabled
+#: and a persistent alert event is recorded. Override via the
+#: ``board_sweep_failure_threshold`` attribute on ``settings`` (when present)
+#: or the CLAMS_BOARD_SWEEP_FAILURE_THRESHOLD environment variable.
+DEFAULT_BOARD_SWEEP_FAILURE_THRESHOLD = 3
+FAILURE_THRESHOLD_ENV = "CLAMS_BOARD_SWEEP_FAILURE_THRESHOLD"
+
+
+def _failure_threshold(settings) -> int:
+    """Resolve the board-sweep failure threshold: settings attribute > env >
+    default. Non-numeric or <1 values fall back to the default."""
+    value = getattr(settings, "board_sweep_failure_threshold", None)
+    if value is None:
+        raw = (os.environ.get(FAILURE_THRESHOLD_ENV) or "").strip()
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError:
+                log.warning("invalid %s=%r; using default %d",
+                            FAILURE_THRESHOLD_ENV, raw,
+                            DEFAULT_BOARD_SWEEP_FAILURE_THRESHOLD)
+    if value is None:
+        return DEFAULT_BOARD_SWEEP_FAILURE_THRESHOLD
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_BOARD_SWEEP_FAILURE_THRESHOLD
+    return value if value >= 1 else DEFAULT_BOARD_SWEEP_FAILURE_THRESHOLD
+
 
 def run_intake(conn, gh, settings) -> int:
     """Sweep all enabled projects. Returns number of workflows enqueued."""
     enqueued = 0
+    threshold = _failure_threshold(settings)
     for proj in repo_projects.list_projects(conn, enabled_only=True):
         repo = proj["repo"]
         if proj["gh_project_node_id"]:
@@ -39,6 +70,9 @@ def run_intake(conn, gh, settings) -> int:
                 enqueued += _sweep_board(conn, gh, proj)
             except Exception as exc:  # noqa: BLE001
                 log.warning("intake board sweep failed for %s: %s", repo, exc)
+                _record_board_sweep_failure(conn, repo, exc, threshold)
+            else:
+                repo_runtime.reset_board_sweep_failures(conn, repo)
             continue
         # label-driven project
         try:
@@ -60,6 +94,33 @@ def run_intake(conn, gh, settings) -> int:
         for issue in cancelled:
             _cancel_for_issue(conn, proj, issue["number"])
     return enqueued
+
+
+def _record_board_sweep_failure(conn, repo: str, exc: Exception,
+                                threshold: int) -> int:
+    """Count one consecutive board-sweep failure for ``repo``.
+
+    Returns the updated consecutive-failure count. Once the count reaches
+    ``threshold`` the project is disabled and a persistent alert event is
+    appended to the events log (the same store the UI timeline / SSE tail
+    reads), so a silently-failing board is visible outside the planner logs.
+    The counter is then cleared so a re-enabled project gets a fresh budget
+    instead of re-firing on its next single failure.
+    """
+    count = repo_runtime.incr_board_sweep_failures(conn, repo)
+    if count >= threshold:
+        reason = str(exc) or exc.__class__.__name__
+        repo_projects.set_enabled(conn, repo, False)
+        repo_events.append_event(
+            conn, "project", repo, "error",
+            f"board sweep disabled for {repo} after {count} consecutive "
+            f"failures: {reason}",
+            data={"repo": repo, "reason": reason,
+                  "consecutive_failures": count})
+        repo_runtime.reset_board_sweep_failures(conn, repo)
+        log.error("intake board sweep disabled project %s after %d "
+                  "consecutive failures: %s", repo, count, reason)
+    return count
 
 
 def _sweep_board(conn, gh, proj) -> int:
