@@ -304,8 +304,8 @@ def _apply_result(conn, proposal: dict, *, analyzed_at: str) -> tuple[bool, dict
     source_ids = [str(s) for s in (proposal.get("source_ids") or [])]
     affected = _find_affected_result(conn, source_ids)
     if affected is not None:
-        merged = list(dict.fromkeys(
-            source_ids + [str(s) for s in affected.get("source_ids") or []]))
+        merged = normalize_lineage(
+            source_ids + [str(s) for s in affected.get("source_ids") or []])
         conn.execute(
             f"UPDATE {RESULTS_TABLE} SET proposal_key=?, target=?, kind=?,"
             " title=?, detail=?, source=?, source_ids=?, analyzed_at=?"
@@ -427,16 +427,22 @@ def _merge_detail(members: list[Any]) -> str:
     return "\n\n".join(parts)
 
 
+def normalize_lineage(ids: Iterable[str]) -> list[str]:
+    """The deterministic form of a lineage: deduped, sorted by a stable key.
+
+    A lineage is a *set* of member identifiers — the order the members
+    happened to be grouped, unioned or received in carries no meaning.
+    Emitting or hashing one straight from that incidental order would make
+    repeated analysis over unchanged inputs order-dependent, so every
+    lineage is normalized (deduped and sorted by the id itself) before it
+    is hashed or emitted.
+    """
+    return sorted({str(i) for i in ids if str(i)})
+
+
 def _lineage(members: list[Any]) -> list[str]:
-    """Every member identifier, canonical first, deduped."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for member in members:
-        rid = resolved_id(member)
-        if rid and rid not in seen:
-            seen.add(rid)
-            out.append(rid)
-    return out
+    """Every member identifier, deduped and in normalized (sorted) order."""
+    return normalize_lineage(resolved_id(member) for member in members)
 
 
 def _consolidate(members: list[Any], related: bool) -> dict:
