@@ -7,6 +7,14 @@ Checks, all mandatory:
   * ``git status --porcelain`` empty (everything committed)
 Any check missing/unparseable => FAIL (fail-closed).
 
+Every rejection also carries a structured record (issue #312): the failed
+criterion identifier, the expected evidence, the observed evidence, and the
+commit the gate evaluated — see :func:`rejection_records`. The records ride
+inside the evidence dict, so they are persisted verbatim into
+``tasks.result_json`` by the planner's ``task.result`` handler and readable
+by downstream consumers without re-running the gate or parsing the free-text
+``reason``.
+
 A ``run:`` command that can exit zero without proving the feature works —
 a tree-wide string search (``grep -rq``), a tool-existence guard
 (``command -v``), or an ``if ...; then ...; fi`` wrapper — is flagged
@@ -97,6 +105,95 @@ def gate_error_code(evidence: dict[str, Any]) -> str:
            for c in checks):
         return GATE_ENV_ERROR_CODE
     return f"gate:{str((evidence or {}).get('reason') or '')[:40]}"
+
+# --------------------------------------------------------------------------
+# Structured rejection records (issue #312)
+#
+# ``reason`` is a human-readable sentence; a consumer that had to branch on
+# *why* the gate refused was parsing prose. Every failed check now also yields
+# a machine-readable record: the failed criterion identifier, what the gate
+# expected, what it actually observed, and the commit the gate evaluated.
+# --------------------------------------------------------------------------
+
+#: One sentence per criterion stating what the gate required of the evidence.
+CRITERION_EXPECTED: dict[str, str] = {
+    "run_commands": "the brief declares at least one run command",
+    "run": "the run command exits 0",
+    "commits": "at least 1 commit on the task branch vs the baseline",
+    "scope": ("changed files stay inside the writable globs and outside "
+              "forbidden paths"),
+    "clean_tree": "git status --porcelain is empty (everything committed)",
+}
+
+#: cap for the observed field: the record must stay small enough to survive
+#: the runner's payload trimming alongside every other rejection.
+_OBSERVED_MAX = 500
+
+
+def _observed_for_check(check: dict[str, Any]) -> str:
+    """What the gate actually saw, for one failed check."""
+    name = str(check.get("check", ""))
+    detail = str(check.get("detail") or "").strip()
+    if name == "run":
+        parts: list[str] = []
+        cmd = str(check.get("cmd") or "").strip()
+        if cmd:
+            parts.append(f"command {cmd!r}")
+        if detail:
+            parts.append(detail)
+        elif check.get("exit") is not None:
+            parts.append(f"exit {check['exit']}")
+        tail = str(check.get("output_tail") or "").strip()
+        if tail:
+            parts.append(f"output tail: {tail[-200:]}")
+        observed = "; ".join(parts) or "run command failed"
+    elif name == "commits":
+        if check.get("count") is not None:
+            observed = (f"{check['count']} commit(s) ahead of baseline "
+                        f"{check.get('baseline', '')}")
+            if detail:
+                observed += f" ({detail})"
+        else:
+            observed = detail or "commit count unreadable"
+    elif name == "scope":
+        violations = check.get("violations") or []
+        if violations:
+            shown = ", ".join(str(v) for v in list(violations)[:10])
+            if len(violations) > 10:
+                shown += f" (+{len(violations) - 10} more)"
+            observed = f"out-of-scope changes: {shown}"
+        else:
+            observed = detail or "scope check failed"
+    elif name == "clean_tree":
+        observed = (f"uncommitted changes: {detail}" if detail
+                    else "working tree not clean")
+    else:
+        observed = detail or "check failed"
+    return observed[:_OBSERVED_MAX]
+
+
+def rejection_records(checks: Optional[list[dict[str, Any]]],
+                      evaluated_commit: str = "") -> list[dict[str, str]]:
+    """One structured record per failed check ([] when every check passed).
+
+    Each record: ``criterion`` (the failed criterion identifier), ``expected``
+    (the evidence the gate required), ``observed`` (the evidence it actually
+    got) and ``evaluated_commit`` (the commit the gate was looking at). All
+    four are non-empty for every record the gate produces on a real worktree.
+    """
+    out: list[dict[str, str]] = []
+    for c in checks or []:
+        if not isinstance(c, dict) or c.get("ok"):
+            continue
+        name = str(c.get("check", ""))
+        out.append({
+            "criterion": name,
+            "expected": CRITERION_EXPECTED.get(name, "the gate check passes"),
+            "observed": _observed_for_check(c),
+            "evaluated_commit": evaluated_commit,
+        })
+    return out
+
 
 #: Binaries the gate may install itself when a plan's check needs one that is
 #: absent (binary -> apt packages). The executor container runs as root with
@@ -341,7 +438,18 @@ class EvidenceGate:
         reason = "" if passed else "; ".join(
             f"{c['check']}: {c.get('detail', 'failed')}"
             for c in checks if not c.get("ok"))
+        rejections: list[dict[str, str]] = []
+        if not passed:
+            # the commit the gate evaluated: HEAD of the worktree it just
+            # measured. Best-effort — a worktree whose HEAD cannot be read
+            # still gets its rejection records, with an empty commit.
+            try:
+                evaluated_commit = self.wt.head_commit(worktree)
+            except Exception:  # noqa: BLE001
+                evaluated_commit = ""
+            rejections = rejection_records(checks, evaluated_commit)
         return {"passed": passed, "reason": reason[:1000], "checks": checks,
+                "rejections": rejections,
                 "root_cause": "" if passed else environment_root_cause(checks),
                 "changed_files": changed}
 
