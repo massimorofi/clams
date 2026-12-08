@@ -12,7 +12,8 @@ is read-only. Poison payloads go to the DLQ, same as the gateway's outbound
 discipline.
 
 Commands: ``/help`` ``/status`` ``/workflows`` ``/replan <id>``
-``/cancel <id>`` ``/logs <id>`` ``/pause`` ``/resume``.
+``/cancel <id>`` ``/logs <id>`` ``/answer <question_id> <n|text>``
+``/questions`` ``/pause`` ``/resume``.
 """
 from __future__ import annotations
 
@@ -50,6 +51,8 @@ HELP = (
     "/replan <workflow_id> — re-plan a failed/blocked/review/running workflow\n"
     "/cancel <workflow_id> — cancel a workflow and its unfinished tasks\n"
     "/logs <workflow_id> — last events of a workflow's timeline\n"
+    "/questions — open executor questions awaiting an answer\n"
+    "/answer <question_id> <n|text> — answer by option number or free text\n"
     "/pause | /resume — pause or resume scheduling\n"
     "Commands are queued like UI commands and applied by the planner."
 )
@@ -57,8 +60,8 @@ HELP = (
 
 def handle_text(conn: sqlite3.Connection, text: str) -> str:
     """Interpret one inbound message; returns the reply text."""
-    from ..db import (repo_commands, repo_events, repo_runtime,
-                      repo_workflows)
+    from ..db import (repo_commands, repo_events, repo_questions,
+                      repo_runtime, repo_workflows)
 
     text = (text or "").strip()
     if not text.startswith("/"):
@@ -135,6 +138,63 @@ def handle_text(conn: sqlite3.Connection, text: str) -> str:
             msg = (r["message"] or "").replace("\n", " ")[:90]
             lines.append(f"{(r['ts'] or '')[11:19]} {r['level']:5} {msg}")
         return f"{head} — last {len(rows)} event(s):\n" + "\n".join(lines)
+
+    if cmd == "/questions":
+        rows = repo_questions.list_open(conn)
+        if not rows:
+            return "No open questions."
+        blocks = []
+        for r in rows:
+            try:
+                options = json.loads(r["options"]) if r["options"] else []
+            except (ValueError, TypeError):
+                options = []
+            lines = [f"#{r['question_id']} (task {r['task_id'][:8]})",
+                     r["question"] or ""]
+            for i, opt in enumerate(options, 1):
+                lines.append(f"  {i}. {opt}")
+            blocks.append("\n".join(lines))
+        return ("Open questions:\n\n" + "\n\n".join(blocks) +
+                "\n\nAnswer with /answer <id> <n|text>.")
+
+    if cmd == "/answer":
+        if not args:
+            return "Usage: /answer <question_id> <n|text>"
+        qid_str, _, answer_text = args.partition(" ")
+        answer_text = answer_text.strip()
+        if not answer_text:
+            return "Usage: /answer <question_id> <n|text>"
+        try:
+            qid = int(qid_str)
+        except ValueError:
+            return f"question_id must be a number, got {qid_str!r}"
+        q = conn.execute(
+            "SELECT * FROM questions WHERE question_id=?", (qid,)).fetchone()
+        if q is None:
+            return f"Unknown question {qid}"
+        if q["status"] != "open":
+            # Race-safe: the question may have been answered/expired/cancelled
+            # elsewhere (e.g. the UI) between listing and answering. Reply with
+            # an error and change no state — no command is queued.
+            return f"question {qid} already {q['status']}"
+        try:
+            options = json.loads(q["options"]) if q["options"] else []
+        except (ValueError, TypeError):
+            options = []
+        answer = answer_text
+        if answer_text.isdigit() and options:
+            n = int(answer_text)
+            if 1 <= n <= len(options):
+                answer = options[n - 1]
+            else:
+                return (f"question {qid} has {len(options)} option(s); "
+                        f"choose 1-{len(options)} or answer with free text.")
+        cid = repo_commands.insert_command(
+            conn, "answer", {"question_id": qid, "answer": answer},
+            "telegram", target=str(qid))
+        conn.commit()
+        return (f"Answer queued (command #{cid}) for question {qid}: "
+                f"{answer!r} — the planner will resume the task.")
 
     if cmd in ("/pause", "/resume"):
         cid = repo_commands.insert_command(conn, cmd[1:], {}, "telegram")
