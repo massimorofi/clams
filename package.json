@@ -1,0 +1,9 @@
+{
+  "name": "clams",
+  "version": "2.0.0",
+  "private": true,
+  "description": "npm entry point for the Clams test gate: `npm test -- <selector>` runs `pytest -k <selector>`.",
+  "scripts": {
+    "test": "pytest -k"
+  }
+}
