@@ -49,4 +49,10 @@ if ! grep -Eq '@keyframes[[:space:]]+[A-Za-z0-9_-]*([Ss]pin|[Rr]otate)' "$messag
   fi
 fi
 
+# 5. The message source must be free of leftover git conflict markers.
+if grep -qE '^(<{7}|={7}|>{7})( |$)' "$message_file"; then
+  fail "git conflict markers left in $message_file"
+fi
+
 echo "PASS: $message_file references the gif '$gif_src' and defines a spin/rotate/animation rule."
+exit 0

@@ -63,4 +63,12 @@ if ! tr '\n' ' ' < "$css_file" | grep -Eq '\.workflow-info *\{[^}]*display: *fle
   fail ".workflow-info box is not styled as a block-level flex container in $css_file"
 fi
 
+# 5. Neither verified file may contain leftover git conflict markers.
+for f in "$info_file" "$css_file"; do
+  if grep -qE '^(<{7}|={7}|>{7})( |$)' "$f"; then
+    fail "git conflict markers left in $f"
+  fi
+done
+
 echo "PASS: $info_file renders Name, Status and Description as separate labeled block elements ($field_count fields, $styled_count styled elements), styled as blocks in $css_file."
+exit 0

@@ -39,5 +39,10 @@ case "$src_path" in
 esac
 [ -f "$asset" ] || fail "logo asset referenced as '$src_path' not found at $asset"
 
+# 4. The header source must be free of leftover git conflict markers.
+if grep -qE '^(<{7}|={7}|>{7})( |$)' "$header_file"; then
+  fail "git conflict markers left in $header_file"
+fi
+
 echo "PASS: $header_file renders the Claudio logo <img src=\"$src_path\"> before the 'Claudio UI' text; asset exists at $asset."
 exit 0

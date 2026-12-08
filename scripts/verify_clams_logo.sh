@@ -37,5 +37,10 @@ if ! grep -q 'Clams' "$header_file" || ! grep -q '>v2<' "$header_file"; then
   fail "'Clams v2' text no longer found in $header_file"
 fi
 
+# 5. The header source must be free of leftover git conflict markers.
+if grep -qE '^(<{7}|={7}|>{7})( |$)' "$header_file"; then
+  fail "git conflict markers left in $header_file"
+fi
+
 echo "PASS: $header_file uses the Clams logo <img> and no longer contains the ◈ glyph."
 exit 0
