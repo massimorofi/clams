@@ -22,6 +22,15 @@ succeeds. A failed rerun leaves the learning exactly as it was — still
 ``pending`` — and records the verification outcome in ``verification`` so
 the operator can see why the action did not close.
 
+A validated learning may additionally carry **applicability context** in the
+``applicability`` column: where the lesson applies (affected ``paths`` and
+``symbols``), which ``tool``/``command`` it was earned under, and the
+``failure_kind`` it guards against. :func:`applicability_matches` decides
+whether one learning's context fits a candidate task's context, and
+:func:`select_applicable_learnings` runs that match over the store so
+retrieval can offer only the learnings that actually apply to a task
+(a learning without applicability context matches no task).
+
 Write helpers deliberately do **not** commit: connections are opened with
 ``isolation_level=None`` (autocommit), and callers may run inside a larger
 transaction where a stray COMMIT would break atomicity.
@@ -51,9 +60,9 @@ STATUSES = (STATUS_PENDING, STATUS_DONE)
 #: treats NULLs as distinct, so rows with a NULL ``external_id`` (every row
 #: predating the column, and any internal learning) are never deduped against
 #: each other. The verification columns (``invocation``, ``settings``,
-#: ``verification``) are added on top of migration 026 by
-#: :func:`_ensure_columns`, so a table rebuilt by the migration self-heals on
-#: the next helper call.
+#: ``verification``) and the applicability column (``applicability``) are
+#: added on top of migration 026 by :func:`_ensure_columns`, so a table
+#: rebuilt by the migration self-heals on the next helper call.
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,6 +75,7 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     invocation TEXT,
     settings TEXT,
     verification TEXT,
+    applicability TEXT,
     UNIQUE(source, external_id)
 )
 """
@@ -77,6 +87,7 @@ _LATER_COLUMNS = (
     ("invocation", "TEXT"),     # the original failing invocation, rerun to verify
     ("settings", "TEXT"),       # learned settings (JSON) applied on the rerun
     ("verification", "TEXT"),   # last verification outcome (JSON)
+    ("applicability", "TEXT"),  # where the lesson applies (JSON context)
 )
 
 _INDEXES = (
@@ -167,6 +178,156 @@ def _load_json(value: Any) -> Any:
         return value
 
 
+# ------------------------------------------------------- applicability context
+
+#: List-valued dimensions of an applicability context: where the lesson applies.
+_APPLICABILITY_LIST_KEYS = ("paths", "symbols")
+
+#: Scalar dimensions: which tool/command earned the lesson, and what kind of
+#: failure it guards against.
+_APPLICABILITY_TEXT_KEYS = ("tool", "command", "failure_kind")
+
+#: Every dimension a stored applicability context may carry.
+APPLICABILITY_KEYS = _APPLICABILITY_LIST_KEYS + _APPLICABILITY_TEXT_KEYS
+
+
+def _norm_path(value: Any) -> str:
+    """Canonical form of one path/glob entry for comparison."""
+    return str(value or "").strip().replace("\\", "/").rstrip("/")
+
+
+def _norm_applicability(applicability: Any) -> Optional[str]:
+    """Normalise an applicability context to JSON text for storage.
+
+    Accepts a dict (or a JSON object string) carrying any of
+    :data:`APPLICABILITY_KEYS`: ``paths``/``symbols`` are lists of strings,
+    ``tool``/``command``/``failure_kind`` single strings. Empty entries and
+    unknown keys are dropped; ``None``/empty stays NULL.
+    """
+    if applicability is None:
+        return None
+    if isinstance(applicability, str):
+        applicability = _load_json(applicability)
+    if not isinstance(applicability, dict):
+        return None
+    clean: dict[str, Any] = {}
+    for key in _APPLICABILITY_LIST_KEYS:
+        values = applicability.get(key)
+        if values is None or isinstance(values, str):
+            values = [values] if values else []
+        items = []
+        for item in values:
+            text = str(item or "").strip()
+            if text and text not in items:
+                items.append(text)
+        if items:
+            clean[key] = items
+    for key in _APPLICABILITY_TEXT_KEYS:
+        text = str(applicability.get(key) or "").strip()
+        if text:
+            clean[key] = text
+    return json.dumps(clean) if clean else None
+
+
+def applicability_of(learning: Any) -> dict:
+    """The applicability context of a learning row (``{}`` when it has none).
+
+    Accepts a row dict (``applicability`` column, JSON text or already
+    parsed) or a bare applicability dict/string.
+    """
+    if isinstance(learning, dict) and "applicability" in learning:
+        value = learning.get("applicability")
+    else:
+        value = learning
+    parsed = _load_json(value)
+    if isinstance(parsed, dict):
+        return {k: v for k, v in parsed.items() if k in APPLICABILITY_KEYS}
+    return {}
+
+
+def _as_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    return [str(v).strip() for v in value if str(v or "").strip()]
+
+
+def _path_matches(learning_path: str, task_path: str) -> bool:
+    """One learning path/glob applies to one task path/glob.
+
+    Equal, glob-matching in either direction, or a directory prefix on a
+    path-segment boundary (``src/db`` applies to ``src/db/repo.py``).
+    """
+    import fnmatch
+
+    a, b = _norm_path(learning_path), _norm_path(task_path)
+    if not a or not b:
+        return False
+    if a == b or fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a):
+        return True
+    return a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _command_matches(learning_command: str, task_command: str) -> bool:
+    """The learning's command applies to the task's command.
+
+    Equal after whitespace normalisation, or the learning's command tokens
+    all appear in the task's command (``pytest tests/unit`` fits
+    ``python -m pytest tests/unit -q``).
+    """
+    a = str(learning_command or "").split()
+    b = str(task_command or "").split()
+    if not a or not b:
+        return False
+    return a == b or set(a) <= set(b) or set(b) <= set(a)
+
+
+def applicability_matches(applicability: Any, task_context: Any) -> bool:
+    """True when a learning's applicability context fits a candidate task.
+
+    ``task_context`` is a dict with any of :data:`APPLICABILITY_KEYS` (see
+    :func:`clams.planner.patch_classifier.task_applicability_context`).
+    Each dimension the *learning* declares must be satisfied: when the task
+    also declares that dimension they must intersect (paths glob/prefix,
+    symbols overlap, tool/failure_kind equal case-insensitively, command
+    token overlap); when the task leaves it out the dimension is
+    unconstrained and passes. A learning with **no** applicability context
+    matches no task — there is nothing to match it on.
+    """
+    context = applicability_of(applicability)
+    if not context:
+        return False
+    task = task_context if isinstance(task_context, dict) else {}
+
+    task_paths = _as_list(task.get("paths"))
+    if task_paths:
+        learn_paths = _as_list(context.get("paths"))
+        if learn_paths and not any(
+                _path_matches(lp, tp)
+                for lp in learn_paths for tp in task_paths):
+            return False
+    task_symbols = _as_list(task.get("symbols"))
+    if task_symbols:
+        learn_symbols = _as_list(context.get("symbols"))
+        if learn_symbols and not set(learn_symbols) & set(task_symbols):
+            return False
+    task_tool = str(task.get("tool") or "").strip().lower()
+    learn_tool = str(context.get("tool") or "").strip().lower()
+    if task_tool and learn_tool and task_tool != learn_tool:
+        return False
+    task_command = str(task.get("command") or "").strip()
+    learn_command = str(context.get("command") or "").strip()
+    if task_command and learn_command and not _command_matches(
+            learn_command, task_command):
+        return False
+    task_kind = str(task.get("failure_kind") or "").strip().lower()
+    learn_kind = str(context.get("failure_kind") or "").strip().lower()
+    if task_kind and learn_kind and task_kind != learn_kind:
+        return False
+    return True
+
+
 def _validate(source: str, status: str, text: str) -> tuple[str, str, str]:
     source = str(source or "").strip().lower()
     if source not in SOURCES:
@@ -192,7 +353,8 @@ def insert_learning(conn: sqlite3.Connection, source: str, text: str,
                     created_at: Optional[str] = None,
                     external_id: Optional[str] = None,
                     invocation: Optional[str] = None,
-                    settings: Any = None) -> int:
+                    settings: Any = None,
+                    applicability: Any = None) -> int:
     """Record one learning from one of the two Claudio agents; returns its id.
 
     ``external_id`` is the caller's external dedupe key: a repeat of the same
@@ -203,15 +365,19 @@ def insert_learning(conn: sqlite3.Connection, source: str, text: str,
     ``invocation`` and ``settings`` retain how the learning was earned — the
     original failing invocation and the settings learned with it — so the
     action flow can rerun them before closing the learning out.
+
+    ``applicability`` attaches the context the lesson applies to (affected
+    ``paths``/``symbols``, ``tool``/``command``, ``failure_kind``) so
+    retrieval can match the learning to candidate tasks.
     """
     source, status, text = _validate(source, status, text)
     _ensure_columns(conn)
     cur = conn.execute(
         f"INSERT INTO {TABLE}(source, external_id, text, status, created_at,"
-        " invocation, settings) VALUES(?,?,?,?,?,?,?)",
+        " invocation, settings, applicability) VALUES(?,?,?,?,?,?,?,?)",
         (source, _norm_external_id(external_id), text, status,
          created_at or now_s(), _norm_invocation(invocation),
-         _norm_settings(settings)))
+         _norm_settings(settings), _norm_applicability(applicability)))
     return int(cur.lastrowid)
 
 
@@ -219,14 +385,15 @@ def insert_learning_once(conn: sqlite3.Connection, source: str, text: str,
                          external_id: str, status: str = STATUS_PENDING,
                          created_at: Optional[str] = None,
                          invocation: Optional[str] = None,
-                         settings: Any = None) -> Optional[int]:
+                         settings: Any = None,
+                         applicability: Any = None) -> Optional[int]:
     """Deduplicated insert: ``ON CONFLICT(source, external_id) DO NOTHING``.
 
     Returns the new row's id, or ``None`` when a learning with the same
     ``(source, external_id)`` already exists (nothing was inserted).
     ``external_id`` is required: NULL external ids never conflict, so a
     dedupe insert without one would silently degrade to a plain insert.
-    ``invocation``/``settings`` are retained exactly as by
+    ``invocation``/``settings``/``applicability`` are retained exactly as by
     :func:`insert_learning` when a row is actually inserted.
     """
     source, status, text = _validate(source, status, text)
@@ -236,11 +403,28 @@ def insert_learning_once(conn: sqlite3.Connection, source: str, text: str,
     _ensure_columns(conn)
     cur = conn.execute(
         f"INSERT INTO {TABLE}(source, external_id, text, status, created_at,"
-        " invocation, settings) VALUES(?,?,?,?,?,?,?)"
+        " invocation, settings, applicability) VALUES(?,?,?,?,?,?,?,?)"
         " ON CONFLICT(source, external_id) DO NOTHING",
         (source, external_id, text, status, created_at or now_s(),
-         _norm_invocation(invocation), _norm_settings(settings)))
+         _norm_invocation(invocation), _norm_settings(settings),
+         _norm_applicability(applicability)))
     return int(cur.lastrowid) if cur.rowcount else None
+
+
+def record_applicability(conn: sqlite3.Connection, learning_id: int,
+                         applicability: Any) -> bool:
+    """Attach applicability context to a recorded learning; ``False`` when
+    the id is unknown.
+
+    Lets a learning be validated first and completed with its context later
+    (the paths/symbols a lesson applies to are often only known once the
+    fix has landed). Passing ``None``/empty clears the stored context.
+    """
+    _ensure_columns(conn)
+    cur = conn.execute(
+        f"UPDATE {TABLE} SET applicability=? WHERE id=?",
+        (_norm_applicability(applicability), int(learning_id)))
+    return cur.rowcount > 0
 
 
 def record_invocation(conn: sqlite3.Connection, learning_id: int,
@@ -268,7 +452,7 @@ def get_learning(conn: sqlite3.Connection, learning_id: int) -> Optional[dict]:
     _ensure_columns(conn)
     row = conn.execute(
         f"SELECT id, source, external_id, text, status, created_at,"
-        f" invocation, settings, verification"
+        f" invocation, settings, verification, applicability"
         f" FROM {TABLE} WHERE id=?",
         (int(learning_id),)).fetchone()
     return dict(row) if row is not None else None
@@ -432,7 +616,7 @@ def list_learnings(conn: sqlite3.Connection, status: Optional[str] = None,
     """Learnings newest first; ``status``/``source`` ``None`` means no filter."""
     _ensure_columns(conn)
     sql = f"SELECT id, source, external_id, text, status, created_at," \
-          f" invocation, settings, verification" \
+          f" invocation, settings, verification, applicability" \
           f" FROM {TABLE}"
     clauses: list[str] = []
     params: list[object] = []
@@ -465,3 +649,29 @@ def aggregate_improvements(conn: sqlite3.Connection,
     items.sort(key=lambda d: (str(d.get("created_at") or ""), int(d["id"])),
                reverse=True)
     return items
+
+
+def select_applicable_learnings(conn: sqlite3.Connection,
+                                task_context: dict,
+                                *,
+                                source: Optional[str] = None,
+                                status: str = STATUS_DONE,
+                                limit: Optional[int] = None) -> list[dict]:
+    """Validated learnings whose applicability context matches ``task_context``.
+
+    Retrieval half of the applicability feature: given the context of a
+    candidate task (paths/symbols it touches, tool/command it runs, failure
+    kind it addresses — see
+    :func:`clams.planner.patch_classifier.task_applicability_context`),
+    return the learnings that actually apply to it, newest first.
+
+    ``status`` defaults to ``done`` — only *validated* learnings are offered,
+    a pending lesson has not proven itself yet. A learning with no
+    applicability context matches nothing and is never returned. ``source``
+    restricts to one agent; ``limit`` caps the result size.
+    """
+    candidates = list_learnings(conn, status=status, source=source)
+    matched = [row for row in candidates
+               if applicability_matches(row.get("applicability"),
+                                        task_context)]
+    return matched[:int(limit)] if limit else matched
