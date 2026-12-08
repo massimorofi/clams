@@ -23,6 +23,7 @@ from ..claudio_client import (ChatResponse, ClaudioClient, ClaudioError,
                               ClaudioUnavailable, SessionNotFound)
 from ..context.sessions import EXECUTOR_SCOPE
 from ..context.workspace import WorkflowLock
+from . import budget as budget_mod
 from . import evidence as evidence_mod
 from .evidence import EvidenceGate
 from .worktree import WorktreeManager
@@ -153,6 +154,12 @@ class ExecutorRunner:
         self.usage_sink = usage_sink
         #: every usage row this runner wrote, in call order (tests + forensics)
         self.usage_rows: list[dict] = []
+        # Cumulative transcript usage per executor session. Once a session's
+        # total crosses the warn threshold, the next prompt for that session
+        # carries a budget warning (keep output compact / redirect to files).
+        # Configured off Settings when the operator added the fields; the
+        # module defaults apply otherwise.
+        self.transcript = budget_mod.TranscriptBudget.from_settings(settings)
 
     # ------------------------------------------------------------------ setup
     def startup(self) -> None:
@@ -521,6 +528,22 @@ class ExecutorRunner:
         except Exception:  # noqa: BLE001
             pass
 
+    def _executor_prompt(self, brief: contracts.Brief, session_ref: str) -> str:
+        """The task prompt, with the transcript-budget warning appended.
+
+        The warning is injected into the executor's context (the prompt)
+        whenever the session's cumulative transcript usage has crossed the
+        configured threshold — before the practical size budget is reached —
+        so the agent can switch to compact output / file redirection while
+        there is still room to finish. A rolled-over session has a fresh
+        transcript, so its usage starts at zero again.
+        """
+        text = build_prompt(brief)
+        warning = self.transcript.warning_for(session_ref)
+        if warning:
+            text = f"{text}\n\n{warning}"
+        return text
+
     def run_task(self, msg: contracts.TaskDispatch, d: Delivered) -> None:
         brief = msg.brief
         per_wf = self._per_workflow
@@ -572,8 +595,9 @@ class ExecutorRunner:
                 # no duration timeout: a complex task runs as long as it keeps
                 # emitting heartbeats; the agent's own max_turns bounds the work.
                 # Death is detected planner-side (heartbeat silence), not here.
+                prompt = self._executor_prompt(brief, session_ref)
                 try:
-                    resp = self._chat(msg, build_prompt(brief), session_ref,
+                    resp = self._chat(msg, prompt, session_ref,
                                       session_gen, worktree, cold_start=0)
                 except SessionNotFound as exc:
                     # The stored ref is dead (pruned, lost when the agent
@@ -597,10 +621,17 @@ class ExecutorRunner:
                     self._stop_heartbeat(hb)
                     hb = self._start_heartbeat(msg, session_ref)
                     cold_start = 1
-                    resp = self._chat(msg, build_prompt(brief), session_ref,
+                    # the rolled session has an empty transcript: rebuild the
+                    # prompt against the new session's (zero) budget usage
+                    prompt = self._executor_prompt(brief, session_ref)
+                    resp = self._chat(msg, prompt, session_ref,
                                       session_gen, worktree, cold_start=1)
                 final = resp.final_output
                 usage = dict(resp.usage or {})
+                # the exchange itself is transcript: prompt + answer chars
+                # accumulate onto the session's cumulative usage
+                self.transcript.add(session_ref,
+                                    len(prompt) + len(final or ""))
             except ClaudioUnavailable as exc:      # subclass: must come first
                 self._stop_heartbeat(hb)
                 self._emit_result(msg, "failed", session_ref=session_ref,
@@ -648,6 +679,10 @@ class ExecutorRunner:
                                 scope_base=base,
                                 checkpoint_sha=checkpoint_before or None,
                                 decision_event=self._decision_event(msg, final))
+            # the gate's command output is transcript too; spilled output
+            # counts at its full size (output_chars), not the bounded excerpt
+            self.transcript.add(session_ref,
+                                budget_mod.evidence_output_chars(evidence))
             outcome = "success" if evidence["passed"] else "failed"
             gate_code = "" if outcome == "success" else \
                 evidence_mod.gate_error_code(evidence)

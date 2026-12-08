@@ -218,6 +218,12 @@ class EvidenceGate:
             entry["output_tail"] = output
             return
         entry["output_tail"] = output[-OUTPUT_TAIL_LIMIT:]
+        # Full size of the command's output, recorded even when the spill
+        # itself fails: the transcript keeps only the bounded excerpt, but
+        # the session still produced all of it, and the per-session
+        # transcript budget (executor.budget) accounts spilled output at
+        # this size so a verbose session warns before it outgrows the agent.
+        entry["output_chars"] = len(output)
         try:
             self.scratch_dir.mkdir(parents=True, exist_ok=True)
             path = self.scratch_dir / f"run{cmd_index}-{uuid.uuid4().hex[:12]}.txt"
