@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..context.workspace import WORKSPACE_PREFIX
+from .provision import warm_dependency_cache
 
 log = logging.getLogger("clams.worktree")
 
@@ -267,6 +268,22 @@ class WorktreeManager:
         # gitdir under the clone — both must be writable by its uid
         self._chown(clone)
         self._chown(path)
+        # Warm the shared dependency caches for the new tree (issue #309) so
+        # the gate's install steps hit a warm cache instead of re-downloading
+        # the world on every attempt. Best-effort: a failed or slow warm is
+        # logged, never fatal, and it never dirties the worktree. Only the
+        # create path pays it — a reused per_workflow tree was warmed when it
+        # was first cut.
+        try:
+            for w in warm_dependency_cache(path):
+                if w.get("skipped"):
+                    log.debug("dep-cache warm %s skipped in %s: %s",
+                              w["manager"], path, w["skipped"])
+                elif not w.get("ok"):
+                    log.warning("dep-cache warm %s failed in %s",
+                                w["manager"], path)
+        except Exception as exc:  # noqa: BLE001 - warming is best-effort
+            log.warning("dep-cache warm errored in %s: %s", path, exc)
         return path, branch
 
     def remove(self, repo: str, task_id: str, attempt: int,

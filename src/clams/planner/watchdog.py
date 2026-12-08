@@ -75,11 +75,42 @@ class Watchdog:
         self._last_probe = now
         return self.probe(conn)
 
+    def _safe(self, fn) -> bool:
+        """Run one probe; an exception is a failure, never a crash.
+
+        The probe is self-contained (issue #330): it must return a verdict
+        even when the state it inspects is missing or raises — a dead bus,
+        an unreachable health endpoint, a data dir that does not exist in
+        this checkout. One wedged dependency used to take the whole probe
+        (and with it the pause/resume ladder) down with it.
+        """
+        try:
+            return bool(fn())
+        except Exception:  # noqa: BLE001 - a failing probe is a "fail", not a crash
+            return False
+
+    def _disk_target(self) -> str:
+        """Filesystem path for the disk probe, guaranteed to exist.
+
+        ``disk_path`` (the deployment data dir) may not exist in the current
+        checkout — walking up to the nearest existing ancestor keeps the
+        probe measuring real free space instead of dying on a missing dir.
+        """
+        path = self.disk_path or "."
+        while path and not os.path.exists(path):
+            parent = os.path.dirname(path)
+            if parent == path:
+                break
+            path = parent
+        return path if os.path.exists(path) else "."
+
     def probe(self, conn) -> dict:
         results: dict[str, str] = {}
-        results["redis"] = "ok" if self.bus.ping() else "fail"
-        results["claudio_planner"] = "ok" if (self.cp is None or self.cp.health()) else "fail"
-        results["claudio_executor"] = "ok" if (self.ce is None or self.ce.health()) else "fail"
+        results["redis"] = "ok" if self._safe(self.bus.ping) else "fail"
+        results["claudio_planner"] = "ok" if self._safe(
+            lambda: self.cp is None or self.cp.health()) else "fail"
+        results["claudio_executor"] = "ok" if self._safe(
+            lambda: self.ce is None or self.ce.health()) else "fail"
         live = repo_executors.live_executors(
             conn, max_idle_s=3 * self.s.executor_alive_interval_s)
         results["executors"] = "ok" if live else "fail"
@@ -88,17 +119,21 @@ class Watchdog:
             "fail" if age is not None and age > self.s.oldest_ready_alert_s
             else "ok")
         results["outbox"] = "fail" if repo_outbox.dead_count(conn) else "ok"
-        dlq_len = self.bus.xlen(self.s.stream_dlq)
-        results["dlq"] = "fail" if dlq_len else "ok"
-        free_mb = shutil.disk_usage(self.disk_path).free // (1024 * 1024)
-        results["disk"] = "ok" if free_mb >= self.s.min_free_disk_mb else "fail"
-        results["model_server"] = "ok" if self._probe_model_server() else "fail"
-        results["db_size"] = (
-            "ok" if self._db_size_mb() <= self.s.max_db_size_mb else "fail")
+        # an unreadable DLQ cannot be proven empty: fail, never crash
+        results["dlq"] = "ok" if self._safe(
+            lambda: self.bus.xlen(self.s.stream_dlq) == 0) else "fail"
+        results["disk"] = "ok" if self._safe(self._disk_ok) else "fail"
+        results["model_server"] = "ok" if self._safe(
+            self._probe_model_server) else "fail"
+        results["db_size"] = "ok" if self._safe(self._db_size_ok) else "fail"
         results["replans"] = "ok" if not self._replans_at_cap(conn) else "fail"
         # daily integrity quick-check
         last = get_runtime_state(conn, KEY_LAST_INTEGRITY)
-        if last is None or time.time() - float(last) > 86400:
+        try:
+            due = last is None or time.time() - float(last) > 86400
+        except (TypeError, ValueError):
+            due = True          # corrupt stamp: re-check rather than crash
+        if due:
             ok = db_integrity_ok(conn)
             results["db_integrity"] = "ok" if ok else "fail"
             set_runtime_state(conn, KEY_LAST_INTEGRITY, str(int(time.time())))
@@ -151,6 +186,13 @@ class Watchdog:
             return httpx.get(probe, timeout=5.0).status_code < 500
         except Exception:
             return False
+
+    def _disk_ok(self) -> bool:
+        free_mb = shutil.disk_usage(self._disk_target()).free // (1024 * 1024)
+        return free_mb >= self.s.min_free_disk_mb
+
+    def _db_size_ok(self) -> bool:
+        return self._db_size_mb() <= self.s.max_db_size_mb
 
     def _db_size_mb(self) -> float:
         total = 0

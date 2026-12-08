@@ -759,6 +759,14 @@ def is_environment_blocked(row: Any) -> bool:
 #: critically failing its health probe.
 INFRA_ERROR_CODES = ("claudio:unavailable",)
 
+#: inconclusive gate verdicts (truncated/partial output: the gate never saw
+#: a complete verdict). Like an infra fault this is not the agent's fault, so
+#: the rerun is free: the attempt is handed back and the next dispatch reuses
+#: the number — the budget is spent only on complete failing evidence (code
+#: failures). Mirrors ``executor.evidence.GATE_INCONCLUSIVE_ERROR_CODE``; the
+#: executor never touches the DB, so the literal is duplicated, not imported.
+INCONCLUSIVE_ERROR_CODES = ("gate:inconclusive",)
+
 
 def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,
               lease_token: str, outcome: str, gate_passed: bool,
@@ -772,7 +780,14 @@ def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,
     An *environment*-class error_code (a verification command whose binary is
     absent: exit 127 / "command not found") also skips the ladder, but lands on
     'blocked' with a root cause naming the missing command and its exit code
-    instead of 'failed' — the work was never wrong, the prerequisite is.
+    instead of 'failed' — the work was never wrong, the prerequisite is. The
+    remaining attempts are never spent on it, so the budget is untouched.
+
+    An *inconclusive* gate verdict (truncated/partial output: the gate never
+    saw a complete verdict) requeues for free like an infra fault: the attempt
+    counter is handed back unchanged, because a rerun — not the agent's work —
+    is what the evidence asks for. Only complete failing evidence (a code
+    failure) consumes the attempt budget.
     """
     row = get_task(conn, task_id)
     if row is None or row["attempt"] != attempt or row["lease_token"] != lease_token:
@@ -800,11 +815,14 @@ def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,
         dst = "success"
     elif outcome == "needs_input":
         dst = "waiting_input"
-    elif error_code.startswith(INFRA_ERROR_CODES):
-        # infra fault: free requeue, attempt preserved (give back the number
-        # claim_for_dispatch took at claim time). Deliberately NOT recorded in
-        # task_attempts: the attempt number is reused, so a row here would
-        # collide with — and suppress — the real result of the retried run.
+    elif (error_code.startswith(INFRA_ERROR_CODES)
+            or error_code.startswith(INCONCLUSIVE_ERROR_CODES)):
+        # infra fault or inconclusive gate verdict: free requeue, attempt
+        # preserved (give back the number claim_for_dispatch took at claim
+        # time) — neither is the agent's fault, so neither consumes the
+        # budget. Deliberately NOT recorded in task_attempts: the attempt
+        # number is reused, so a row here would collide with — and suppress —
+        # the real result of the retried run.
         extra["lease_token"] = None
         extra["lease_expires_at"] = None
         extra["executor_id"] = None
