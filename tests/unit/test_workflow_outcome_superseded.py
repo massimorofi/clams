@@ -19,8 +19,10 @@ as superseded when the workflow has a 'replan' event appended after the row
 went terminal.
 
 In-plan rows are untouched: a failed row that IS in the current plan still
-yields 'failed', and the in-plan 'blocked' / 'cancelled' / 'done' rules are
-exactly what they were before.
+yields 'failed', and the in-plan 'blocked' rule is exactly what it was
+before. The in-plan 'cancelled' rule changed with #316: a cancelled required
+task alongside successes now yields 'failed' (the workflow did not deliver
+everything it planned); only an all-cancelled workflow still reads 'cancelled'.
 
 Runnable in a bare container: stdlib + clams.db.* only (no pydantic/httpx/
 fastapi/redis), and ``src`` is put on sys.path from ``__file__``.
@@ -237,7 +239,10 @@ def test_in_plan_cancelled_rows_still_read_cancelled():
     conn.close()
 
 
-def test_in_plan_success_plus_cancelled_is_done_and_all_success_is_done():
+def test_in_plan_success_plus_cancelled_is_failed_and_all_success_is_done():
+    """#316: 'done' requires every required task to have succeeded. A
+    cancelled in-plan row next to successes is undelivered planned work, so
+    the outcome is 'failed'; flipping it to success restores 'done'."""
     conn = fresh_db()
     wf = new_workflow(conn)
     a = mk(conn, wf, 1, "Alpha")
@@ -245,10 +250,29 @@ def test_in_plan_success_plus_cancelled_is_done_and_all_success_is_done():
     set_status(conn, a, "success")
     set_status(conn, b, "cancelled")
     store_plan(conn, wf, "Alpha", "Beta")
-    assert outcome(conn, wf) == "done"
+    assert outcome(conn, wf) == "failed"
+    assert [t["task_id"] for t in repo_tasks.workflow_failed_tasks(conn, wf)] \
+        == [b]
 
     set_status(conn, b, "success")
     assert outcome(conn, wf) == "done"
+    conn.close()
+
+
+def test_out_of_plan_cancelled_row_does_not_yield_failed():
+    """#316 companion: reconcile_plan rewrites superseded failed/blocked rows
+    to 'cancelled', so an out-of-plan cancelled row is stale bookkeeping, not
+    a cancelled required task — it must not poison the new plan's outcome."""
+    conn = fresh_db()
+    wf = new_workflow(conn)
+    a = mk(conn, wf, 1, "Alpha")
+    b = mk(conn, wf, 2, "Beta")
+    set_status(conn, a, "success")
+    set_status(conn, b, "cancelled")
+    store_plan(conn, wf, "Alpha")             # Beta dropped by the replan
+
+    assert outcome(conn, wf) == "done"
+    assert repo_tasks.workflow_failed_tasks(conn, wf) == []
     conn.close()
 
 

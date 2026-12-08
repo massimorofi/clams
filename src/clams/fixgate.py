@@ -76,6 +76,11 @@ CODE_REPLANS_EXHAUSTED = "replans_exhausted"
 #: Recorded when the workflow blocks because tasks are stranded (question
 #: expiry, or a dependency cascade) and a replan would discard successes.
 CODE_TASKS_STRANDED = "tasks_stranded"
+#: Recorded when the workflow fails because a *required* task ended cancelled
+#: (#316): the plan's work was not all delivered, and a replan would resurrect
+#: work an operator deliberately cancelled. ``blocking_task_id`` names the
+#: cancelled task and ``detail`` says why the workflow could not be done.
+CODE_REQUIRED_TASK_CANCELLED = "required_task_cancelled"
 
 
 @dataclass
