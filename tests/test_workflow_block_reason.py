@@ -24,6 +24,16 @@ from clams.planner import review as review_mod
 TOKEN = "test-token"
 
 
+@pytest.fixture(autouse=True)
+def no_planner_call(monkeypatch):
+    """These tests pin the block reason, not the suggestion: stub the Planner
+    call (now fired at the blocked transition) at its seam so no test ever
+    reaches the network."""
+    from clams.planner import suggestion as suggest_mod
+    monkeypatch.setattr(suggest_mod, "resolve_client",
+                        lambda settings, explicit=None: None)
+
+
 @pytest.fixture()
 def api_db(tmp_path):
     """One migrated DB shared by the direct repo handle and the API client."""

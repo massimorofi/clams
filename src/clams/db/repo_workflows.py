@@ -66,6 +66,41 @@ def ensure_block_reason_column(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE workflows ADD COLUMN block_reason_json TEXT")
 
 
+def ensure_planner_suggestion_column(conn: sqlite3.Connection) -> None:
+    """Add ``workflows.planner_suggestion`` if missing (idempotent).
+
+    The column carries the Planner's free-text 'how to move forward'
+    suggestion for a blocked workflow: produced at the blocked transition
+    from the recorded ``block_reason`` (see
+    :func:`clams.planner.suggestion.suggest_how_to_proceed`) and cleared
+    when the workflow is replanned, so it never outlives the block it
+    explains. Applied as an idempotent Python-side schema fixup from
+    :func:`clams.db.conn.migrate`, same no-numbered-migration pattern as
+    ``ensure_block_reason_column``. Existing rows receive NULL.
+    """
+    cols = {r["name"] for r in
+            conn.execute("PRAGMA table_info(workflows)").fetchall()}
+    if "planner_suggestion" not in cols:
+        conn.execute("ALTER TABLE workflows ADD COLUMN planner_suggestion TEXT")
+
+
+def set_planner_suggestion(conn: sqlite3.Connection, workflow_id: str,
+                           suggestion: Optional[str]) -> None:
+    """Record (or clear) the Planner's 'how to move forward' suggestion.
+
+    Stored as plain text in ``planner_suggestion`` alongside the structured
+    ``block_reason_json`` it was generated from: written at the blocked
+    transition once the Planner has reviewed the block, and cleared (pass
+    None) when a blocked workflow is replanned so a stale suggestion never
+    rides along into the next run. The control-plane API serves the column
+    as ``planner_suggestion`` on the workflow record.
+    """
+    conn.execute(
+        "UPDATE workflows SET planner_suggestion=?, updated_at=? "
+        "WHERE workflow_id=?",
+        (suggestion, utcnow_s(), workflow_id))
+
+
 def set_block_reason(conn: sqlite3.Connection, workflow_id: str,
                      step_id: Optional[str],
                      cause: Optional[str]) -> None:

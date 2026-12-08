@@ -801,8 +801,16 @@ def _add_block_reason(d: dict) -> None:
     field is served empty rather than invented. The raw
     ``block_reason_json`` column is always dropped, and non-blocked
     workflows carry no ``block_reason`` at all.
+
+    Alongside it a blocked workflow carries ``planner_suggestion`` — the
+    Planner's 'how to move forward' text produced from the block reason at
+    the blocked transition (``planner.suggestion.suggest_how_to_proceed``,
+    stored by ``repo_workflows.set_planner_suggestion``). It is served only
+    when non-empty (the Planner may have been unreachable when the block
+    happened), and the raw column is dropped for every other status.
     """
     raw = d.pop("block_reason_json", None)
+    suggestion = d.pop("planner_suggestion", None)
     if d.get("status") != "blocked":
         return
     reason = None
@@ -819,6 +827,8 @@ def _add_block_reason(d: dict) -> None:
         reason = {"step_id": str(fr.get("blocking_task_id") or ""),
                   "cause": str(fr.get("detail") or "")}
     d["block_reason"] = reason
+    if suggestion:
+        d["planner_suggestion"] = str(suggestion)
 
 
 def _add_failure_reason(d: dict) -> None:

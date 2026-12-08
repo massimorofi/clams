@@ -173,10 +173,14 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
         applied.append(f.name)
     # Python-side schema fixups (idempotent, no numbered SQL file): the
     # workflows.block_reason_json column recording why/where a workflow
-    # blocked. Local import: repo_workflows imports this module.
-    from .repo_workflows import ensure_block_reason_column
+    # blocked, and the workflows.planner_suggestion column carrying the
+    # Planner's 'how to move forward' suggestion for that block. Local
+    # import: repo_workflows imports this module.
+    from .repo_workflows import (ensure_block_reason_column,
+                                 ensure_planner_suggestion_column)
     with immediate(conn):
         ensure_block_reason_column(conn)
+        ensure_planner_suggestion_column(conn)
     return applied
 
 

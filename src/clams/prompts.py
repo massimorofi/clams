@@ -255,6 +255,23 @@ Proposals:
 {proposals}
 """
 
+BLOCK_SUGGESTION_DEFAULT = """You are Clams' planning agent. One of your \
+workflows is BLOCKED and needs a human decision before it can continue.
+
+Review the blocking issue below — the recorded block reason names the step \
+that blocked the run and the cause — and reply with a short 'how to move \
+forward' suggestion for the operator: what to check first, the most likely \
+fix, and the concrete next step (e.g. answer a pending question, fix the \
+environment and retry the step, replan with a narrower objective, or \
+abandon the goal). Be specific to this block; do not restate the goal.
+
+Reply with the suggestion text only — no JSON, no Markdown fence.
+
+Goal: {goal}
+Blocking step: {step_id}
+Cause: {cause}
+"""
+
 PROMPTS: dict[str, PromptSpec] = {
     "plan": PromptSpec(
         name="plan",
@@ -283,6 +300,19 @@ PROMPTS: dict[str, PromptSpec] = {
         placeholders=("prior",),
         default=REPLAN_DEFAULT,
         sample={"prior": "- [failed] task title"},
+    ),
+    "block_suggestion": PromptSpec(
+        name="block_suggestion",
+        label="Planner — blocked how-to-move-forward",
+        description="Sent to the planning agent when a workflow becomes "
+                    "blocked: it reviews the recorded block_reason "
+                    "(blocking step + cause) and replies with a 'how to "
+                    "move forward' suggestion stored on the workflow as "
+                    "planner_suggestion.",
+        placeholders=("goal", "step_id", "cause"),
+        default=BLOCK_SUGGESTION_DEFAULT,
+        sample={"goal": "sample goal", "step_id": "t-1",
+                "cause": "gate `pytest -q` exit 1"},
     ),
     "executor_task": PromptSpec(
         name="executor_task",
