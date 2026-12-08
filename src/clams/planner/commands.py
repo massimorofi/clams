@@ -82,9 +82,21 @@ def _apply(conn, row, *, adhoc_handler=None, gh_client=None,
         # incrementing the counter in review.review_workflow (bump_replans).
         prev_replans = repo_workflows.reset_replan_budget(
             conn, wf["workflow_id"], reason=f"operator_replan by {issuer}")
+        # The replan request hands the Planner's block suggestion back
+        # alongside the replan message: refreshing the stored column from the
+        # payload keeps the advice the operator saw at the block with the
+        # replan, and plan_workflow appends it to the replan context sent to
+        # the Planner (plan._planner_context). A payload without a suggestion
+        # leaves whatever the block transition stored untouched.
+        suggestion = str(payload.get("planner_suggestion") or "").strip()
+        if suggestion:
+            repo_workflows.set_planner_suggestion(conn, wf["workflow_id"],
+                                                  suggestion)
+        message = str(payload.get("message") or "").strip()
         repo_workflows.set_status(conn, wf["workflow_id"], "planning")
         repo_events.append_event(conn, "workflow", wf["workflow_id"], "info",
-                                 f"replan requested by {issuer}")
+                                 f"replan requested by {issuer}"
+                                 + (f": {message[:200]}" if message else ""))
         return {"workflow": wf["workflow_id"], "status": "planning",
                 "replan_budget_reset": prev_replans}
 

@@ -214,3 +214,114 @@ def test_non_blocked_workflow_detail_has_no_planner_suggestion(api_db):
     repo_workflows.set_status(api_db, wf, "running")
     detail = _workflow_detail(api_db, wf)
     assert "planner_suggestion" not in detail
+
+
+class RecordingGoodPlanner:
+    """Replies with a valid plan and records every prompt it was sent."""
+
+    def __init__(self):
+        self.prompts = []
+
+    def chat(self, message, **kw):
+        self.prompts.append(message)
+        return ChatResponse(run_id="r", session_id="s",
+                            final_output=GOOD_PLAN, usage={})
+
+
+def _replan_events(conn, workflow_id):
+    return [row["message"] for row in conn.execute(
+        "SELECT message FROM events WHERE scope='workflow' AND ref=? "
+        "ORDER BY event_id", (workflow_id,)).fetchall()]
+
+
+def test_replan_command_payload_refreshes_suggestion(api_db, stub_planner):
+    """The replan request payload passes planner_suggestion alongside the
+    replan message: the command handler stores it on the workflow record and
+    the message reaches the workflow timeline."""
+    from clams.db import repo_commands
+    from clams.planner.commands import drain_commands
+
+    wf, _ = _strand_one_task(api_db)
+    api_db.commit()
+    repo_commands.insert_command(
+        api_db, "replan",
+        {"message": "Operator requested a replan: re-read the goal.",
+         "planner_suggestion": "Forwarded from the UI: fix t2's gate first."},
+        "web-ui", target=wf)
+    assert drain_commands(api_db) == 1
+    row = repo_workflows.get_workflow(api_db, wf)
+    assert row["status"] == "planning"
+    # the payload's suggestion wins over the one stored at the block
+    assert row["planner_suggestion"] == "Forwarded from the UI: fix t2's gate first."
+    assert any(m.startswith("replan requested by web-ui: Operator requested")
+               for m in _replan_events(api_db, wf))
+
+
+def test_replan_command_without_suggestion_keeps_stored_one(api_db,
+                                                           stub_planner):
+    """A replan payload without planner_suggestion leaves the stored
+    suggestion untouched — the block transition's advice still rides along."""
+    from clams.db import repo_commands
+    from clams.planner.commands import drain_commands
+
+    wf, _ = _strand_one_task(api_db)
+    stored = repo_workflows.get_workflow(api_db, wf)["planner_suggestion"]
+    assert stored
+    api_db.commit()
+    repo_commands.insert_command(api_db, "replan", {}, "web-ui", target=wf)
+    assert drain_commands(api_db) == 1
+    row = repo_workflows.get_workflow(api_db, wf)
+    assert row["status"] == "planning"
+    assert row["planner_suggestion"] == stored
+
+
+def test_replan_message_to_planner_carries_suggestion(api_db, stub_planner):
+    """The replan prompt sent to the Planner carries the recorded suggestion
+    alongside the replan context, and a successful replan clears it."""
+    wf, _ = _strand_one_task(api_db)
+    suggestion = repo_workflows.get_workflow(api_db, wf)["planner_suggestion"]
+    assert suggestion
+    # the review path's memory-promotion hook leaves its transaction open on
+    # this connection (pre-existing); commit so the replan's BEGIN starts clean
+    api_db.commit()
+    s = Settings(_env_file=None)
+    planner = RecordingGoodPlanner()
+    assert plan_workflow(api_db, planner, s, wf, "o/r") == "running"
+    assert len(planner.prompts) == 1
+    prompt = planner.prompts[0]
+    assert "## Planner suggestion from the block" in prompt
+    assert suggestion in prompt
+    # consumed by the replan: cleared with the stale block reason
+    row = repo_workflows.get_workflow(api_db, wf)
+    assert row["planner_suggestion"] is None
+    assert row["block_reason_json"] is None
+
+
+def test_planning_block_replan_carries_suggestion_without_prior_tasks(api_db):
+    """A workflow that blocked during planning (no tasks, so no replan
+    context) still hands its suggestion to the Planner on the replan."""
+    s = Settings(_env_file=None)
+    pid = repo_projects.upsert_project(api_db, "o/r")
+    wf = repo_workflows.create_workflow(api_db, pid, "adhoc",
+                                        "unplanable goal")
+
+    class ScriptedP:
+        def __init__(self, replies):
+            self.replies = list(replies)
+            self.prompts = []
+
+        def chat(self, message, **kw):
+            self.prompts.append(message)
+            r = self.replies.pop(0)
+            return ChatResponse(run_id="r", session_id="s",
+                                final_output=r, usage={})
+
+    blocked = ScriptedP(["not json", "still not json",
+                         "Rewrite the goal as a decomposable objective."])
+    assert plan_workflow(api_db, blocked, s, wf, "o/r") == "blocked"
+    api_db.commit()
+    planner = RecordingGoodPlanner()
+    assert plan_workflow(api_db, planner, s, wf, "o/r") == "running"
+    prompt = planner.prompts[0]
+    assert "## Planner suggestion from the block" in prompt
+    assert "Rewrite the goal as a decomposable objective." in prompt

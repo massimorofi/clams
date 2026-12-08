@@ -151,23 +151,47 @@ def planner_session(conn, workflow_id: str) -> str:
     return sid
 
 
-def _planner_context(conn, workflow_id: str, prior, settings) -> str:
-    """Replan context: the workflow capsule, with the text summary as fallback.
+def _planner_context(conn, workflow_id: str, prior, settings,
+                     wf=None) -> str:
+    """Replan context: the workflow capsule, with the text summary as fallback,
+    plus the Planner's own block suggestion when the workflow carries one.
 
     The capsule is the same rolling summary the executor gets, so the planner is
     not handed a second, differently-worded account of the same history. The
     per-task text summary is only used while no capsule exists yet.
+
+    A workflow that blocked and is being replanned carries the Planner's 'how
+    to move forward' suggestion recorded at the block
+    (``planner.suggestion.suggest_how_to_proceed``, refreshed from the replan
+    command payload by ``planner.commands``). It rides along with the replan
+    message so the planning conversation continues from the advice it already
+    gave instead of re-deriving it; a successful replan clears it, so it is
+    handed exactly once.
     """
-    if not prior:
-        return ""
-    from ..commands import context_capsule_for
-    capsule = context_capsule_for(conn, workflow_id,
-                                  max_chars=getattr(
-                                      settings, "context_max_wire_bytes", 6144))
-    if capsule.strip():
-        return f"\n\n## Workflow context\n{capsule}\n"
-    lines = [_prior_task_line(t) for t in prior]
-    return prompts.render(conn, "plan_replan", prior="\n".join(lines))
+    ctx = ""
+    if prior:
+        from ..commands import context_capsule_for
+        capsule = context_capsule_for(conn, workflow_id,
+                                      max_chars=getattr(
+                                          settings, "context_max_wire_bytes", 6144))
+        if capsule.strip():
+            ctx = f"\n\n## Workflow context\n{capsule}\n"
+        else:
+            lines = [_prior_task_line(t) for t in prior]
+            ctx = prompts.render(conn, "plan_replan", prior="\n".join(lines))
+    if wf is None:
+        wf = repo_workflows.get_workflow(conn, workflow_id)
+    suggestion = ""
+    if wf is not None:
+        try:
+            if "planner_suggestion" in wf.keys():
+                suggestion = str(wf["planner_suggestion"] or "")
+        except AttributeError:  # pragma: no cover - plain dict in tests
+            suggestion = str(getattr(wf, "planner_suggestion", "") or "")
+    if suggestion.strip():
+        ctx += ("\n\n## Planner suggestion from the block\n"
+                f"{suggestion.strip()}\n")
+    return ctx
 
 
 def _deterministic_replan(conn, workflow_id: str, wf, settings) -> str:
@@ -268,7 +292,7 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
     # replan context: the prior task set is superseded by the new plan (§8:
     # the planner receives goal + prior results so it does not redo successes)
     prior = repo_tasks.list_tasks(conn, workflow_id)
-    prior_ctx = _planner_context(conn, workflow_id, prior, settings)
+    prior_ctx = _planner_context(conn, workflow_id, prior, settings, wf)
     max_tasks = min(settings.max_plan_tasks, MAX_PLAN_TASKS)
     base_prompt = (prompts.render(conn, "plan",
                                   max_tasks=max_tasks,
