@@ -392,6 +392,10 @@ export function WorkflowDetailView({
   const recoverable = data.status === 'blocked' || data.status === 'failed';
   const preview = buildPreview(data, tasks);
   const busy = pendingCount > 0;
+  // The goal doubles as the workflow's name and description: the first
+  // non-empty line names the run, the full text describes it.
+  const workflowName =
+    data.goal.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)[0] || data.goal;
 
   function openTask(taskId: string) {
     if (onOpenTask) onOpenTask(taskId);
@@ -505,16 +509,32 @@ export function WorkflowDetailView({
         </div>
       )}
 
-      <Card className="p-4">
+      <Card className="workflow-info p-4">
         <InfoPanel
           title="Workflow"
           description="Goal, identity and timestamps for this run. Use the header buttons to replan, retry or cancel."
         />
-        <h1 className="pr-8 text-lg font-semibold text-slate-800 dark:text-slate-100">{data.goal}</h1>
-        <div className="mt-1 break-all font-mono text-xs text-slate-500 dark:text-slate-400">
-          workflow id {id}
+        <div className="workflow-info-field">
+          <span className="workflow-info-label">Name</span>
+          <h1 className="workflow-info-name">{workflowName}</h1>
         </div>
-        <dl className="mt-3 grid grid-cols-1 gap-x-6 gap-y-1 text-xs text-slate-500 sm:grid-cols-2 lg:grid-cols-4 dark:text-slate-400">
+        <div className="workflow-info-field">
+          <span className="workflow-info-label">Status</span>
+          <div className="workflow-info-status">
+            <Badge status={data.status} />
+            <span className="workflow-info-meta">
+              {data.source}
+              {data.gh_issue_number ? ` · issue #${data.gh_issue_number}` : ''}
+              {data.replans ? ` · ${data.replans} replans` : ''}
+              {` · workflow id ${id}`}
+            </span>
+          </div>
+        </div>
+        <div className="workflow-info-field">
+          <span className="workflow-info-label">Description</span>
+          <p className="workflow-info-description">{data.goal}</p>
+        </div>
+        <dl className="workflow-info-grid grid grid-cols-1 gap-x-6 gap-y-1 text-xs text-slate-500 sm:grid-cols-2 lg:grid-cols-4 dark:text-slate-400">
           <div>
             <dt className="inline text-slate-400">Repository: </dt>
             <dd className="inline font-mono text-slate-700 dark:text-slate-200">
