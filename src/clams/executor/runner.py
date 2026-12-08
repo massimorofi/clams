@@ -25,6 +25,7 @@ from ..context.sessions import EXECUTOR_SCOPE
 from ..context.workspace import WorkflowLock
 from . import evidence as evidence_mod
 from .evidence import EvidenceGate
+from .reuse import EvidenceReuseCache, gate_with_reuse
 from .worktree import WorktreeManager
 
 log = logging.getLogger("clams.executor")
@@ -153,6 +154,12 @@ class ExecutorRunner:
         self.usage_sink = usage_sink
         #: every usage row this runner wrote, in call order (tests + forensics)
         self.usage_rows: list[dict] = []
+        # Passing gate evidence, keyed on the exact evaluated commit plus the
+        # gate-input fingerprint (base ref, changed-file set, toolchain state,
+        # run commands). A redelivered task whose HEAD already carries matching
+        # PASS evidence is completed from the cache without re-running any gate
+        # command; any fingerprint change misses and re-runs (see executor.reuse).
+        self.evidence_cache = EvidenceReuseCache()
 
     # ------------------------------------------------------------------ setup
     def startup(self) -> None:
@@ -645,10 +652,16 @@ class ExecutorRunner:
             # base: on retry work reuse the branch already carries the previous
             # attempt's files, and charging them to this attempt is
             # unsatisfiable.
-            evidence = gate.run(worktree, brief.model_dump(), brief.base_ref,
-                                scope_base=base,
-                                checkpoint_sha=checkpoint_before or None,
-                                decision_event=self._decision_event(msg, final))
+            evidence = gate_with_reuse(
+                gate, worktree, brief.model_dump(), brief.base_ref,
+                self.evidence_cache,
+                scope_base=base,
+                checkpoint_sha=checkpoint_before or None,
+                decision_event=self._decision_event(msg, final),
+                # evidence belongs to a request, not just to a tree: two tasks
+                # can stand on the same HEAD with the same diff, and one's pass
+                # is not the other's proof
+                request_id=f"{msg.task_id}:{msg.attempt}")
             outcome = "success" if evidence["passed"] else "failed"
             if outcome == "failed":
                 # a failing check that reproduces on the base ref was not
