@@ -137,9 +137,7 @@ function NavList({
 function Brand({ collapsed }: { collapsed: boolean }) {
   return (
     <div className={`flex items-center gap-2 px-3 py-3 font-bold tracking-tight ${collapsed ? 'justify-center' : ''}`}>
-      <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-primary text-sm text-white">
-        ◈
-      </span>
+      <img src="/Clams_logo.jpeg" alt="Clams logo" className="h-7 w-7 shrink-0 rounded-lg object-cover" />
       <span className={collapsed ? 'sr-only' : ''}>
         Clams <span className="text-xs font-normal text-slate-400">v2</span>
       </span>

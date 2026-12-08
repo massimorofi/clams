@@ -485,10 +485,21 @@ export function ImprovementsView({
           </div>
         </div>
         {locked ? (
-          <p className="mt-3 rounded-md border border-violet-300 bg-violet-50 px-3 py-2 text-xs text-violet-800 dark:border-violet-800 dark:bg-violet-950/40 dark:text-violet-300">
-            Analysis in progress — the queue is locked for editing until it
-            completes, so decisions cannot race the consolidation passes.
-          </p>
+          <>
+            <style>{`@keyframes analyze-gif-spin { to { transform: rotate(360deg); } } .analyze-gif-spin { animation: analyze-gif-spin 1s linear infinite; }`}</style>
+            <p className="mt-3 flex items-center gap-2 rounded-md border border-violet-300 bg-violet-50 px-3 py-2 text-xs text-violet-800 dark:border-violet-800 dark:bg-violet-950/40 dark:text-violet-300">
+              <img
+                src="/spinner.gif"
+                alt=""
+                aria-hidden="true"
+                className="analyze-gif-spin h-4 w-4 shrink-0"
+              />
+              <span>
+                Analysis in progress — the queue is locked for editing until it
+                completes, so decisions cannot race the consolidation passes.
+              </span>
+            </p>
+          </>
         ) : null}
         {error ? <ErrorNote error={error} /> : null}
       </Card>
