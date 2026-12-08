@@ -650,6 +650,11 @@ class ExecutorRunner:
                                 checkpoint_sha=checkpoint_before or None,
                                 decision_event=self._decision_event(msg, final))
             outcome = "success" if evidence["passed"] else "failed"
+            if outcome == "failed":
+                # a failing check that reproduces on the base ref was not
+                # caused by this change — annotate before the error code is
+                # derived so the record says "pre-existing", not "code"
+                self._compare_against_base(msg, brief, gate, evidence)
             gate_code = "" if outcome == "success" else \
                 evidence_mod.gate_error_code(evidence)
             if gate_code == evidence_mod.GATE_ENV_ERROR_CODE:
@@ -663,6 +668,13 @@ class ExecutorRunner:
                     evidence.get("root_cause")
                     or evidence_mod.environment_root_cause(
                         evidence.get("checks", [])))
+            elif gate_code == evidence_mod.GATE_INCONCLUSIVE_ERROR_CODE:
+                # the ladder must never land on an inconclusive verdict
+                # without its cause string: the rerun is free, but the record
+                # still has to say why this round proved nothing
+                evidence["root_cause"] = (
+                    evidence.get("root_cause")
+                    or evidence_mod.INCONCLUSIVE_ROOT_CAUSE)
             commit_sha = ""
             try:
                 commit_sha = self.wt.head_commit(worktree)
@@ -711,6 +723,46 @@ class ExecutorRunner:
             # per_workflow workspace is shared and is never removed here
         finally:
             self._release(lock)
+
+    def _compare_against_base(self, msg: contracts.TaskDispatch,
+                              brief: contracts.Brief, gate: EvidenceGate,
+                              evidence: dict) -> None:
+        """Re-run the gate's failing run-checks against the base ref.
+
+        A check that fails on ``base_ref`` too — before any of this task's
+        work — is a pre-existing failure, not a defect this change caused, and
+        the evidence says so (``pre_existing`` on the check and the verdict).
+        Only code-class failures with a re-runnable run check are compared:
+        an environment gap or a truncated log has no meaningful base verdict,
+        and the comparison worktree must never be paid for on those.
+
+        Best-effort by construction: any git/worktree problem leaves the
+        verdict exactly as the gate recorded it.
+        """
+        if evidence_mod.classify_gate_failure(evidence) \
+                != evidence_mod.FAILURE_CODE:
+            return
+        if not any(c.get("check") == "run" and not c.get("ok")
+                   and c.get("exit") is not None
+                   for c in evidence.get("checks") or []):
+            return
+        name = f"cmp-{msg.task_id}-a{msg.attempt}"
+        try:
+            base_wt, _ = self.wt.add(brief.repo, msg.task_id, msg.attempt,
+                                     brief.base_ref, name=name)
+        except Exception as exc:  # noqa: BLE001 - comparison is informational
+            log.warning("task %s: base-ref comparison worktree failed: %s",
+                        msg.task_id, exc)
+            return
+        try:
+            gate.annotate_pre_existing(evidence, base_wt)
+        except Exception:  # noqa: BLE001
+            log.exception("task %s: base-ref comparison failed", msg.task_id)
+        finally:
+            try:
+                self.wt.remove(brief.repo, msg.task_id, msg.attempt, name=name)
+            except Exception:  # noqa: BLE001
+                pass
 
     # -------------------------------------------------------------------- chat
     def _chat(self, msg: contracts.TaskDispatch, prompt: str, session_ref: str,
@@ -909,6 +961,11 @@ class ExecutorRunner:
         # needs on a task blocked by a missing environment prerequisite, and
         # the ladder must never land on 'blocked' without it.
         root_cause = str((evidence or {}).get("root_cause") or "")[:300]
+        # the failure class and the evaluated commit survive every trim
+        # stage: the class is what the ladder branches on, and a rejection
+        # that cannot say which commit it measured is not evidence
+        failure_class = str((evidence or {}).get("failure_class") or "")
+        evaluated_commit = str((evidence or {}).get("evaluated_commit") or "")
         fails = []
         for c in ((evidence or {}).get("checks") or []):
             if c.get("ok"):
@@ -946,10 +1003,14 @@ class ExecutorRunner:
             {**base, "evidence": {"reason": reason, "failed": fails,
                                   "root_cause": root_cause,
                                   "rejections": rejections,
+                                  "failure_class": failure_class,
+                                  "evaluated_commit": evaluated_commit,
                                   "trimmed": True},
              "changed_files": [], "log_tail": ""},
             # guaranteed to fit: reason alone, so the ladder can never exhaust
             {**base, "evidence": {"reason": reason, "root_cause": root_cause,
+                                  "failure_class": failure_class,
+                                  "evaluated_commit": evaluated_commit,
                                   "trimmed": True},
              "changed_files": [], "log_tail": ""},
         ]

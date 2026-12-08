@@ -7,6 +7,23 @@ Checks, all mandatory:
   * ``git status --porcelain`` empty (everything committed)
 Any check missing/unparseable => FAIL (fail-closed).
 
+Every failed verdict falls into exactly one failure class — see
+:func:`classify_gate_failure`: ``environment`` (a prerequisite binary is
+absent or the gate could not run at all: the identical command fails
+identically on every retry, so the ladder is aborted and the task blocked
+with an actionable root cause), ``inconclusive`` (the gate never saw a
+complete verdict: the log was cut off mid-stream or the process produced no
+exit code — never charged as a code failure), or ``code`` (complete failing
+evidence: the work is wrong). A code failure that *reproduces on the base
+ref* is additionally reported ``pre_existing``: the change did not cause it.
+
+The payload also carries its own provenance: ``evaluated_commit`` is the
+exact commit the gate evaluated, and ``changed_files_vs_base`` is the
+changed-file set measured against the workflow's ``base_ref`` —
+``changed_files`` is the *scope* baseline (the seed ref this attempt started
+from) and is deliberately narrower on checkpointed workflows, which starved
+the diff summary of change data while the branch had commits.
+
 Every rejection also carries a structured record (issue #312): the failed
 criterion identifier, the expected evidence, the observed evidence, and the
 commit the gate evaluated — see :func:`rejection_records`. The records ride
@@ -62,6 +79,92 @@ GATE_ENV_ERROR_CODE = "gate:missing_tool"
 #: environment gap; mirrors ``db.repo_attempts.ENV_ROOT_CAUSE_PREFIX``.
 ENV_ROOT_CAUSE_PREFIX = "environment prerequisite missing"
 
+# --------------------------------------------------------------------------
+# Gate-failure taxonomy
+#
+# One consistent class per failed verdict, so every consumer (retry ladder,
+# attempt history, UI) branches on the same three values instead of each
+# re-deriving "is this the agent's fault?" from prose. The classes are
+# exhaustive and mutually exclusive over failing verdicts:
+# :func:`classify_gate_failure` returns exactly one of them for any evidence
+# dict whose ``passed`` is false ('' when it passed — a pass is not a failure
+# and gets no failure class).
+# --------------------------------------------------------------------------
+
+#: the work is wrong — complete failing evidence the agent must fix
+#: (the retry ladder applies: the budget is consumed)
+FAILURE_CODE = "code"
+#: a prerequisite is missing from the gate environment (or the gate could not
+#: run at all) — retrying cannot help; the remaining budget is never spent
+FAILURE_ENVIRONMENT = "environment"
+#: the gate never observed a complete verdict (truncated/partial output, no
+#: exit code) — rerun the check before treating it as a code defect; never
+#: charged as a code failure and never charged against the attempt budget
+FAILURE_INCONCLUSIVE = "inconclusive"
+
+#: the three failure classes; precedence runs in this order
+FAILURE_CLASSES = (FAILURE_ENVIRONMENT, FAILURE_INCONCLUSIVE, FAILURE_CODE)
+
+#: gate verdicts recorded on the evidence payload
+OUTCOME_PASSED = "passed"
+OUTCOME_FAILED = "failed"
+OUTCOME_INCONCLUSIVE = "inconclusive"
+
+#: error_code the runner reports for an inconclusive verdict: distinct from
+#: the generic ``gate:<reason>`` code so the planner can tell "rerun the
+#: check for free" apart from "the code is wrong, spend an attempt".
+GATE_INCONCLUSIVE_ERROR_CODE = "gate:inconclusive"
+
+#: error_code for a failure that reproduces on the base ref: the gate still
+#: fails (fail-closed), but the record says the change did not cause it.
+GATE_PRE_EXISTING_ERROR_CODE = "gate:pre_existing"
+
+#: the sentence naming why an inconclusive verdict is not the agent's fault
+INCONCLUSIVE_ROOT_CAUSE = (
+    "gate output truncated or incomplete: the check never produced a full "
+    "verdict; rerun with a longer timeout before treating it as a code failure")
+
+#: the sentence naming why a pre-existing failure is not this change's fault
+PRE_EXISTING_ROOT_CAUSE_TEMPLATE = (
+    "pre-existing failure: the failing check(s) reproduce on the base ref "
+    "{base}; not caused by this change")
+
+
+def output_is_truncated(output: str) -> bool:
+    """True when a captured log looks cut off mid-stream.
+
+    A command that ran to completion ends its output with a newline; a process
+    killed while writing leaves the last line half-written — the live finding
+    was a log ending at ``Installing depend...``. Only meaningful for a check
+    that never produced an exit code: a pass carries its verdict in the exit
+    code, and a silent completion is empty, not truncated.
+    """
+    return bool(output) and not output.endswith("\n")
+
+
+def classify_gate_failure(evidence: Optional[dict[str, Any]]) -> str:
+    """The one failure class of a gate verdict: code | environment |
+    inconclusive ('' when the verdict passed).
+
+    Precedence is fixed so the classes stay mutually exclusive: an environment
+    gap outranks everything (the missing binary can be what cut the log
+    short), and only a verdict whose *every* failing check was cut off
+    (``incomplete``: no exit code at all, or ``truncated``: output killed
+    mid-stream) is inconclusive — one complete failing check proves the work
+    wrong and makes it a code failure.
+    """
+    if (evidence or {}).get("passed"):
+        return ""
+    checks = [c for c in ((evidence or {}).get("checks") or [])
+              if isinstance(c, dict)]
+    if any(c.get("missing_tool") or c.get("env_failure") for c in checks):
+        return FAILURE_ENVIRONMENT
+    failing = [c for c in checks if not c.get("ok")]
+    if failing and all(c.get("incomplete") or c.get("truncated")
+                       for c in failing):
+        return FAILURE_INCONCLUSIVE
+    return FAILURE_CODE
+
 
 def is_environment_failure(exit_code: Optional[int], output: str = "") -> bool:
     """True when a failed check failed because the environment lacks a tool.
@@ -98,14 +201,21 @@ def environment_root_cause(checks: Optional[list[dict[str, Any]]]) -> str:
 def gate_error_code(evidence: dict[str, Any]) -> str:
     """The runner's ``error_code`` for a failed gate verdict.
 
-    Environment gaps get the env-class code (the ladder cannot fix them);
-    everything else keeps the generic ``gate:<reason>`` code so the retry
-    budget still applies.
+    Derived from the single taxonomy (:func:`classify_gate_failure`), so the
+    error code and the failure class can never disagree: environment gaps get
+    the env-class code (the ladder cannot fix them), inconclusive verdicts get
+    their own code (rerun for free, do not blame the code), a failure that
+    reproduces on the base ref gets the pre-existing code, and everything
+    else keeps the generic ``gate:<reason>`` code so the retry budget still
+    applies.
     """
-    checks = (evidence or {}).get("checks") or []
-    if any(isinstance(c, dict) and (c.get("missing_tool") or c.get("env_failure"))
-           for c in checks):
+    failure_class = classify_gate_failure(evidence)
+    if failure_class == FAILURE_ENVIRONMENT:
         return GATE_ENV_ERROR_CODE
+    if failure_class == FAILURE_INCONCLUSIVE:
+        return GATE_INCONCLUSIVE_ERROR_CODE
+    if (evidence or {}).get("pre_existing"):
+        return GATE_PRE_EXISTING_ERROR_CODE
     return f"gate:{str((evidence or {}).get('reason') or '')[:40]}"
 
 # --------------------------------------------------------------------------
@@ -222,7 +332,9 @@ class EvidenceGate:
         """Run one check command. Returns (rc, output, error_detail).
 
         error_detail is non-empty only when the process never produced an
-        exit code (timeout / unrunnable); rc is None in that case.
+        exit code (timeout / unrunnable); rc is None in that case. On a
+        timeout the partial capture rides back in ``output`` — a log that
+        ends mid-word is the proof the verdict was cut off, not a defect.
         """
         try:
             proc = subprocess.run(
@@ -230,8 +342,15 @@ class EvidenceGate:
                 capture_output=True, text=True,
                 timeout=self.command_timeout_s, env=self._env())
             return proc.returncode, (proc.stdout or "") + (proc.stderr or ""), ""
-        except subprocess.TimeoutExpired:
-            return None, "", f"timeout > {self.command_timeout_s}s"
+        except subprocess.TimeoutExpired as exc:
+            def _text(x: Any) -> str:
+                if isinstance(x, bytes):
+                    return x.decode(errors="replace")
+                return x or ""
+            partial = _text(exc.stdout) + _text(exc.stderr)
+            if not partial:
+                partial = _text(exc.output)
+            return None, partial, f"timeout > {self.command_timeout_s}s"
         except Exception as exc:  # noqa: BLE001
             return None, "", f"unrunnable: {exc}"
 
@@ -287,12 +406,29 @@ class EvidenceGate:
                 evaluated_commit = self.wt.head_commit(worktree)
             except Exception:  # noqa: BLE001
                 evaluated_commit = ""
-            return {"passed": False,
+            # Provenance is not a pass-only nicety: the preflight abort is the
+            # one verdict that never reaches the check loop, and a task parked
+            # on 'blocked' by it must still record the evaluated commit and
+            # the changed-file sets (scope baseline and base ref) — otherwise
+            # the blocked task says nothing about the tree it stopped on.
+            try:
+                changed = self.wt.changed_files(worktree, scope_base)
+            except Exception:  # noqa: BLE001
+                changed = []
+            try:
+                changed_vs_base = self.wt.changed_files(worktree, base_ref)
+            except Exception:  # noqa: BLE001
+                changed_vs_base = []
+            return {"passed": False, "outcome": OUTCOME_FAILED,
+                    "failure_class": FAILURE_ENVIRONMENT,
                     "reason": f"preflight: {pre['root_cause']}"[:1000],
                     "checks": checks,
                     "rejections": rejection_records(checks, evaluated_commit),
                     "root_cause": environment_root_cause(checks),
-                    "changed_files": []}
+                    "changed_files": changed,
+                    "evaluated_commit": evaluated_commit,
+                    "base_ref": base_ref,
+                    "changed_files_vs_base": changed_vs_base}
         if pre["provisioned"]:
             # a clean no-op preflight adds no evidence; a provisioning it
             # performed is audit-relevant, so only that case is recorded
@@ -357,10 +493,22 @@ class EvidenceGate:
                     if tool:
                         entry["missing_tool"] = tool
             if err:
-                entry.update(ok=False, detail=err)
+                # No exit code at all (timeout / unrunnable): the gate never
+                # saw a verdict, so the failure cannot be charged to the code.
+                entry.update(ok=False, detail=err, incomplete=True)
+                if output:
+                    entry["output_tail"] = output[-2000:]
+                    if output_is_truncated(output):
+                        entry["truncated"] = True
             else:
                 entry["exit"] = rc
                 entry["output_tail"] = output[-2000:]
+                if len(output) > 2000:
+                    # the recorded tail is a cut of a longer log: the verdict
+                    # (the exit code) is still complete, but the record is
+                    # not — say so instead of letting a trimmed log read as
+                    # the whole story
+                    entry["output_tail_truncated"] = True
                 # The exit code is the verdict. Requiring non-empty output made
                 # any silent-by-design command unsatisfiable: claudio#133 T4
                 # burned 3 attempts on `git commit -q ... || true`, which
@@ -424,23 +572,92 @@ class EvidenceGate:
                            "detail": f"unparseable: {exc}"})
             passed = False
 
+        # Provenance: name the exact commit evaluated and the changed-file set
+        # against the workflow's base ref. `changed_files` above is the SCOPE
+        # baseline (this attempt's seed ref) and is deliberately narrower on
+        # checkpointed workflows; without this pair the diff summary showed
+        # commits with "0 file(s) changed" because the only recorded diff was
+        # the empty one against the checkpoint. Best-effort — a worktree whose
+        # HEAD cannot be read still gets its verdict and rejection records,
+        # with an empty commit.
+        try:
+            evaluated_commit = self.wt.head_commit(worktree)
+        except Exception:  # noqa: BLE001
+            evaluated_commit = ""
+        try:
+            changed_vs_base = self.wt.changed_files(worktree, base_ref)
+        except Exception:  # noqa: BLE001
+            changed_vs_base = []
+
+        # Verdict class: a failure whose every failing check was cut off
+        # (truncated log / no exit code) is inconclusive — the gate never saw
+        # a verdict, so the work is not proven wrong. One complete failing
+        # check makes it a code failure.
+        failing = [c for c in checks if not c.get("ok")]
+        if passed:
+            outcome = OUTCOME_PASSED
+        elif failing and all(c.get("incomplete") or c.get("truncated")
+                             for c in failing):
+            outcome = OUTCOME_INCONCLUSIVE
+        else:
+            outcome = OUTCOME_FAILED
+
         reason = "" if passed else "; ".join(
-            f"{c['check']}: {c.get('detail', 'failed')}"
-            for c in checks if not c.get("ok"))
+            f"{c['check']}: {c.get('detail', 'failed')}" for c in failing)
         rejections: list[dict[str, str]] = []
         if not passed:
-            # the commit the gate evaluated: HEAD of the worktree it just
-            # measured. Best-effort — a worktree whose HEAD cannot be read
-            # still gets its rejection records, with an empty commit.
-            try:
-                evaluated_commit = self.wt.head_commit(worktree)
-            except Exception:  # noqa: BLE001
-                evaluated_commit = ""
             rejections = rejection_records(checks, evaluated_commit)
-        return {"passed": passed, "reason": reason[:1000], "checks": checks,
-                "rejections": rejections,
-                "root_cause": "" if passed else environment_root_cause(checks),
-                "changed_files": changed}
+        root_cause = ""
+        if not passed:
+            root_cause = environment_root_cause(checks) or (
+                INCONCLUSIVE_ROOT_CAUSE if outcome == OUTCOME_INCONCLUSIVE
+                else "")
+        verdict: dict[str, Any] = {
+            "passed": passed, "outcome": outcome,
+            "reason": reason[:1000], "checks": checks,
+            "rejections": rejections,
+            "root_cause": root_cause,
+            "changed_files": changed,
+            "evaluated_commit": evaluated_commit,
+            "base_ref": base_ref,
+            "changed_files_vs_base": changed_vs_base}
+        # one taxonomy, one source of truth
+        verdict["failure_class"] = classify_gate_failure(verdict)
+        return verdict
+
+    def annotate_pre_existing(self, evidence: dict[str, Any],
+                              base_worktree: Path) -> dict[str, Any]:
+        """Re-run failing run-checks against a base-ref worktree.
+
+        A run check that also fails on the base ref reproduces without this
+        change, so it cannot have been caused by it: the check is marked
+        ``pre_existing`` and, when *every* failing check reproduces, the
+        verdict is reported ``pre_existing`` too (distinct error code
+        ``gate:pre_existing``). The gate still fails — fail-closed: a broken
+        verification is a broken verification — but the record says where the
+        blame lies instead of charging the work. Mutates and returns
+        ``evidence``; a verdict with no re-runnable failing run check (env
+        gap, truncated log, scope/commits failure) is left untouched.
+        """
+        checks = evidence.get("checks") or []
+        failing = [c for c in checks if isinstance(c, dict) and not c.get("ok")]
+        # only complete, non-environment run failures can "reproduce": an env
+        # gap or a cut-off log says nothing about the base ref's health
+        candidates = [c for c in failing
+                      if c.get("check") == "run" and c.get("exit") is not None
+                      and not c.get("env_failure") and not c.get("missing_tool")
+                      and not c.get("incomplete") and not c.get("truncated")]
+        for c in candidates:
+            rc, _out, err = self._exec(str(c.get("cmd") or ""), base_worktree)
+            if not err and rc is not None and rc != 0:
+                c["pre_existing"] = True
+        if failing and all(c.get("check") == "run" and c.get("pre_existing")
+                           for c in failing):
+            evidence["pre_existing"] = True
+            base = str(evidence.get("base_ref") or "the base ref")
+            evidence["root_cause"] = (
+                PRE_EXISTING_ROOT_CAUSE_TEMPLATE.format(base=base[:80]))
+        return evidence
 
     def _env(self) -> dict[str, str]:
         import os
