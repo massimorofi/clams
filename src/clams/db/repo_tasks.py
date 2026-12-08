@@ -66,12 +66,16 @@ class IllegalTransition(Exception):
 SUPERSEDE_TERMINAL = ("failed", "blocked")
 
 #: The statuses :func:`workflow_outcome` may *skip* when the row is no longer
-#: part of the workflow's current plan (see :func:`is_superseded_row`). Same set
-#: as ``SUPERSEDE_TERMINAL``: the write side *rewrites* such rows to 'cancelled'
-#: on a replan, the read side only *ignores* them, so that rows which went
-#: terminal before that write-side fix landed cannot poison the outcome.
-#: 'success' is excluded for the same reason as above - it is delivered work.
-SUPERSEDEABLE_STATUSES = ("failed", "blocked")
+#: part of the workflow's current plan (see :func:`is_superseded_row`).
+#: ``SUPERSEDE_TERMINAL`` plus ``cancelled``: the write side *rewrites*
+#: out-of-plan failed/blocked rows to 'cancelled' on a replan, so from #316 on
+#: (an in-plan cancelled row now yields 'failed') the read side must skip
+#: out-of-plan cancelled rows too — otherwise every replan that supersedes a
+#: failure would poison the new plan with a phantom cancellation. Rows that
+#: went terminal before the write-side fix landed are skipped by the same
+#: rule. 'success' is excluded for the same reason as above - it is delivered
+#: work.
+SUPERSEDEABLE_STATUSES = ("failed", "blocked", "cancelled")
 
 
 def normalize_plan_key(title: str) -> str:
@@ -997,35 +1001,79 @@ def is_superseded_row(row: Any, plan_keys: Optional[frozenset[str]],
     return str(updated) < str(last_replan)
 
 
-def workflow_outcome(conn: sqlite3.Connection, workflow_id: str) -> str:
-    """'done' all success | 'failed' any failed | 'blocked' any blocked and
-    none failed (stranded work needs a human, not a replan) | 'cancelled'.
+def _in_plan_rows(conn: sqlite3.Connection,
+                  workflow_id: str) -> list[dict]:
+    """Terminal task rows that belong to the workflow's CURRENT plan.
 
-    Supersede-aware (cadfa395 / claudio#58). A terminal ``failed``/``blocked``
-    row that is *absent from the workflow's current plan* records work the
-    planner no longer wants, so it cannot by itself hold the workflow at
-    'failed'/'blocked'. ``reconcile_plan`` already cancels such rows when a
-    replan runs through it; this is the read-side mirror for rows that went
-    terminal *before* that fix landed, and for workflows replanned by
-    delete-and-reinsert. Everything else is unchanged: a failed row that IS in
-    the current plan still yields 'failed', and in-plan 'blocked',
-    'cancelled' and 'success' rows keep their old rules.
+    The supersede filter of :func:`workflow_outcome` factored out: a row whose
+    plan key is absent from ``workflows.plan_json`` (or, with no stored plan,
+    that went terminal before the last replan) records work the planner no
+    longer wants — it is not *required* work and cannot decide the outcome.
     """
-    rows = list_tasks(conn, workflow_id)
     plan_keys = current_plan_keys(conn, workflow_id)
     last_replan = None if plan_keys is not None else last_replan_ts(conn, workflow_id)
+    return [r for r in list_tasks(conn, workflow_id)
+            if not is_superseded_row(r, plan_keys, last_replan)]
+
+
+def workflow_outcome(conn: sqlite3.Connection, workflow_id: str) -> str:
+    """'done' all required tasks success | 'failed' any required task failed
+    *or cancelled* | 'blocked' any blocked and none failed (stranded work needs
+    a human, not a replan) | 'cancelled' (every required task cancelled).
+
+    'done' is reachable only when every required task succeeded (#316): a
+    cancelled required task is undelivered work, so a workflow that mixed
+    successes with a cancellation used to read 'done' while silently missing
+    planned work — it now reads 'failed'. A workflow whose required tasks are
+    *all* cancelled was abandoned wholesale, not partially delivered, and
+    keeps its own 'cancelled' outcome.
+
+    Supersede-aware (cadfa395 / claudio#58). A terminal ``failed``/``blocked``/
+    ``cancelled`` row that is *absent from the workflow's current plan* records
+    work the planner no longer wants, so it cannot by itself hold the workflow
+    at 'failed'/'blocked'/'cancelled'. ``reconcile_plan`` already cancels such
+    rows when a replan runs through it; this is the read-side mirror for rows
+    that went terminal *before* that fix landed, for workflows replanned by
+    delete-and-reinsert, and for the cancelled rows reconcile_plan itself
+    writes. Everything else is unchanged: a failed row that IS in the current
+    plan still yields 'failed', and in-plan 'blocked' and 'success' rows keep
+    their old rules.
+    """
     counts: dict[str, int] = {}
-    for r in rows:
-        if is_superseded_row(r, plan_keys, last_replan):
-            continue
+    for r in _in_plan_rows(conn, workflow_id):
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     if counts.get("failed", 0):
         return "failed"
     if counts.get("blocked", 0):
         return "blocked"
-    if counts.get("cancelled", 0) and not counts.get("success", 0):
+    if counts.get("cancelled", 0):
+        # #316: a cancelled required task alongside successes is a partial
+        # delivery — the workflow failed to deliver everything it planned.
+        # Only an all-cancelled workflow reads 'cancelled'.
+        if counts.get("success", 0):
+            return "failed"
         return "cancelled"
     return "done"
+
+
+def workflow_failed_tasks(conn: sqlite3.Connection,
+                          workflow_id: str) -> list[dict]:
+    """The required task rows that make :func:`workflow_outcome` say 'failed'.
+
+    Either every in-plan ``failed`` row, or — when nothing failed but the
+    outcome is still 'failed' because a required task was cancelled (#316) —
+    every in-plan ``cancelled`` row. Empty for any other outcome. The caller
+    (``review_workflow``) uses this to tell a replannable failure apart from
+    a cancelled-required-task failure, which is terminal as it stands: a
+    replan would resurrect work an operator deliberately cancelled.
+    """
+    rows = _in_plan_rows(conn, workflow_id)
+    failed = [r for r in rows if r["status"] == "failed"]
+    if failed:
+        return failed
+    if any(r["status"] == "success" for r in rows):
+        return [r for r in rows if r["status"] == "cancelled"]
+    return []
 
 
 def set_brief_field(conn: sqlite3.Connection, task_id: str,

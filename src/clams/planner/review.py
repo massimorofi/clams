@@ -211,28 +211,45 @@ def strand_dependents(conn, workflow_id: str) -> list[str]:
     return blocked
 
 
-def _block_detail(conn, workflow_id: str, statuses: tuple[str, ...]) -> str:
-    """Compact 'which tasks, failing how' line for a block reason.
+def _blocking_info(conn, workflow_id: str,
+                   statuses: tuple[str, ...]) -> Optional[dict]:
+    """The task that blocks the workflow, with the gate's structured rejections.
 
-    Pulls the first failing check's detail (e.g. 'exit 127') when the task
-    carries a result, so the UI banner names the actual blocker instead of
-    the generic status.
+    Reads the rejection records the evidence gate produced (#312) and that
+    the ``task.result`` handler persisted verbatim into
+    ``tasks.result_json["evidence"]["rejections"]`` — the machine-readable
+    twin of the gate's free-text reason. The block cause is derived from
+    these records (criterion / expected / observed / evaluated_commit), never
+    reconstructed from truncated check narration. Returns None when no task
+    in ``statuses`` carries rejections (a question-expiry stranding has no
+    gate result at all).
     """
-    parts = []
     for t in repo_tasks.list_tasks(conn, workflow_id):
         if t["status"] not in statuses:
             continue
-        tail = ""
         try:
             res = json.loads(t["result_json"] or "{}")
-            for c in (res.get("evidence") or {}).get("checks", []):
-                if isinstance(c, dict) and not c.get("ok"):
-                    tail = str(c.get("detail") or c.get("cmd") or "")[:80]
-                    break
-        except (ValueError, TypeError, KeyError):
-            pass
-        parts.append(f"[{t['status']}] {(t['title'] or '')[:60]}"
-                     + (f" ({tail})" if tail else ""))
+        except (ValueError, TypeError):
+            continue
+        ev = res.get("evidence") if isinstance(res, dict) else None
+        rejections = [r for r in ((ev or {}).get("rejections") or [])
+                      if isinstance(r, dict)]
+        if rejections:
+            return {"task_id": t["task_id"], "rejections": rejections}
+    return None
+
+
+def _stranded_summary(conn, workflow_id: str,
+                      statuses: tuple[str, ...]) -> str:
+    """Fallback block line when no task carries structured rejections.
+
+    Names the tasks that need attention (status + title) and invents no
+    cause: without a gate result there is nothing to derive from, and the
+    old path of stitching truncated check details into the sentence is gone.
+    """
+    parts = [f"[{t['status']}] {(t['title'] or '')[:60]}"
+             for t in repo_tasks.list_tasks(conn, workflow_id)
+             if t["status"] in statuses]
     return "; ".join(parts[:3])[:400]
 
 
@@ -294,13 +311,21 @@ def _review_workflow(conn, workflow_id: str, settings,
     if outcome == "blocked":
         # stranded work (question expiry / cancelled dep): needs a human,
         # not a replan — replanning would discard successes and re-ask.
+        info = _blocking_info(conn, workflow_id, ("blocked", "failed"))
+        cause = (fixgate.render_rejection_cause(
+            info["rejections"], task_ref=info["task_id"])
+            if info else "")
         repo_workflows.set_status(conn, workflow_id, "blocked")
         repo_workflows.set_failure(conn, workflow_id, fixgate.FailureReason(
             code=fixgate.CODE_TASKS_STRANDED,
             issue_ref=(f"#{wf['gh_issue_number']}"
                        if wf["gh_issue_number"] else ""),
-            detail=(_block_detail(conn, workflow_id, ("blocked", "failed"))
+            detail=(cause
+                    or _stranded_summary(conn, workflow_id,
+                                         ("blocked", "failed"))
                     or "task(s) need attention"),
+            blocking_task_id=info["task_id"] if info else "",
+            rejections=info["rejections"] if info else [],
         ).to_dict())
         repo_alerts.raise_alert(conn, "workflow", "error",
                                 f"workflow {workflow_id} blocked: "
@@ -356,22 +381,45 @@ def _review_workflow(conn, workflow_id: str, settings,
                                               _wf_repo(conn, wf), "cancelled")
         return
     # failed -> replan or block
+    offenders = repo_tasks.workflow_failed_tasks(conn, workflow_id)
+    if offenders and all(t["status"] == "cancelled" for t in offenders):
+        # #316: nothing failed — the workflow reads 'failed' because a
+        # required task ended cancelled while other work succeeded. That is
+        # deliberate, terminal abandonment, not failed work: replanning
+        # would resurrect the cancelled task and discard the successes, so
+        # the workflow fails now, naming the offending task and the cause
+        # through the same blocking-details path the blocked workflows use.
+        _fail_cancelled_required(conn, workflow_id, wf, settings, offenders,
+                                 gh_enabled=gh_enabled)
+        return
     if wf["replans"] < settings.max_replans:
         n = repo_workflows.bump_replans(conn, workflow_id)
         repo_workflows.set_status(conn, workflow_id, "planning")
         repo_events.append_event(conn, "workflow", workflow_id, "warn",
                                  f"replan {n}/{settings.max_replans}")
     else:
+        info = _blocking_info(conn, workflow_id, ("failed", "blocked"))
+        cause = (fixgate.render_rejection_cause(
+            info["rejections"], task_ref=info["task_id"])
+            if info else "")
+        if cause:
+            # the gate's structured records are the cause — rendered in full,
+            # never clipped into a narration fragment
+            detail = f"blocked after {settings.max_replans} replans; {cause}"
+        else:
+            detail = (f"blocked after {settings.max_replans} replans; last "
+                      "failures: "
+                      + (_stranded_summary(conn, workflow_id,
+                                           ("failed", "blocked"))
+                         or "unknown"))[:400]
         repo_workflows.set_status(conn, workflow_id, "blocked")
         repo_workflows.set_failure(conn, workflow_id, fixgate.FailureReason(
             code=fixgate.CODE_REPLANS_EXHAUSTED,
             issue_ref=(f"#{wf['gh_issue_number']}"
                        if wf["gh_issue_number"] else ""),
-            detail=(f"blocked after {settings.max_replans} replans; last "
-                    "failures: "
-                    + (_block_detail(conn, workflow_id,
-                                     ("failed", "blocked"))
-                       or "unknown"))[:400],
+            detail=detail,
+            blocking_task_id=info["task_id"] if info else "",
+            rejections=info["rejections"] if info else [],
         ).to_dict())
         repo_alerts.raise_alert(conn, "workflow", "error",
                                 f"workflow {workflow_id} blocked after "
@@ -383,6 +431,57 @@ def _review_workflow(conn, workflow_id: str, settings,
             from ..github import projection
             projection.project_workflow_state(conn, workflow_id,
                                               _wf_repo(conn, wf), "blocked")
+
+
+def _cancelled_required_summary(offenders) -> str:
+    """Cause line for a cancelled-required-task failure with no gate records.
+
+    Names the offending tasks (title + id) and invents no cause beyond the
+    cancellation itself: a cancelled task carries no gate result, so there is
+    nothing structured to derive from.
+    """
+    parts = [f"[cancelled] {(t['title'] or '')[:60]} (task {t['task_id']})"
+             for t in offenders[:3]]
+    return ("required task(s) cancelled before success: "
+            + "; ".join(parts))[:400]
+
+
+def _fail_cancelled_required(conn, workflow_id: str, wf, settings,
+                             offenders, *, gh_enabled: bool) -> None:
+    """Terminal 'failed' for a cancelled required task (#316).
+
+    Records the offending task and its cause on the workflow the same way the
+    blocked paths do — ``blocking_task_id`` plus either the gate's structured
+    rejections (when the cancelled task somehow carries them) or a summary
+    naming it — so the existing details API/UI (``blocking_task_id`` /
+    ``blocking_cause`` / ``failure_reason`` / ``failure_message``) surfaces
+    which task kept the workflow from 'done' and why.
+    """
+    info = _blocking_info(conn, workflow_id, ("cancelled",))
+    primary = info["task_id"] if info else offenders[0]["task_id"]
+    cause = (fixgate.render_rejection_cause(info["rejections"],
+                                            task_ref=info["task_id"])
+             if info else _cancelled_required_summary(offenders))
+    failure = fixgate.FailureReason(
+        code=fixgate.CODE_REQUIRED_TASK_CANCELLED,
+        issue_ref=(f"#{wf['gh_issue_number']}"
+                   if wf["gh_issue_number"] else ""),
+        detail=cause,
+        blocking_task_id=primary,
+        rejections=info["rejections"] if info else [],
+    )
+    repo_workflows.set_status(conn, workflow_id, "failed")
+    repo_workflows.set_failure(conn, workflow_id, failure.to_dict())
+    repo_events.append_event(conn, "workflow", workflow_id, "error",
+                             failure.render(), failure.to_dict())
+    repo_alerts.raise_alert(
+        conn, "workflow", "error",
+        f"workflow {workflow_id} failed: required task {primary} was "
+        "cancelled before it succeeded")
+    if gh_enabled:
+        from ..github import projection
+        projection.project_workflow_state(conn, workflow_id,
+                                          _wf_repo(conn, wf), "failed")
 
 
 # --------------------------------------------------------------- projections

@@ -925,6 +925,11 @@ class ExecutorRunner:
             fails.append(f)
             if len(fails) >= 8:
                 break
+        # structured rejection records (#312) survive every trim stage that
+        # still keeps a dict: they are the machine-readable twin of `reason`
+        # and the whole point is that consumers never have to parse prose.
+        rejections = [r for r in ((evidence or {}).get("rejections") or [])
+                      if isinstance(r, dict)][:8]
         attempts = [
             {**base, "evidence": evidence,
              "changed_files": (changed_files or [])[:200],
@@ -940,6 +945,7 @@ class ExecutorRunner:
              "log_tail": ""},
             {**base, "evidence": {"reason": reason, "failed": fails,
                                   "root_cause": root_cause,
+                                  "rejections": rejections,
                                   "trimmed": True},
              "changed_files": [], "log_tail": ""},
             # guaranteed to fit: reason alone, so the ladder can never exhaust

@@ -76,6 +76,11 @@ CODE_REPLANS_EXHAUSTED = "replans_exhausted"
 #: Recorded when the workflow blocks because tasks are stranded (question
 #: expiry, or a dependency cascade) and a replan would discard successes.
 CODE_TASKS_STRANDED = "tasks_stranded"
+#: Recorded when the workflow fails because a *required* task ended cancelled
+#: (#316): the plan's work was not all delivered, and a replan would resurrect
+#: work an operator deliberately cancelled. ``blocking_task_id`` names the
+#: cancelled task and ``detail`` says why the workflow could not be done.
+CODE_REQUIRED_TASK_CANCELLED = "required_task_cancelled"
 
 
 @dataclass
@@ -120,6 +125,17 @@ class FailureReason:
     #: ``plan_validation_failed``); when set it replaces the gate's fixed
     #: "could not be verified as fixed" sentence.
     detail: str = ""
+    #: Which task/step blocks the workflow (issue #293/#312 follow-up): the
+    #: id of the task whose failed evidence-gate check stranded the workflow.
+    #: Empty when no single task can be named (e.g. a question-expiry stranding
+    #: that carries no gate result at all).
+    blocking_task_id: str = ""
+    #: The structured rejection records (:mod:`clams.executor.evidence`
+    #: ``rejection_records`` shape: criterion / expected / observed /
+    #: evaluated_commit) of the blocking task's failed gate, persisted on the
+    #: workflow record so the cause is machine-readable and never re-derived
+    #: from truncated free text.
+    rejections: list[dict[str, str]] = field(default_factory=list)
 
     def render(self) -> str:
         """Human-readable rendering (Go: Error()). Never empty for a
@@ -149,6 +165,10 @@ class FailureReason:
             out["rejected"] = [r.to_dict() for r in self.rejected]
         if self.detail:
             out["detail"] = self.detail
+        if self.blocking_task_id:
+            out["blocking_task_id"] = self.blocking_task_id
+        if self.rejections:
+            out["rejections"] = [dict(r) for r in self.rejections]
         return out
 
     @classmethod
@@ -160,11 +180,43 @@ class FailureReason:
                     kind=str(r.get("kind", "")),
                     reference=str(r.get("reference", "")),
                     reason=str(r.get("reason", ""))))
+        rejections = [dict(r) for r in (data.get("rejections") or [])
+                      if isinstance(r, dict)]
         return cls(code=str(data.get("code", "")),
                    issue_ref=str(data.get("issue_ref", "")),
                    missing=[str(m) for m in (data.get("missing") or [])],
                    rejected=rejected,
-                   detail=str(data.get("detail", "")))
+                   detail=str(data.get("detail", "")),
+                   blocking_task_id=str(data.get("blocking_task_id", "")),
+                   rejections=rejections)
+
+
+def render_rejection_cause(rejections: Optional[list[dict[str, str]]],
+                           *, task_ref: str = "") -> str:
+    """Human-readable blocking cause built from structured rejection records.
+
+    The sentence is derived exclusively from the machine-readable fields
+    (criterion, expected, observed, evaluated_commit) — never from truncated
+    executor narration — so what an operator reads in the UI is exactly what
+    the gate recorded. Returns '' when there is nothing to render.
+    """
+    parts: list[str] = []
+    for r in rejections or []:
+        if not isinstance(r, dict):
+            continue
+        criterion = str(r.get("criterion") or "check")
+        expected = str(r.get("expected") or "").strip()
+        observed = str(r.get("observed") or "").strip()
+        commit = str(r.get("evaluated_commit") or "").strip()
+        seg = f"[{criterion}] expected: {expected or 'the check to pass'}; " \
+              f"observed: {observed or 'check failed'}"
+        if commit:
+            seg += f" (commit {commit[:12]})"
+        parts.append(seg)
+    if not parts:
+        return ""
+    prefix = f"task {task_ref}: " if task_ref else ""
+    return f"{prefix}evidence gate rejected — " + "; ".join(parts)
 
 
 def normalize_issue_ref(ref: str) -> str:

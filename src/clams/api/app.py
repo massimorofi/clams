@@ -26,7 +26,7 @@ from ..db import (repo_alerts, repo_commands, repo_events, repo_executors,
                   connect)
 from ..db import outbox_view, repo_handoffs, repo_progress
 from ..db.conn import db_integrity_ok, utcnow_s
-from ..fixgate import FailureReason
+from ..fixgate import FailureReason, render_rejection_cause
 from ..github.webhooks import (DEFAULT_MAX_BODY_BYTES, WebhookError,
                                process_webhook_body)
 from . import service_probe
@@ -801,6 +801,13 @@ def _add_failure_reason(d: dict) -> None:
     when one exists, and nothing otherwise — blocked predates any verdict,
     so there is no fallback to invent. Other workflows carry neither field
     (the raw ``failure_reason_json`` column is dropped).
+
+    When the failure was recorded with blocking details (the task/step whose
+    failed evidence-gate check stranded the workflow, plus the gate's
+    structured rejection records — criterion / expected / observed /
+    evaluated_commit), the payload also carries ``blocking_task_id`` and
+    ``blocking_cause``: the cause is rendered from the structured records at
+    read time, never reconstructed from truncated executor narration.
     """
     raw = d.pop("failure_reason_json", None)
     status = d.get("status")
@@ -818,5 +825,12 @@ def _add_failure_reason(d: dict) -> None:
         reason = {"code": "failure_unspecified"}
         if d.get("gh_issue_number"):
             reason["issue_ref"] = f"#{d['gh_issue_number']}"
+    parsed = FailureReason.from_dict(reason)
     d["failure_reason"] = reason
-    d["failure_message"] = FailureReason.from_dict(reason).render()
+    d["failure_message"] = parsed.render()
+    if parsed.blocking_task_id:
+        d["blocking_task_id"] = parsed.blocking_task_id
+        d["blocking_cause"] = (
+            render_rejection_cause(parsed.rejections,
+                                   task_ref=parsed.blocking_task_id)
+            or parsed.detail)
