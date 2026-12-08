@@ -62,6 +62,11 @@ class Brief(BaseModel):
     objective: str
     acceptance: str
     run: list[str] = Field(min_length=1)          # verify commands, all must pass
+    # toolchain binaries the run commands need (issue #315). The gate
+    # preflights these *before* executing any check: a declared tool that is
+    # absent and not provisionable aborts the run with an env-class
+    # prerequisite error instead of burning an attempt on exit 127.
+    toolchain: list[str] = Field(default_factory=list)
     writable: list[str] = Field(min_length=1)     # globs the agent may touch
     forbidden: list[str] = Field(default_factory=list)
     repo: str                                     # owner/name

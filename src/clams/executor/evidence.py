@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..contracts import is_vacuous_check
+from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
+from .provision import preflight_toolchains
 from .scope import check_scope
 from .worktree import WorktreeManager
 
@@ -117,6 +119,8 @@ def gate_error_code(evidence: dict[str, Any]) -> str:
 
 #: One sentence per criterion stating what the gate required of the evidence.
 CRITERION_EXPECTED: dict[str, str] = {
+    "preflight": ("every toolchain binary the brief declares is available "
+                  "in the gate environment (or provisionable by the gate)"),
     "run_commands": "the brief declares at least one run command",
     "run": "the run command exits 0",
     "commits": "at least 1 commit on the task branch vs the baseline",
@@ -195,55 +199,9 @@ def rejection_records(checks: Optional[list[dict[str, Any]]],
     return out
 
 
-#: Binaries the gate may install itself when a plan's check needs one that is
-#: absent (binary -> apt packages). The executor container runs as root with
-#: network access by design: the operator's call is that isolation buys the
-#: freedom to install whatever a repo needs (claudio-vscode #1 burned 18
-#: gate attempts on `npm: not found` before the image shipped node).
-#: Deliberately a small allowlist — names must be Debian's, and a wrong guess
-#: must never install an unrelated binary that shadows the missing one.
-_AUTO_INSTALL = {
-    "npm": ("nodejs", "npm"),
-    "node": ("nodejs", "npm"),
-    "rg": ("ripgrep",),
-    "jq": ("jq",),
-    "make": ("make",),
-    "cmake": ("cmake",),
-    "gcc": ("gcc",),
-    "g++": ("g++",),
-    "sqlite3": ("sqlite3",),
-    "curl": ("curl",),
-    "wget": ("wget",),
-    "ffmpeg": ("ffmpeg",),
-    "pandoc": ("pandoc",),
-    "dot": ("graphviz",),
-}
-
-
 def _missing_tool_name(output: str) -> str:
     ms = _MISSING_TOOL_RE.findall(output or "")
     return ms[-1] if ms else ""
-
-
-def _apt_install(packages: tuple[str, ...]) -> bool:
-    """Best-effort one-shot apt install for a check's missing tool.
-
-    Timeouts stay well under the runner's 600s running lease: the heartbeat
-    is stopped while the gate runs, so a slow mirror must fail back into the
-    gate's own bookkeeping, not into a lease expiry that requeues the task
-    under a still-running attempt.
-    """
-    try:
-        r = subprocess.run(["apt-get", "update"], capture_output=True,
-                           text=True, timeout=120)
-        if r.returncode != 0:
-            return False
-        r = subprocess.run(
-            ["apt-get", "install", "-y", "--no-install-recommends", *packages],
-            capture_output=True, text=True, timeout=300)
-        return r.returncode == 0
-    except Exception:  # noqa: BLE001 - install is best-effort
-        return False
 
 
 class EvidenceGate:
@@ -308,6 +266,37 @@ class EvidenceGate:
         scope_base = scope_base or baseline
         checks: list[dict[str, Any]] = []
         passed = True
+
+        # 0. toolchain preflight (#315): every binary the brief *declares*
+        # must be available before a single check command runs. A missing one
+        # that the gate cannot provision is an environment gap — the identical
+        # command fails identically on every retry — so the run aborts here,
+        # env-class, before any attempt is consumed, with a root cause naming
+        # the prerequisite and how to provide it.
+        pre = preflight_toolchains(brief)
+        pre_entry: dict[str, Any] = {"check": "preflight", "ok": pre["ok"],
+                                     "declared": pre["declared"]}
+        if pre["provisioned"]:
+            pre_entry["provisioned"] = ",".join(pre["provisioned"])
+        if not pre["ok"]:
+            tool = pre["missing"][0]
+            pre_entry.update(ok=False, missing_tool=tool, env_failure=True,
+                             exit=ENV_EXIT_CODE, detail=pre["root_cause"])
+            checks.append(pre_entry)
+            try:
+                evaluated_commit = self.wt.head_commit(worktree)
+            except Exception:  # noqa: BLE001
+                evaluated_commit = ""
+            return {"passed": False,
+                    "reason": f"preflight: {pre['root_cause']}"[:1000],
+                    "checks": checks,
+                    "rejections": rejection_records(checks, evaluated_commit),
+                    "root_cause": environment_root_cause(checks),
+                    "changed_files": []}
+        if pre["provisioned"]:
+            # a clean no-op preflight adds no evidence; a provisioning it
+            # performed is audit-relevant, so only that case is recorded
+            checks.append(pre_entry)
 
         # 1. run: commands
         run_cmds = brief.get("run") or []
