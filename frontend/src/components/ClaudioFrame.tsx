@@ -126,7 +126,10 @@ export function ClaudioFrameView() {
             </span>
           }
         >
-          Claudio UI
+          <span className="flex items-center gap-2">
+            <img src="/claudio-logo.svg" alt="Claudio logo" className="h-4 w-4 shrink-0" />
+            Claudio UI
+          </span>
         </SectionTitle>
 
         <div className="px-4 pt-3 text-sm text-slate-600 dark:text-slate-300">
