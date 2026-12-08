@@ -1,9 +1,13 @@
 """Recorded Learnings injection into the orchestrator's task prompt.
 
-A task that patches existing working code gets the executor learnings recorded
-so far appended to its prompt as a labelled section; a greenfield task gets
-nothing, and an empty learnings store leaves the prompt byte-identical to what
-it was before the feature.
+A task that patches existing working code gets a labelled learnings section
+appended to its prompt; a greenfield task gets nothing, and an empty learnings
+store leaves the prompt byte-identical to what it was before the feature.
+
+The dispatch path (what actually reaches an agent) is relevance-gated: only
+*validated* (``done``) learnings whose applicability context matches the task
+are shipped — a pending lesson or a lesson earned on unrelated code never
+rides the dispatch (see tests/unit/test_prompt_relevant_learnings.py).
 """
 from __future__ import annotations
 
@@ -208,14 +212,47 @@ def _dispatch_brief(db, brief_dict):
     return msg["brief"]
 
 
+def _record_validated(conn, text=MINIMAL_DIFF, applicability=None,
+                      source=None):
+    """A validated (``done``) learning whose applicability matches the
+    dispatch test task (writable ``src/**``)."""
+    return repo_learnings.insert_learning(
+        conn, source or repo_learnings.SOURCE_EXECUTOR, text,
+        status=repo_learnings.STATUS_DONE,
+        applicability=applicability or {"paths": ["src/runner.py"]})
+
+
 def test_dispatch_ships_learnings_for_patch_task(db):
-    _record(db)
+    _record_validated(db)
     shipped = _dispatch_brief(db, {"objective": "o", "acceptance": "a",
                                    "run": ["echo x"], "writable": ["src/**"],
                                    "repo": "o/r", "task_kind": "patch"})
     assert MINIMAL_DIFF in shipped["learnings_block"]
     # and it reaches the agent through the executor-side builder
     assert MINIMAL_DIFF in build_prompt(contracts.Brief(**shipped))
+
+
+def test_dispatch_ships_nothing_for_unverified_learning(db):
+    """A pending learning has not proven itself: it never rides the dispatch."""
+    _record(db)  # pending, applicability would otherwise match
+    repo_learnings.record_applicability(
+        db, repo_learnings.list_learnings(db)[0]["id"],
+        {"paths": ["src/runner.py"]})
+    shipped = _dispatch_brief(db, {"objective": "o", "acceptance": "a",
+                                   "run": ["echo x"], "writable": ["src/**"],
+                                   "repo": "o/r", "task_kind": "patch"})
+    assert not shipped.get("learnings_block")
+    assert MINIMAL_DIFF not in build_prompt(contracts.Brief(**shipped))
+
+
+def test_dispatch_ships_nothing_for_unrelated_learning(db):
+    """A validated lesson earned on other code does not apply to this task."""
+    _record_validated(db, applicability={"paths": ["docs/**"]})
+    shipped = _dispatch_brief(db, {"objective": "o", "acceptance": "a",
+                                   "run": ["echo x"], "writable": ["src/**"],
+                                   "repo": "o/r", "task_kind": "patch"})
+    assert not shipped.get("learnings_block")
+    assert MINIMAL_DIFF not in build_prompt(contracts.Brief(**shipped))
 
 
 def test_dispatch_ships_nothing_for_greenfield_task(db):
