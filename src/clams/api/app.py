@@ -784,7 +784,41 @@ def _workflow_row(row, ro: sqlite3.Connection) -> dict:
     if d.get("finished_at") is None and d.get("status") in TERMINAL_WORKFLOW_STATUSES:
         d["finished_at"] = _col(row, "updated_at")
     _add_failure_reason(d)
+    _add_block_reason(d)
     return d
+
+
+def _add_block_reason(d: dict) -> None:
+    """Project the stored block reason onto a workflow dict.
+
+    A blocked workflow always carries ``block_reason`` — ``{"step_id": ...,
+    "cause": ...}``: where the run blocked (the blocking task/step id, or
+    ``planning`` when no plan could be produced) and why — persisted on the
+    workflow record at the blocked transition
+    (``repo_workflows.set_block_reason``). For a row that blocked before the
+    column existed it is derived from the structured failure reason
+    (``blocking_task_id`` + ``detail``); with nothing to derive from the
+    field is served empty rather than invented. The raw
+    ``block_reason_json`` column is always dropped, and non-blocked
+    workflows carry no ``block_reason`` at all.
+    """
+    raw = d.pop("block_reason_json", None)
+    if d.get("status") != "blocked":
+        return
+    reason = None
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            reason = {"step_id": str(parsed.get("step_id") or ""),
+                      "cause": str(parsed.get("cause") or "")}
+    if reason is None:
+        fr = d.get("failure_reason") or {}
+        reason = {"step_id": str(fr.get("blocking_task_id") or ""),
+                  "cause": str(fr.get("detail") or "")}
+    d["block_reason"] = reason
 
 
 def _add_failure_reason(d: dict) -> None:

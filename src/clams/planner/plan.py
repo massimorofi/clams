@@ -362,6 +362,10 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
                            if wf["gh_issue_number"] else ""),
                 detail=(errors[-1] if errors else "unknown")[:400])
             repo_workflows.set_failure(conn, workflow_id, reason.to_dict())
+            # no task exists yet, so the blocking step is the planning step
+            # itself; the validation error is the cause
+            repo_workflows.set_block_reason(conn, workflow_id, "planning",
+                                            reason.detail)
             repo_alerts.raise_alert(conn, "plan", "error",
                                     f"workflow {workflow_id} unplanable: "
                                     f"{errors[-1] if errors else 'unknown'}")
@@ -376,6 +380,7 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
         # a workflow that was blocked and is now planned (e.g. after an
         # operator replan) must not keep serving the stale block reason
         repo_workflows.set_failure(conn, workflow_id, None)
+        repo_workflows.set_block_reason(conn, workflow_id, None, None)
         # replan swap: the fresh plan is reconciled into the existing task set
         # rather than replacing it. Deleting the old rows minted a new task_id
         # per replan, which made the gh_subissue outbox key look unseen and

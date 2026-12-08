@@ -49,6 +49,46 @@ def set_status(conn: sqlite3.Connection, workflow_id: str, status: str) -> None:
                  (status, utcnow_s(), workflow_id))
 
 
+def ensure_block_reason_column(conn: sqlite3.Connection) -> None:
+    """Add ``workflows.block_reason_json`` if missing (idempotent).
+
+    The column carries the structured block reason — ``{"step_id": ...,
+    "cause": ...}`` — recorded when a workflow transitions to 'blocked'.
+    Applied as an idempotent Python-side schema fixup from
+    :func:`clams.db.conn.migrate` (the same no-numbered-migration pattern as
+    ``context.providers.builtin.ensure_schema``), so it is safe on a fresh
+    database and on an upgraded volume whose workflows table predates it.
+    Existing rows receive NULL.
+    """
+    cols = {r["name"] for r in
+            conn.execute("PRAGMA table_info(workflows)").fetchall()}
+    if "block_reason_json" not in cols:
+        conn.execute("ALTER TABLE workflows ADD COLUMN block_reason_json TEXT")
+
+
+def set_block_reason(conn: sqlite3.Connection, workflow_id: str,
+                     step_id: Optional[str],
+                     cause: Optional[str]) -> None:
+    """Record (or clear) why and where a workflow blocked.
+
+    Stored as JSON ``{"step_id": ..., "cause": ...}`` in
+    ``block_reason_json``: ``step_id`` names the blocking step (the task
+    whose failure stranded the workflow, or the planning step when no plan
+    could be produced), ``cause`` is the failure cause. Written at the
+    blocked transition and cleared (pass None) when a blocked workflow is
+    replanned, so the workflow detail never serves a stale block. The
+    control-plane API renders it as ``block_reason`` on the workflow
+    projection.
+    """
+    reason = None if step_id is None and cause is None else {
+        "step_id": step_id or "", "cause": cause or ""}
+    conn.execute(
+        "UPDATE workflows SET block_reason_json=?, updated_at=? "
+        "WHERE workflow_id=?",
+        (json.dumps(reason) if reason is not None else None,
+         utcnow_s(), workflow_id))
+
+
 def set_failure(conn: sqlite3.Connection, workflow_id: str,
                 reason: Optional[dict[str, Any]]) -> None:
     """Record (or clear) the structured failure reason of a workflow.
