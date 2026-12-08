@@ -159,7 +159,16 @@ interprets slash commands, and publishes replies to
 | `/replan <workflow_id>` | queue a replan — same `INSERT INTO commands` path as the UI; planner applies it |
 | `/cancel <workflow_id>` | queue a cancel of a non-terminal workflow (stops its unfinished tasks) |
 | `/logs <workflow_id>` | last 15 timeline events of the workflow and its tasks |
+| `/questions` | open executor questions awaiting an answer (id, task, question, numbered options) |
+| `/answer <question_id> <n\|free text>` | answer an open question by option number or free text — queues an `answer` command the planner applies to resume the task |
 | `/pause` / `/resume` | queue scheduling pause/resume |
+
+`/answer` is race-safe: before queueing anything it re-checks the question's
+status, so a question that is no longer `open` (already answered, expired or
+cancelled — e.g. in the UI between `/questions` and `/answer`) gets a clear
+error reply naming its current status and **no state change**: no command is
+queued and no answer is recorded. An option number outside `1..len(options)`
+is likewise rejected with the valid range, leaving the question open.
 
 The consumer's only database write is `INSERT INTO commands` (the sanctioned
 API write path); everything else is read-only. Poison payloads are
