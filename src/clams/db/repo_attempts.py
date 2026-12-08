@@ -66,7 +66,16 @@ def classify_failure(outcome: str, gate_passed: bool,
 
 
 def failed_checks(result: Optional[dict]) -> list[dict]:
-    """Compact [{cmd, exit, tail}] for the evidence checks that did not pass."""
+    """Compact [{check, cmd, exit, detail, tail}] for the checks that failed.
+
+    ``check`` is the gate's own name for the failed check (run, scope,
+    clean_tree, ...) and ``detail`` its reason sentence when the gate
+    recorded one — together they say *which* check failed and *why*, which
+    is exactly what the next attempt's retry context needs to act on.
+    ``cmd``/``exit``/``tail`` keep the run-check shape older rows carry, so
+    every consumer of ``checks_json`` (summary formatting, the improvement
+    analyzer) reads old and new rows with the same code.
+    """
     out: list[dict] = []
     try:
         checks = ((result or {}).get("evidence") or {}).get("checks") or []
@@ -77,11 +86,15 @@ def failed_checks(result: Optional[dict]) -> list[dict]:
     for c in checks:
         if not isinstance(c, dict) or c.get("ok"):
             continue
-        cmd = str(c.get("cmd") or c.get("check") or "")[:100]
+        name = str(c.get("check") or "")[:40]
+        cmd = str(c.get("cmd") or "")[:100]
+        detail = " ".join(str(c.get("detail") or "").split())[:MAX_CHECK_TAIL]
         tail_lines = [ln for ln in str(c.get("output_tail") or "")
                       .splitlines() if ln.strip()]
-        out.append({"cmd": cmd,
-                    "exit": c.get("exit", c.get("detail", "?")),
+        out.append({"check": name or cmd,
+                    "cmd": cmd,
+                    "exit": c.get("exit", "?"),
+                    "detail": detail,
                     "tail": tail_lines[-1][:MAX_CHECK_TAIL] if tail_lines else ""})
         if len(out) >= MAX_CHECKS:
             break
@@ -143,7 +156,19 @@ def _format_attempt(r: sqlite3.Row) -> str:
     for c in checks:
         if not isinstance(c, dict):
             continue
-        seg = f"`{c.get('cmd', '')}` exit {c.get('exit', '?')}"
+        name = str(c.get("check") or "")
+        cmd = str(c.get("cmd") or "")
+        detail = str(c.get("detail") or "")
+        if cmd:
+            seg = f"`{cmd}` exit {c.get('exit', '?')}"
+            if name and name != cmd:
+                seg = f"{name} {seg}"
+        else:
+            seg = name or "check"
+            if c.get("exit", "?") != "?":
+                seg += f" exit {c['exit']}"
+        if detail:
+            seg += f": {detail}"
         if c.get("tail"):
             seg += f" | {c['tail']}"
         parts.append(seg)
