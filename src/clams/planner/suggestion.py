@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from .. import prompts
 from ..db import repo_workflows
@@ -54,7 +54,7 @@ def resolve_client(settings: Any, explicit: Any = None) -> Any:
     return ClaudioClient(url, token, timeout=SUGGESTION_TIMEOUT_S)
 
 
-def block_reason_of(conn, workflow_id: str) -> Optional[dict]:
+def block_reason_of(conn, workflow_id: str) -> dict | None:
     """The workflow's recorded ``block_reason`` as ``{step_id, cause}``.
 
     Reads the JSON written at the blocked transition by
@@ -67,7 +67,8 @@ def block_reason_of(conn, workflow_id: str) -> Optional[dict]:
         return None
     try:
         raw = (wf["block_reason_json"]
-               if "block_reason_json" in wf.keys() else None)
+               if "block_reason_json" in wf.keys()  # noqa: SIM118
+               else None)  # sqlite3.Row: `in row` tests values, not keys
     except AttributeError:  # pragma: no cover - plain dict in tests
         raw = getattr(wf, "block_reason_json", None)
     if not raw:
@@ -94,7 +95,7 @@ def _reply_text(response: Any) -> str:
 
 
 def suggest_how_to_proceed(conn, workflow_id: str, settings: Any, *,
-                           client: Any = None) -> Optional[str]:
+                           client: Any = None) -> str | None:
     """Ask the Planner how to move forward on a blocked workflow.
 
     Invokes the Planner with the workflow's recorded ``block_reason``
@@ -107,14 +108,14 @@ def suggest_how_to_proceed(conn, workflow_id: str, settings: Any, *,
     """
     try:
         return _suggest(conn, workflow_id, settings, client=client)
-    except Exception:  # noqa: BLE001 - a suggestion must never break the block
+    except Exception:  # a suggestion must never break the block
         log.exception("planner block suggestion failed for workflow %s",
                       workflow_id)
         return None
 
 
 def _suggest(conn, workflow_id: str, settings: Any, *,
-             client: Any = None) -> Optional[str]:
+             client: Any = None) -> str | None:
     reason = block_reason_of(conn, workflow_id)
     if reason is None:
         log.info("no block_reason on workflow %s; skipping planner suggestion",
