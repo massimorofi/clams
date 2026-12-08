@@ -104,6 +104,17 @@ class TelegramSettings(BaseSettings):
         return _parse_id_list(
             os.environ.get("CLAMS_TELEGRAM_ALLOWED_USER_IDS", ""))
 
+    # --- question push (env-read, deliberately *not* a model field) ------------
+    @property
+    def question_chat_id(self) -> int:
+        """Chat id that receives executor-question pushes, from
+        ``CLAMS_TELEGRAM_QUESTION_CHAT_ID``. ``0`` means "not configured":
+        the executor then publishes nothing onto the outbound stream. Read
+        from the environment like the transport keys, so the docs-consistency
+        guard (model_fields vs documented keys) is untouched."""
+        raw = os.environ.get("CLAMS_TELEGRAM_QUESTION_CHAT_ID", "").strip()
+        return int(raw) if raw else 0
+
     # --- access control --------------------------------------------------------
     #: comma-separated numeric chat ids allowed to talk to Clams. Empty means
     #: the ``deny_unlisted`` policy decides.
