@@ -48,3 +48,36 @@ def heartbeat_age_s(conn: sqlite3.Connection) -> Optional[float]:
     if not ts:
         return None
     return max(0.0, time.time() - iso_to_epoch(ts))
+
+
+# ------------------------------------------------------- board-sweep failures
+# Consecutive GitHub board-sweep failures per project, persisted in
+# runtime_state (the existing key/value state store) so the counter survives
+# planner restarts and a silent-failing project can be detected and disabled.
+
+KEY_BOARD_SWEEP_FAILURES = "board_sweep_failures"
+
+
+def _board_sweep_failures_key(repo: str) -> str:
+    return f"{KEY_BOARD_SWEEP_FAILURES}:{repo}"
+
+
+def get_board_sweep_failures(conn: sqlite3.Connection, repo: str) -> int:
+    """Consecutive board-sweep failures recorded for ``repo`` (0 if none)."""
+    raw = get_runtime_state(conn, _board_sweep_failures_key(repo))
+    try:
+        return int(raw) if raw is not None else 0
+    except ValueError:
+        return 0
+
+
+def incr_board_sweep_failures(conn: sqlite3.Connection, repo: str) -> int:
+    """Record one more consecutive board-sweep failure; returns the new count."""
+    count = get_board_sweep_failures(conn, repo) + 1
+    set_runtime_state(conn, _board_sweep_failures_key(repo), str(count))
+    return count
+
+
+def reset_board_sweep_failures(conn: sqlite3.Connection, repo: str) -> None:
+    """Clear the consecutive board-sweep failure counter for ``repo``."""
+    set_runtime_state(conn, _board_sweep_failures_key(repo), "0")
