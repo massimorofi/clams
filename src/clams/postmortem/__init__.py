@@ -17,6 +17,7 @@ from typing import Iterable, Optional, Union
 from datetime import datetime
 
 from .report import (  # noqa: F401
+    NO_CANCELLATION_REASON,
     REPORT_SCHEMA_VERSION,
     build_report,
     utc_stamp,
@@ -45,6 +46,7 @@ from .validate import (  # noqa: F401
 __all__ = [
     "DEFAULT_LIMIT",
     "MAX_REPORT_BYTES",
+    "NO_CANCELLATION_REASON",
     "REPORT_SCHEMA_VERSION",
     "ReportValidationError",
     "Snapshot",

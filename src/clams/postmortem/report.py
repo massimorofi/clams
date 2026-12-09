@@ -15,13 +15,17 @@ Contract
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
-from .snapshot import Snapshot, ref_attempt, ref_task, ref_workflow
+from .snapshot import Snapshot, ref_attempt, ref_event, ref_task, ref_workflow
 
 #: bump the minor version for additive changes, the major for breaking ones
-REPORT_SCHEMA_VERSION = "1.0.0"
+#: 1.1.0: cancelled tasks get their own ``task_cancelled`` finding, and
+#: cancellation findings carry the explicit ``cancellation_reason`` captured
+#: at the point of cancellation (#416).
+REPORT_SCHEMA_VERSION = "1.1.0"
 
 REPORT_TYPE = "postmortem"
 
@@ -31,6 +35,7 @@ FINDING_TYPES = (
     "workflow_failed",
     "workflow_cancelled",
     "task_failed",
+    "task_cancelled",
     "repeated_attempts",
     "gate_rejected",
     "infra_failure",
@@ -38,6 +43,11 @@ FINDING_TYPES = (
     "no_attempt_history",
     "evidence_truncated",
 )
+
+#: used when a cancelled row predates reason capture (or was cancelled by a
+#: path that had no reason to give): the finding stays non-empty and honest
+#: about the gap instead of silently omitting the reason field.
+NO_CANCELLATION_REASON = "no explicit reason recorded"
 
 #: the only status a recommendation may ever have
 PROPOSAL_STATUS = "proposal"
@@ -56,7 +66,8 @@ def utc_stamp(dt: Optional[datetime] = None) -> str:
 
 def new_finding(*, finding_id: str, ftype: str, severity: str,
                 summary: str, evidence_refs: Iterable[str],
-                workflow_id: str = "") -> dict:
+                workflow_id: str = "",
+                cancellation_reason: str = "") -> dict:
     """A finding that cites nothing is not a finding: it is a guess."""
     if ftype not in FINDING_TYPES:
         raise ReportContractError(f"unknown finding type {ftype!r}")
@@ -66,7 +77,7 @@ def new_finding(*, finding_id: str, ftype: str, severity: str,
     if not refs:
         raise ReportContractError(
             f"finding {finding_id!r} must cite at least one evidence reference")
-    return {
+    finding = {
         "finding_id": finding_id,
         "type": ftype,
         "severity": severity,
@@ -74,6 +85,39 @@ def new_finding(*, finding_id: str, ftype: str, severity: str,
         "summary": summary,
         "evidence_refs": sorted(set(refs)),
     }
+    if cancellation_reason:
+        finding["cancellation_reason"] = cancellation_reason
+    return finding
+
+
+def _cancellation_reason(snapshot: Snapshot, scope: str, ref: str) -> tuple[str, list[str]]:
+    """The explicit reason a cancellation event recorded for ``scope``/``ref``.
+
+    Scans the snapshot's event evidence for the newest cancellation event on
+    this ref whose payload carries ``cancellation_reason`` (written at the
+    point of cancellation by :mod:`clams.planner.cancellation`). Returns
+    ``(reason, event_refs)``; ``reason`` is empty when no event carried one,
+    and the caller substitutes :data:`NO_CANCELLATION_REASON`.
+    """
+    best_reason = ""
+    best_refs: list[str] = []
+    for rec in snapshot.evidence.values():
+        if rec.get("kind") != "event":
+            continue
+        if rec.get("scope") != scope or str(rec.get("ref")) != str(ref):
+            continue
+        try:
+            data = json.loads(rec.get("data") or "")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        reason = str(data.get("cancellation_reason") or "").strip()
+        if reason:
+            # events are appended in time order; the last word wins
+            best_reason = reason
+            best_refs = [ref_event(rec.get("event_id"))]
+    return best_reason, best_refs
 
 
 def new_recommendation(*, recommendation_id: str, title: str, rationale: str,
@@ -137,11 +181,15 @@ def derive_findings(snapshot: Snapshot) -> list[dict]:
                          f"{len(failed_tasks)} failed task(s)"),
                 evidence_refs=refs))
         elif wf.get("status") == "cancelled":
+            reason, ev_refs = _cancellation_reason(snapshot, "workflow", wid)
+            reason = reason or NO_CANCELLATION_REASON
             findings.append(new_finding(
                 finding_id=fid(), ftype="workflow_cancelled", severity="warn",
                 workflow_id=wid,
-                summary=f"workflow {wid} was cancelled before completing",
-                evidence_refs=[wf_ref]))
+                summary=(f"workflow {wid} was cancelled before completing — "
+                         f"reason: {reason}"),
+                evidence_refs=[wf_ref] + ev_refs,
+                cancellation_reason=reason))
 
         if int(wf.get("replans") or 0) > 0:
             findings.append(new_finding(
@@ -165,6 +213,20 @@ def derive_findings(snapshot: Snapshot) -> list[dict]:
                              f"ended 'failed' after {t.get('attempt')} "
                              f"attempt(s)"),
                     evidence_refs=[t_ref] + a_refs))
+            if t.get("status") == "cancelled":
+                # #416: a cancelled task must say *why* in the postmortem,
+                # not just *that* it stopped — the reason was captured at
+                # the point of cancellation and rides in the event payload.
+                reason, ev_refs = _cancellation_reason(snapshot, "task", tid)
+                reason = reason or NO_CANCELLATION_REASON
+                findings.append(new_finding(
+                    finding_id=fid(), ftype="task_cancelled", severity="warn",
+                    workflow_id=wid,
+                    summary=(f"task {tid} "
+                             f"('{str(t.get('title'))[:60]}') was cancelled — "
+                             f"reason: {reason}"),
+                    evidence_refs=[t_ref] + ev_refs,
+                    cancellation_reason=reason))
             if int(t.get("attempt") or 0) > 1:
                 findings.append(new_finding(
                     finding_id=fid(), ftype="repeated_attempts",
@@ -227,6 +289,11 @@ def derive_recommendations(findings: list[dict]) -> list[dict]:
             "Re-run the failed task with a tightened brief",
             "The recorded evidence points at a brief that was too vague to "
             "satisfy the gate."),
+        "task_cancelled": (
+            "Confirm each task cancellation states its reason",
+            "A cancelled task whose reason was never captured cannot be "
+            "audited; if the reason reads as a placeholder, the cancelling "
+            "caller should pass one."),
         "repeated_attempts": (
             "Consider splitting the task or raising its attempt budget",
             "Repeated attempts burn budget; a human should pick which."),
