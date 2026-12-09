@@ -58,6 +58,40 @@ GATE_SOURCE_CACHE = "cache"
 GATE_SOURCE_FRESH = "fresh"
 GATE_SOURCE_NONE = "none"
 
+#: marks a task result the runner produced without dispatching any attempt
+AUTO_COMPLETE_MARKER = "pre_dispatch_auto_complete"
+
+
+def auto_complete_reason(detection: dict[str, Any]) -> str:
+    """Reason string identifying a task result as a pre-dispatch
+    auto-completion, naming the evaluated HEAD and the detector's reasons."""
+    reasons = ", ".join(str(r) for r in (detection.get("reasons") or []))
+    head = str(detection.get("head_commit") or "")[:10]
+    return (f"pre-dispatch auto-completion: already done on HEAD {head}"
+            + (f" ({reasons})" if reasons else ""))
+
+
+def auto_complete_evidence(detection: dict[str, Any]) -> dict[str, Any]:
+    """Shape a detector verdict into gate-shaped evidence for a task the
+    runner completed before dispatch.
+
+    Carries the gate and deliverable blocks the detector observed (the proof
+    the work was already true of the evaluated commit) plus the identifying
+    reason string. The detector never records into the reuse cache, and this
+    evidence is not gate evidence either — it is the pre-dispatch verdict,
+    flagged as such.
+    """
+    return {
+        "passed": True,
+        "outcome": "passed",
+        "reason": auto_complete_reason(detection),
+        "auto_complete": AUTO_COMPLETE_MARKER,
+        "evaluated_commit": str(detection.get("head_commit") or ""),
+        "reasons": list(detection.get("reasons") or []),
+        "gate": detection.get("gate") or {},
+        "deliverables": detection.get("deliverables") or {},
+    }
+
 
 def _git(worktree: Path, *args: str) -> subprocess.CompletedProcess:
     # the exit code is the answer here (absent commit / non-ancestor is a
