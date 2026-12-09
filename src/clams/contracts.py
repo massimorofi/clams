@@ -102,6 +102,15 @@ class Brief(BaseModel):
     # or "greenfield" (creates new files). Absent means "infer from the tree".
     # Drives Recorded Learnings injection (clams.commands).
     task_kind: Optional[str] = None
+    # --- declared deliverables (#431) ----------------------------------------
+    # The pre-dispatch already-done detector (clams.executor.pre_dispatch)
+    # checks these against the current HEAD before the first attempt is
+    # dispatched: a task whose declared deliverables are already present is
+    # completed without paying for a session. Empty groups are never declared
+    # and never satisfied, so a brief that omits them behaves exactly as before.
+    expected_files: list[str] = Field(default_factory=list)
+    expected_commits: list[str] = Field(default_factory=list)
+    expected_test_suites: list[str] = Field(default_factory=list)
     # rendered "Recorded Learnings" section the planner ships at dispatch time,
     # so the bus-only executor never reads the learnings store itself
     learnings_block: Optional[str] = None

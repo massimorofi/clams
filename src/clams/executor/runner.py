@@ -25,6 +25,7 @@ from ..context.sessions import EXECUTOR_SCOPE
 from ..context.workspace import WorkflowLock
 from . import evidence as evidence_mod
 from .evidence import EvidenceGate
+from .pre_dispatch import auto_complete_evidence, detect_already_done
 from .reuse import EvidenceReuseCache, gate_with_reuse
 from .worktree import WorktreeManager
 
@@ -528,6 +529,28 @@ class ExecutorRunner:
         except Exception:  # noqa: BLE001
             pass
 
+    def _pre_dispatch_detection(self, msg: contracts.TaskDispatch,
+                                brief: contracts.Brief,
+                                worktree: Any) -> Optional[dict[str, Any]]:
+        """Consult the pre-dispatch already-done detector for a first attempt.
+
+        Returns the verdict dict when the work is already true of the current
+        HEAD (gate commands already pass on the tree the attempt would start
+        from, or the declared deliverables are already implemented), else
+        None. A detector error is not-done: a check that cannot be made must
+        never block the dispatch that used to happen unconditionally.
+        """
+        try:
+            detection = detect_already_done(
+                worktree, brief.model_dump(), brief.base_ref,
+                cache=self.evidence_cache,
+                request_id=f"{msg.task_id}:{msg.attempt}")
+        except Exception:  # noqa: BLE001 - a failed check is not-done
+            log.exception("task %s: pre-dispatch detection failed; "
+                          "dispatching normally", msg.task_id)
+            return None
+        return detection if detection.get("already_done") else None
+
     def run_task(self, msg: contracts.TaskDispatch, d: Delivered) -> None:
         brief = msg.brief
         per_wf = self._per_workflow
@@ -567,6 +590,35 @@ class ExecutorRunner:
             return
 
         try:
+            # pre-dispatch already-done gate (#332, #431): a task about to
+            # receive its FIRST attempt is checked against the current HEAD
+            # before any session is paid for. When the gate commands already
+            # pass, or the brief's declared deliverables are already
+            # implemented on this tree, the task is completed without
+            # dispatching an attempt at all — no session, no gate re-run.
+            # A not-done verdict (or a detector error) falls straight through:
+            # dispatch proceeds exactly as before.
+            if msg.attempt == 1:
+                detection = self._pre_dispatch_detection(msg, brief, worktree)
+                if detection is not None:
+                    evidence = auto_complete_evidence(detection)
+                    log.info("task %s: %s", msg.task_id, evidence["reason"])
+                    self._emit_result(msg, "success", session_ref=session_ref,
+                                      branch=branch,
+                                      commit_sha=str(
+                                          detection.get("head_commit") or ""),
+                                      evidence=evidence, changed_files=[],
+                                      log_tail="", error_code="",
+                                      session_gen=session_gen,
+                                      checkpoint_before=checkpoint_before,
+                                      checkpoint_after=checkpoint_before,
+                                      context_tokens=context_tokens,
+                                      usage={})
+                    self.bus.ack(self.s.stream_tasks, self.s.group_executors,
+                                 d.id)
+                    if not per_wf:
+                        self.wt.remove(brief.repo, msg.task_id, msg.attempt)
+                    return
             self._emit("task.started", msg, session_ref=session_ref,
                        extra={"executor_id": self.executor_id,
                               "session_gen": session_gen,
