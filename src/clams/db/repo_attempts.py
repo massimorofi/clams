@@ -43,6 +43,13 @@ MAX_CHECK_TAIL = 160
 MAX_ERROR_EXCERPT = 1000
 DEFAULT_SUMMARY_MAX_CHARS = 1200
 
+#: How many consecutive attempts the identical failed check must repeat across
+#: before the retry ladder is circuit-broken. Two is the minimum that can call
+#: itself a *repeat*: one failure is a failure; the second identical failure
+#: says the retry is not changing anything, so a third run would only burn the
+#: remaining budget for the same verdict.
+CIRCUIT_BREAK_THRESHOLD = 2
+
 
 def classify_failure(outcome: str, gate_passed: bool,
                      error_code: str = "") -> str:
@@ -99,6 +106,60 @@ def failed_checks(result: Optional[dict]) -> list[dict]:
         if len(out) >= MAX_CHECKS:
             break
     return out
+
+
+def failure_signature(checks: Optional[list[dict]]) -> str:
+    """Stable identity of *which* checks failed: ``check|cmd|exit|detail`` per
+    check, sorted and joined. '' when nothing check-shaped failed — an exec
+    error has no checks, so it can never trip the circuit breaker on this
+    signal.
+
+    ``tail`` is deliberately excluded: the output tail rewords itself between
+    runs (timestamps, counters, which test happened to fail first), while the
+    check name, its command, its exit code and the gate's reason sentence are
+    what make two failures *the same failure*.
+    """
+    parts: list[str] = []
+    for c in checks or []:
+        if not isinstance(c, dict):
+            continue
+        parts.append(f"{c.get('check', '')}|{c.get('cmd', '')}|"
+                     f"{c.get('exit', '?')}|{c.get('detail', '')}")
+    return ";".join(sorted(parts))
+
+
+def identical_failure_streak(conn: sqlite3.Connection, task_id: str,
+                             signature: str) -> int:
+    """How many of the most recent recorded attempts failed with exactly this
+    check signature, counting backwards and stopping at the first attempt that
+    differs — including a success, whose signature is ''.
+
+    The attempt being handled now is NOT counted: its row is recorded only
+    after the state machine has decided where it lands. Callers add one for
+    the current attempt.
+    """
+    if not signature:
+        return 0
+    streak = 0
+    for r in reversed(get_attempts(conn, task_id)):
+        try:
+            checks = json.loads(r["checks_json"] or "[]")
+        except ValueError:
+            break
+        if failure_signature(checks) != signature:
+            break
+        streak += 1
+    return streak
+
+
+def circuit_break_reason(checks: list[dict], streak: int) -> str:
+    """The error_log sentence for a circuit-broken task: names the checks that
+    repeated and says why the remaining attempts were aborted."""
+    names = ", ".join(sorted({str(c.get("check") or c.get("cmd") or "check")
+                              for c in checks if isinstance(c, dict)})) or "check"
+    return (f"circuit break: {names} failed identically on {streak} consecutive "
+            f"attempts; retrying cannot change the outcome, remaining attempts "
+            f"aborted")
 
 
 def record_attempt(conn: sqlite3.Connection, *, task_id: str, workflow_id: str,
