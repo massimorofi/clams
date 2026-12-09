@@ -16,8 +16,8 @@ from clams.executor.runner import build_prompt
 
 
 def _brief(**kw) -> contracts.Brief:
-    base = dict(objective="Patch the runner", acceptance="tests pass",
-                run=["pytest -q"], writable=["src/**"], repo="o/r")
+    base = {"objective": "Patch the runner", "acceptance": "tests pass",
+            "run": ["pytest -q"], "writable": ["src/**"], "repo": "o/r"}
     base.update(kw)
     return contracts.Brief(**base)
 
