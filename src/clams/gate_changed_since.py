@@ -19,7 +19,14 @@ bytecode the gate's own re-runs regenerate):
     included — is an **expected change**, never a violation;
   * a change outside that scope stays a **violation**, rejected with an
     actionable reason naming the files, the declared scope, and how to
-    resolve it (revert the edit, or declare the path writable).
+    resolve it (revert the edit, or declare the path writable);
+  * the baseline the changes are measured from is the **workflow checkpoint**
+    when one is known — advanced past the commits earlier tasks already
+    landed, so those commits are baseline rather than changes. Measuring
+    from a stale base ref instead charged a task its predecessors' files as
+    out-of-scope violations, the same cordoning-off this rule exists to stop
+    (the evidence gate's ``checkpoint_sha or base_ref`` discipline, mirrored
+    here via :meth:`clams.executor.worktree.WorktreeManager.changed_since`).
 
 The glob semantics are the scope gate's
 (:func:`clams.executor.scope.is_writable` — including its catch-all
@@ -117,15 +124,24 @@ def check_changed_since(changed: list[str], writable: list[str],
 
 def check_worktree_changed_since(wt: Any, worktree: Any, ref: str,
                                  brief: dict[str, Any],
-                                 evaluated_commit: str = "") -> dict[str, Any]:
+                                 evaluated_commit: str = "",
+                                 checkpoint_sha: str = "") -> dict[str, Any]:
     """Measure and judge in one call: every file ``worktree`` changed since
-    ``ref`` (committed plus dirt, bytecode excluded — #405), split against
-    ``brief``'s declared ``writable`` / ``forbidden`` scope.
+    the baseline (committed plus dirt, bytecode excluded — #405), split
+    against ``brief``'s declared ``writable`` / ``forbidden`` scope.
 
     The convenience wrapper the gate calls with its live worktree; the
     verdict is exactly :func:`check_changed_since`'s.
+
+    ``checkpoint_sha`` is the workflow checkpoint, advanced past the commits
+    earlier tasks of the workflow already landed: those commits are baseline,
+    not changes, and must never be charged to this task as out-of-scope
+    violations. When it is empty (or does not resolve to an ancestor of the
+    worktree's HEAD) the measurement falls back to ``ref`` — see
+    :meth:`clams.executor.worktree.WorktreeManager.changed_since`.
     """
-    changed = wt.changed_since(worktree, ref)
+    changed = wt.changed_since(worktree, ref,
+                               checkpoint_sha=checkpoint_sha or None)
     return check_changed_since(changed,
                                brief.get("writable") or [],
                                brief.get("forbidden") or [],
