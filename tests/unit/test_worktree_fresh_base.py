@@ -12,10 +12,16 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
+from clams import contracts
+from clams.bus import InMemoryBus
+from clams.claudio_client import ChatResponse
+from clams.config import Settings
 from clams.executor.evidence import EvidenceGate
+from clams.executor.runner import ExecutorRunner
 from clams.executor.worktree import WorktreeManager
 
 # Hermetic git: never depend on an ambient global/system gitconfig, nor on
@@ -250,3 +256,84 @@ def test_committed_file_visible_to_commit_gate(origin, tmp_path):
     assert commits["count"] == 1  # only the task's own commit, not upstream's
     assert ev["changed_files"] == ["agent.py"]
     assert ev["changed_files_vs_base"] == ["agent.py"]
+
+
+# --------------------------------------------------------------------------
+# Regression through the real dispatch path: the RUNNER must hand the commit
+# gate the seed HEAD, not the base ref name. The tests above call
+# EvidenceGate.run directly; this one drives ExecutorRunner end-to-end (fake
+# agent, in-memory bus) so the wiring — worktree seeded from the current
+# branch HEAD, gate baseline = that seed HEAD — is covered, not just the
+# gate's behaviour when handed the right baseline.
+# --------------------------------------------------------------------------
+
+
+class _FakeAgent:
+    """Scripted Claudio: commits one file in the dispatched worktree."""
+
+    def __init__(self, action):
+        self.action = action
+
+    def chat(self, message, session_id=None, approval_mode=None,
+             workspace_dir=None, timeout=None):
+        self.action(Path(workspace_dir))
+        return ChatResponse(run_id="r1", session_id=session_id or "s1",
+                            final_output="done the work", usage={})
+
+
+def test_runner_gates_base_task_against_seed_head(origin, tmp_path):
+    """A base task dispatched while the clone's local base ref lags the branch
+    tip: its worktree is seeded from the current HEAD (the run check sees the
+    file committed on the branch), and the commit gate evaluates against that
+    seed HEAD — the upstream commit is neither charged to the task's diff nor
+    credited as the task's own commit."""
+    remote, seed = origin
+    s = Settings(_env_file=None, heartbeat_interval_s=1,
+                 executor_alive_interval_s=0,
+                 work_root=str(tmp_path / "run"), db_path=str(tmp_path / "c.db"))
+    bus = InMemoryBus()
+    bus.ensure_group(s.stream_tasks, s.group_executors)
+    wt = WorktreeManager(s.work_root, remote_url_template=str(remote))
+    wt.add("o/r", "warm", 1, "main")  # clone exists at the initial commit
+    clone = wt.repo_dir("o/r")
+    (clone / "hello.txt").write_text("dirty scratch\n")  # blocks the ff
+
+    # upstream fix on main: touches the dirtied tracked file (so the clone's
+    # fast-forward is refused and its local ref stays stale) and adds a file
+    # the task's gate command depends on
+    (seed / "hello.txt").write_text("fixed upstream\n")
+    (seed / "fix.txt").write_text("fix on main\n")
+    _git("add", ".", cwd=seed)
+    _git("commit", "-m", "fix: upstream", cwd=seed)
+    _git("push", "origin", "main", cwd=seed)
+    seed_head = _git("rev-parse", "main", cwd=seed)
+    assert _git("rev-parse", "refs/heads/main", cwd=clone) != seed_head
+
+    brief = contracts.Brief(
+        objective="prove the upstream fix is visible",
+        acceptance="fix.txt present; task commits its own file",
+        run=["test -f fix.txt"], writable=["*.py"], repo="o/r", base_ref="main")
+    msg = contracts.TaskDispatch(task_id="t2", workflow_id="w1", attempt=1,
+                                 lease_token="L1", brief=brief)
+    bus.publish(s.stream_tasks, contracts.dump_message(msg))
+
+    def agent(ws: Path):
+        (ws / "agent.py").write_text("print('work')\n")
+        _git("add", ".", cwd=ws)
+        _git("commit", "-m", "task work", cwd=ws)
+
+    runner = ExecutorRunner(s, bus, _FakeAgent(agent), wt)
+    got = bus.read(s.stream_tasks, s.group_executors, "e1", count=1)
+    runner._handle(got[0])
+
+    bus.ensure_group(s.stream_events, "testgrp")
+    events = [contracts.parse_message(d.payload)
+              for d in bus.read(s.stream_events, "testgrp", "t", count=50)]
+    res = [e for e in events if e.type == "task.result"][-1]
+    assert res.outcome == "success", res.evidence
+    ev = res.evidence
+    assert ev["passed"] is True, ev["reason"]
+    commits = [c for c in ev["checks"] if c["check"] == "commits"][0]
+    assert commits["count"] == 1  # the task's own commit only, not upstream's
+    assert commits["baseline"] == seed_head  # gate measured from the seed HEAD
+    assert ev["changed_files"] == ["agent.py"]
