@@ -188,6 +188,32 @@ class WorktreeManager:
             log.warning("fast-forward of %s (%s) failed: %s",
                         head or "HEAD", repo, exc)
 
+    def resolve_seed(self, repo: str, base_ref: str) -> str:
+        """The commit a new worktree must branch from: the *current* HEAD of
+        ``base_ref``, not whatever the clone's local ref happens to hold.
+
+        ``fetch`` fast-forwards only the clone's checked-out branch, and only
+        while its working tree lets it — a dirty checkout whose incoming
+        commits touch the same files, or a base branch the clone does not
+        have checked out, leaves the local ref behind the remote tip. A
+        worktree cut from that stale ref silently starts from an old commit:
+        files already merged to the branch are missing for the agent and its
+        gate, and every successor inherits the gap. When the fetched remote
+        tip is a strict descendant of the local ref, seed from the remote
+        tip; a diverged or local-only ref is left alone (retry seeds,
+        integration refs, and the diverged-clone contract all rely on the
+        local tip winning). Anything that is not a plain branch name (a SHA,
+        a tag, a task branch) falls back to its own resolution, and an
+        unresolvable ref is returned verbatim so ``worktree add`` reports it.
+        """
+        clone = self.repo_dir(repo)
+        local = self._ref_sha(clone, f"refs/heads/{base_ref}")
+        remote = self._ref_sha(clone, f"refs/remotes/origin/{base_ref}")
+        if remote and remote != local and (
+                local is None or self._is_ancestor(clone, local, remote)):
+            return remote
+        return local or self._ref_sha(clone, base_ref) or base_ref
+
     # --------------------------------------------------------------- worktree
     @staticmethod
     def workflow_name(workflow_id: str) -> str:
@@ -236,6 +262,10 @@ class WorktreeManager:
         commits the shared session just made. When the tree is present it is
         returned untouched; only a first-time workspace is branched off
         ``base_ref`` (which is the workflow checkpoint when one is known).
+
+        A new tree is branched from the *resolved* seed — the current HEAD of
+        ``base_ref`` (see :meth:`resolve_seed`) — never from a clone-local ref
+        that has fallen behind the branch tip.
         """
         clone = self.ensure_clone(repo, base_ref)
         path = self.worktree_path(repo, task_id, attempt, name=name)
@@ -261,7 +291,13 @@ class WorktreeManager:
             _run(["git", "branch", "-D", branch], cwd=clone)
         except GitError:
             pass
-        _run(["git", "worktree", "add", str(path), "-b", branch, base_ref],
+        # Branch from the resolved seed: the current HEAD of base_ref. The
+        # clone's local ref can lag the branch tip (dirty checkout blocks the
+        # fast-forward, or base_ref is not the checked-out branch), and a tree
+        # cut from that stale ref hides commits already on the branch from
+        # the agent, its gate, and every successor.
+        seed = self.resolve_seed(repo, base_ref)
+        _run(["git", "worktree", "add", str(path), "-b", branch, seed],
              cwd=clone)
         self._scrub_remote(path)
         # the agent commits into the shared object store and the worktree's

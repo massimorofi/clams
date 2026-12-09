@@ -635,6 +635,15 @@ class ExecutorRunner:
             worktree, branch = self.wt.add(brief.repo, msg.task_id,
                                            msg.attempt, base,
                                            name=wt_name, reuse=per_wf)
+            # The exact commit this attempt starts from: add() branches from
+            # the current HEAD of the seed ref, and the gate must measure
+            # against that same commit — a clone-local base ref that lags the
+            # branch tip would hide commits already on the branch from the
+            # gate's run checks and charge them to this task's diff.
+            try:
+                seed_sha = self.wt.head_commit(worktree)
+            except Exception:  # noqa: BLE001 - provenance, never fatal
+                seed_sha = ""
         except Exception as exc:  # noqa: BLE001
             self._release(lock)
             self._emit_result(msg, "failed", session_ref=session_ref, branch="",
@@ -800,14 +809,22 @@ class ExecutorRunner:
                 return
 
             gate = EvidenceGate(self.wt)
-            # scope is measured from the seed ref (`base`), not the workflow
-            # base: on retry work reuse the branch already carries the previous
+            # scope is measured from the seed ref — the exact commit this
+            # attempt was branched from (`seed_sha`), not the workflow base:
+            # on retry work reuse the branch already carries the previous
             # attempt's files, and charging them to this attempt is
-            # unsatisfiable.
+            # unsatisfiable. For a base task (no checkpoint, seeded from the
+            # workflow base ref) the commit gate's baseline is that same seed
+            # HEAD: the base ref name can resolve to a clone-local ref that
+            # lags the branch tip, and measuring from it would charge the task
+            # with upstream commits and files it never touched.
+            gate_base = brief.base_ref
+            if seed_sha and not checkpoint_before and base == brief.base_ref:
+                gate_base = seed_sha
             evidence = gate_with_reuse(
-                gate, worktree, brief.model_dump(), brief.base_ref,
+                gate, worktree, brief.model_dump(), gate_base,
                 self.evidence_cache,
-                scope_base=base,
+                scope_base=seed_sha or base,
                 checkpoint_sha=checkpoint_before or None,
                 decision_event=self._decision_event(msg, final),
                 # evidence belongs to a request, not just to a tree: two tasks
