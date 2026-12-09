@@ -128,6 +128,38 @@ def detect_needs_input(text: str) -> Optional[tuple[str, list[str]]]:
     return m.group("q").strip(), opts
 
 
+#: The executor stops with this marker when the session is waiting on a human
+#: approval (a gated tool call, a sign-off only a person may give). The work
+#: is neither done nor wrong, so running the evidence gate over the
+#: half-finished tree would fail the attempt for something the agent was
+#: never allowed to finish — burning a retry and, at the end of the ladder,
+#: marking the task failed. Like NEEDS_INPUT the marker parks the task in the
+#: resumable ``waiting_input`` state: the attempt count is untouched, the
+#: worktree is kept, and the human approval resumes the same session.
+AWAITING_APPROVAL_RE = re.compile(
+    r"^[ \t]*AWAITING[ _-]*APPROVAL\b[ \t]*:?[ \t]*(?P<reason>.*)$",
+    re.IGNORECASE | re.MULTILINE)
+
+#: Reason recorded when the marker carries none of its own.
+AWAITING_APPROVAL_DEFAULT_REASON = ("the executor stopped pending a human "
+                                    "approval")
+
+
+def detect_awaiting_approval(text: str) -> Optional[str]:
+    """Return the approval reason when the final output carries the
+    awaiting-approval marker, else ``None``.
+
+    The marker must start its own line (like ``NEEDS_INPUT:``) so prose that
+    merely mentions an approval — "the PR is awaiting approval" — never parks
+    a task that actually finished its work.
+    """
+    m = AWAITING_APPROVAL_RE.search(text or "")
+    if not m:
+        return None
+    reason = " ".join((m.group("reason") or "").split())
+    return reason or AWAITING_APPROVAL_DEFAULT_REASON
+
+
 class ExecutorRunner:
     def __init__(self, settings, bus: Bus, claudio: ClaudioClient,
                  wt: WorktreeManager, *, version: str = "2.0.0",
@@ -699,6 +731,31 @@ class ExecutorRunner:
                 self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
                 if not per_wf:
                     self.wt.remove(brief.repo, msg.task_id, msg.attempt)
+                return
+
+            approval = detect_awaiting_approval(final)
+            if approval:
+                # An approval wait is a parked state, not a verdict: the gate
+                # would reject the half-finished tree, burn a retry and — at
+                # the end of the ladder — mark the task failed for work the
+                # agent was never allowed to finish. Park it resumable on the
+                # same machinery NEEDS_INPUT uses (task.question →
+                # waiting_input; the answer command requeues to ready without
+                # touching the attempt count) and keep the worktree, so the
+                # approval resumes on the tree the marker stopped on.
+                question = f"AWAITING_APPROVAL: {approval}"
+                self._emit("task.question", msg, session_ref=session_ref,
+                           extra={"question": question,
+                                  "options": ["approve", "reject"],
+                                  "idempotency_key":
+                                      f"approval:{msg.task_id}:{msg.attempt}",
+                                  # the worktree is deliberately kept: the
+                                  # session and its half-finished files are
+                                  # resumable, nothing was destroyed
+                                  "workspace_removed": False})
+                self._push_question_telegram(msg, question,
+                                             ["approve", "reject"])
+                self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
                 return
 
             gate = EvidenceGate(self.wt)
