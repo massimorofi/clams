@@ -753,8 +753,11 @@ class ExecutorRunner:
                                   # session and its half-finished files are
                                   # resumable, nothing was destroyed
                                   "workspace_removed": False})
-                self._push_question_telegram(msg, question,
-                                             ["approve", "reject"])
+                # as with NEEDS_INPUT above: the Telegram question push lives
+                # at the insertion point (repo_questions.open_question,
+                # planner side), so the approval question reaches Telegram
+                # through that single path — pushing here too would deliver
+                # every approval request twice.
                 self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
                 return
 
