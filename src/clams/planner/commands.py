@@ -11,7 +11,7 @@ from ..db import (repo_commands, repo_events, repo_outbox, repo_projects,
 from ..db import repo_handoffs, repo_progress
 from ..handoffs import Handoff, WorkerProgress
 from ..db.conn import immediate
-from . import reconcile
+from . import cancellation, reconcile
 
 log = logging.getLogger("clams.commands")
 
@@ -556,18 +556,31 @@ def _cancel(conn, target: Optional[str], payload: dict, issuer: str,
             *, claudio_e=None) -> dict:
     if not target:
         raise ValueError("cancel needs a target (workflow or task id)")
+    # #416: the reason is captured here, at the point of cancellation, and
+    # travels into every event this command writes (data key
+    # ``cancellation_reason``) so the postmortem can state *why*, not just
+    # *that* the work was cancelled.
+    reason = cancellation.extract_cancellation_reason(payload, issuer=issuer)
     task = repo_tasks.get_task(conn, target)
     if task is not None:
         if task["status"] in TERMINAL_TASK:
             raise ValueError(f"task {target} already {task['status']}")
         was_running = task["status"] == "running"
-        repo_tasks.transition(conn, target, "cancelled",
-                              lease_token=None, lease_expires_at=None,
-                              executor_id=None)
+        # #417: reconcile against gate evidence before recording cancelled —
+        # a task whose gates actually passed is recorded success, not
+        # cancelled, and its dependents keep waiting on delivered work.
+        final = cancellation.reconcile_before_cancel(
+            conn, target, reason=reason, actor=issuer)
+        if final == "success":
+            if was_running and _stop_agent_run(claudio_e,
+                                               task["session_ref"]):
+                repo_events.append_event(conn, "task", target, "info",
+                                         "claudio run cancelled")
+            return {"task": target, "status": "success",
+                    "cancellation_reason": reason,
+                    "reconciled_by": "gate_evidence"}
         repo_questions.cancel_open_for_task(conn, target)
         _purge_queue(conn, task)
-        repo_events.append_event(conn, "task", target, "info",
-                                 f"cancelled by {issuer}")
         if was_running and _stop_agent_run(claudio_e, task["session_ref"]):
             repo_events.append_event(conn, "task", target, "info",
                                      "claudio run cancelled")
@@ -575,27 +588,36 @@ def _cancel(conn, target: Optional[str], payload: dict, issuer: str,
         # loop's sweep reviews the workflow once all tasks are terminal
         from .review import strand_dependents
         strand_dependents(conn, task["workflow_id"])
-        return {"task": target, "status": "cancelled"}
+        return {"task": target, "status": "cancelled",
+                "cancellation_reason": reason}
     wf = repo_workflows.get_workflow(conn, target)
     if wf is None:
         raise ValueError(f"unknown cancel target {target}")
     stopped = 0
+    rescued = 0
     for t in repo_tasks.list_tasks(conn, target):
         if t["status"] not in TERMINAL_TASK:
             was_running = t["status"] == "running"
-            repo_tasks.transition(conn, t["task_id"], "cancelled",
-                                  lease_token=None, lease_expires_at=None,
-                                  executor_id=None)
+            final = cancellation.reconcile_before_cancel(
+                conn, t["task_id"], reason=reason, actor=issuer)
+            if final == "success":
+                rescued += 1
             _purge_queue(conn, t)
             if was_running and _stop_agent_run(claudio_e, t["session_ref"]):
                 stopped += 1
     repo_workflows.set_status(conn, target, "cancelled")
-    repo_events.append_event(conn, "workflow", target, "info",
-                             f"cancelled by {issuer}"
-                             + (f" ({stopped} running agent run(s) stopped)"
-                                if stopped else ""))
+    repo_events.append_event(
+        conn, "workflow", target, "info",
+        f"cancelled by {issuer}: {reason}"
+        + (f" ({stopped} running agent run(s) stopped)" if stopped else "")
+        + (f"; {rescued} task(s) kept as success on gate evidence"
+           if rescued else ""),
+        {"cancellation_reason": reason, "cancelled_by": issuer,
+         "tasks_rescued_by_gate_evidence": rescued})
     return {"workflow": target, "status": "cancelled",
-            "agent_runs_stopped": stopped}
+            "cancellation_reason": reason,
+            "agent_runs_stopped": stopped,
+            "tasks_rescued_by_gate_evidence": rescued}
 
 
 def _resolve_board(gh_client, board_url: str) -> dict:

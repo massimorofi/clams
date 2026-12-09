@@ -15,12 +15,22 @@ prefix and appends a truncation record carrying ``TRUNCATION_MARKER``.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence
 
 #: written into every truncation record and into the snapshot's marker field
 TRUNCATION_MARKER = "[TRUNCATED]"
+
+#: bounds for the structured acceptance evidence captured per task (#426):
+#: criteria and gate checks are small lists, but a snapshot runs against a
+#: live database and nothing here may grow unbounded.
+MAX_CRITERIA_PER_TASK = 20
+MAX_CHECKS_PER_TASK = 20
+
+#: free-text acceptance is split into criteria on line breaks and semicolons
+_CRITERION_SPLIT = re.compile(r"[\n;]+")
 
 
 def ref_workflow(workflow_id: str) -> str:
@@ -96,6 +106,61 @@ def _size(obj: Any) -> int:
         return len(json.dumps(obj, default=str))
     except (TypeError, ValueError):
         return len(str(obj))
+
+
+def _criteria_from(acceptance: Any, brief_raw: Any, max_chars: int) -> list[str]:
+    """The task's acceptance criteria as a bounded list of strings (#426).
+
+    The #313 contract list on the brief (``acceptance_criteria``, alias
+    ``required_outputs``) wins; otherwise the free-text ``acceptance`` column
+    is split on line breaks and semicolons. A task that declares nothing
+    yields ``[]`` — the report says so instead of inventing criteria.
+    """
+    brief = _loads(brief_raw, {})
+    if isinstance(brief, dict):
+        for key in ("acceptance_criteria", "required_outputs"):
+            raw = brief.get(key)
+            if isinstance(raw, str):
+                raw = [raw]
+            if isinstance(raw, list):
+                out = [_clip(str(c).strip(), max_chars) for c in raw
+                       if str(c or "").strip()]
+                if out:
+                    return out[:MAX_CRITERIA_PER_TASK]
+    out = [p.strip() for p in _CRITERION_SPLIT.split(str(acceptance or ""))
+           if p.strip()]
+    return [_clip(c, max_chars) for c in out[:MAX_CRITERIA_PER_TASK]]
+
+
+def _gate_checks_from(result_raw: Any, max_chars: int) -> list[dict]:
+    """The gate/command checks recorded in the task's stored result (#426).
+
+    Reads ``evidence.checks`` (the executor's gate snapshot), falling back to
+    a top-level ``checks`` list, and keeps only the fields a criterion entry
+    cites — check name, command, verdict, detail — each bounded.
+    """
+    data = _loads(result_raw, {})
+    if not isinstance(data, dict):
+        return []
+    evidence = data.get("evidence")
+    checks = evidence.get("checks") if isinstance(evidence, dict) else None
+    if not isinstance(checks, list):
+        checks = data.get("checks")
+    if not isinstance(checks, list):
+        return []
+    out: list[dict] = []
+    for c in checks:
+        if not isinstance(c, dict):
+            continue
+        out.append({
+            "check": str(c.get("check") or "")[:60],
+            "cmd": _clip(c.get("cmd"), max_chars),
+            "detail": _clip(c.get("detail") or c.get("tail"), max_chars),
+            "ok": bool(c.get("ok")),
+        })
+        if len(out) >= MAX_CHECKS_PER_TASK:
+            break
+    return out
 
 
 def _record_truncation(snap: Snapshot, *, scope: str, collection: str,
@@ -175,7 +240,8 @@ def build_snapshot(
         conn,
         "SELECT task_id, workflow_id, sequence_index, title, status, attempt, "
         "max_attempts, session_ref, commit_sha, branch, error_log, result_json, "
-        "created_at, updated_at FROM tasks WHERE workflow_id IN (" + marks + ") "
+        "acceptance, brief_json, created_at, updated_at FROM tasks "
+        "WHERE workflow_id IN (" + marks + ") "
         "ORDER BY workflow_id ASC, sequence_index ASC, task_id ASC",
         ids)
     per_wf: dict[str, int] = {}
@@ -203,6 +269,13 @@ def build_snapshot(
                 json.dumps(_loads(r["result_json"], {}), default=str,
                            sort_keys=True),
                 budget.max_field_chars),
+            # #426: the acceptance criteria the task declared and the gate
+            # checks its recorded result carries, kept structured so the
+            # report can pair one evidence entry to each criterion.
+            "acceptance_criteria": _criteria_from(
+                r["acceptance"], r["brief_json"], budget.max_field_chars),
+            "gate_checks": _gate_checks_from(
+                r["result_json"], budget.max_field_chars),
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
         })

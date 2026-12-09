@@ -377,6 +377,7 @@ def apply_replanned_plan(conn: sqlite3.Connection, workflow_id: str,
          'superseded_terminal': [task_id, ...],  # failed/blocked flips
          'carried_forward': [{superseded_task_id, into_task_id, commit_sha}],
          'stopped_siblings': [task_id, ...],     # live tasks stopped by #314
+         'rescued_by_gate_evidence': [task_id, ...],  # #417 cancelled -> success
          'reused_count': int, 'created_count': int, 'cancelled_count': int}
     """
     with _transaction(conn):
@@ -388,6 +389,24 @@ def apply_replanned_plan(conn: sqlite3.Connection, workflow_id: str,
         reused = dict(result.get("reused") or {})
         cancelled = list(result.get("stale") or [])
         superseded = list(result.get("superseded_terminal") or [])
+
+        # #417: a row the flip just sent to 'cancelled' may carry gate
+        # evidence attesting the work was complete (the 2f2eeece case: gate
+        # output said clean worktree / branch head / tests pass, the row
+        # said cancelled, and the commit dangled on the branch). Reconcile
+        # the fresh cancellations against that evidence *before* any of the
+        # supersede bookkeeping below treats them as dropped work; rescued
+        # rows return to 'success' and leave every cancelled/superseded
+        # list here. ``clams.planner.cancellation`` is resolved at call time
+        # for the same import-shape reason as the projection below.
+        cancellation = __import__("clams.planner.cancellation",
+                                   fromlist=["rescue_cancelled_with_gate_evidence"])
+        rescued = cancellation.rescue_cancelled_with_gate_evidence(
+            conn, cancelled, before)
+        if rescued:
+            rescued_set = set(rescued)
+            cancelled = [t for t in cancelled if t not in rescued_set]
+            superseded = [t for t in superseded if t not in rescued_set]
 
         if superseded:
             log.info("workflow %s: replan superseded %d terminal task(s): %s",
@@ -423,7 +442,8 @@ def apply_replanned_plan(conn: sqlite3.Connection, workflow_id: str,
                                     "ids": superseded,
                                     "count": len(superseded)},
                                 "carried_forward": len(carried),
-                                "stopped_siblings": stopped}
+                                "stopped_siblings": stopped,
+                                "rescued_by_gate_evidence": rescued}
         if actor:
             data["actor"] = actor
         repo_events.append_event(
@@ -454,5 +474,6 @@ def apply_replanned_plan(conn: sqlite3.Connection, workflow_id: str,
     return {"created": created, "reused": reused, "cancelled": cancelled,
             "stale": cancelled, "superseded_terminal": superseded,
             "carried_forward": carried, "stopped_siblings": stopped,
+            "rescued_by_gate_evidence": rescued,
             "reused_count": len(reused), "created_count": len(created),
             "cancelled_count": len(cancelled)}
