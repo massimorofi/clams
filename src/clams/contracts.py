@@ -111,6 +111,15 @@ class Brief(BaseModel):
     expected_files: list[str] = Field(default_factory=list)
     expected_commits: list[str] = Field(default_factory=list)
     expected_test_suites: list[str] = Field(default_factory=list)
+    # files the spec requires the task to create or modify. The pre-dispatch
+    # writable-glob gate (clams.planner.deliverable_scope) refuses a dispatch
+    # whose writable globs cannot cover them; absent means nothing is declared
+    # and nothing is checked.
+    deliverables: list[str] = Field(default_factory=list)
+    # the test file the task is required to produce (#435). Counts as a
+    # required deliverable for the writable-glob gate even when the spec did
+    # not also list it under ``deliverables``.
+    test_file: Optional[str] = None
     # rendered "Recorded Learnings" section the planner ships at dispatch time,
     # so the bus-only executor never reads the learnings store itself
     learnings_block: Optional[str] = None
@@ -121,6 +130,13 @@ class Brief(BaseModel):
         if v != SCHEMA_VERSION:
             raise ValueError(f"unknown brief schema_version {v}")
         return v
+
+    @field_validator("deliverables", mode="before")
+    @classmethod
+    def _deliverables_as_list(cls, v: Any) -> Any:
+        # a spec that names one deliverable may write it bare; the gate and
+        # the wire contract both see a list either way
+        return [v] if isinstance(v, str) else v
 
 
 # ------------------------------------------------------------------ clams:tasks

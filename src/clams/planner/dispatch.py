@@ -21,7 +21,7 @@ from .. import contracts
 from ..db import (repo_attempts, repo_events, repo_outbox, repo_skills,
                   repo_tasks, repo_workflows)
 from ..db.conn import immediate, utcnow_s
-from . import criteria, dedup, premise
+from . import criteria, dedup, deliverable_scope, premise
 
 log = logging.getLogger("clams.dispatch")
 
@@ -280,6 +280,22 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
                     conn, "task", task_id, "info",
                     "premise check reframed: "
                     + "; ".join(f"'{o}' -> '{n}'" for o, n in verdict.fixes))
+        # Pre-dispatch writable-glob gate (#435): the task's declared writable
+        # globs must cover every deliverable its spec requires — the files it
+        # must create or modify and the test file it must produce. A
+        # deliverable outside every glob cannot be written without leaving
+        # scope, so the dispatch is rejected here instead of burning an
+        # attempt on an agent that is forbidden from finishing the job.
+        scope = deliverable_scope.check_brief(json.loads(row["brief_json"]))
+        if scope.status == deliverable_scope.REJECTED:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "blocked",
+                                      error_log=scope.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"writable-glob gate rejected task before dispatch: "
+                    f"{scope.reason}")
+            continue
         with immediate(conn):
             claimed = repo_tasks.claim_for_dispatch(conn, task_id,
                                                     settings.lease_dispatch_s)

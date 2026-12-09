@@ -1,8 +1,8 @@
 {
   "name": "clams",
+  "version": "2.0.0",
   "private": true,
-  "version": "0.0.0",
-  "description": "npm entry point for the Clams test gate (`npm test -- <selector>` runs `pytest -k <selector>`) and root workspace scripts for repository-level tooling (frontend component tests).",
+  "description": "npm entry point for the Clams test gate (`npm test -- <selector>` runs `pytest -k <selector>`) and root workspace scripts for repository-level tooling (`npm run test:frontend` runs the frontend component tests via vitest).",
   "scripts": {
     "test": "pytest -k",
     "test:frontend": "vitest run"
