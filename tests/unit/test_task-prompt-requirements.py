@@ -57,6 +57,17 @@ def test_executor_side_prompt_carries_both_requirements():
     assert prompts.TEST_REQUIREMENT in out
 
 
+def test_executor_side_prompt_renders_requirements_in_existing_section():
+    """The executor-side composition places the requirements inside the
+    existing spec section too — the same framing as the planner-side render,
+    not appended after the verification-commands block."""
+    out = build_prompt(_brief())
+    assert out.index("Modify only files allowed") < out.index(
+        prompts.TASK_REQUIREMENTS)
+    assert out.index(prompts.TASK_REQUIREMENTS) < out.index(
+        "Required verification commands:")
+
+
 def test_requirements_render_inside_existing_spec_section(db):
     """They are part of the existing composed prompt section, not a separate
     appended block: the requirements sit inside the spec paragraph between
