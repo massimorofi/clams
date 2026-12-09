@@ -42,6 +42,20 @@ class PromptSpec:
 # Built-in defaults
 # --------------------------------------------------------------------------
 
+#: The two requirements every implementation task spec carries: the agent must
+#: commit its work (no uncommitted deliverable changes) and must add and run
+#: tests covering the change. They render inside the executor prompt's
+#: existing spec paragraph — the "Modify only files allowed..." section — so
+#: they sit alongside the premise-validation (#311) and acceptance-criteria-
+#: pinning (#313) hardening of the task spec, not as a separate bolt-on block.
+COMMIT_REQUIREMENT = ("commit your work before finishing — every deliverable "
+                      "change must be committed; leave no uncommitted "
+                      "deliverable changes in the worktree")
+TEST_REQUIREMENT = ("add tests covering the change and run them before "
+                    "finishing")
+TASK_REQUIREMENTS = (f"Two requirements apply to every implementation task: "
+                     f"(1) {COMMIT_REQUIREMENT}; (2) {TEST_REQUIREMENT}.")
+
 PLAN_DEFAULT = """You are Clams' planning agent. Turn the goal into the smallest \
 complete, testable plan that can be executed in the repository below.
 
@@ -182,8 +196,7 @@ passed in an environment where its tool is not installed.
 Modify only files allowed by the writable paths, and never modify a forbidden
 path. If the task cannot be completed within those limits, ask for human input
 instead of bypassing them. Implement the acceptance criteria, run the required
-checks, fix failures, and rerun the checks. Commit the intended changes and
-leave the worktree clean. Do not claim a check passed unless you ran it.
+checks, fix failures, and rerun the checks. """ + TASK_REQUIREMENTS + """ Do not claim a check passed unless you ran it.
 
 Required verification commands:
 {run}
