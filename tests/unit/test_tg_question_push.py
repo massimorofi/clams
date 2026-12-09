@@ -1,17 +1,13 @@
-"""Question push: opening an executor question publishes exactly one
-``clams:telegram:outbound`` message whose text carries the question id, the
-task/workflow ref, the question and every option numbered 1..n.
-
-The runner drives the real needs-input flow (fake Claudio returns a
-NEEDS_INPUT/OPTIONS block), so the assertion covers the whole path:
-``task.question`` emission -> one OutboundMessage on the existing outbound
-stream, the same path the core consumer uses for command replies.
+"""Question push: the runner drives the real needs-input flow (fake Claudio
+returns a NEEDS_INPUT/OPTIONS block) and emits ``task.question`` — but the
+Telegram push itself moved to the question-insertion point
+(:func:`clams.db.repo_questions.open_question`), so the runner path alone
+publishes nothing onto ``clams:telegram:outbound`` any more. The push
+content assertions live in tests/unit/test_telegram_question_push.py.
 """
 from __future__ import annotations
 
-import json
 import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -24,9 +20,6 @@ from clams.executor.worktree import WorktreeManager
 from clams.telegram.config import (TelegramSettings,
                                    reset_telegram_settings_cache)
 from clams.telegram.questions import render_question_text
-from clams.telegram.transport import OutboundMessage
-
-OPTIONS = ["sqlite", "postgres"]
 
 
 @pytest.fixture()
@@ -95,36 +88,18 @@ def _open_question(tmp_path, remote, bus_settings=None):
     return s, bus, events
 
 
-def _outbound_entries(bus, stream):
-    bus.ensure_group(stream, "probe")
-    return [OutboundMessage.from_dict(json.loads(d.payload))
-            for d in bus.read(stream, "probe", "p", count=50)]
-
-
-def test_tg_question_push_publishes_exactly_one_outbound_message(tmp_path,
-                                                                remote,
-                                                                tg_enabled):
+def test_tg_question_runner_emits_question_without_pushing(tmp_path, remote,
+                                                          tg_enabled):
     s, bus, events = _open_question(tmp_path, remote)
     # the planner path is untouched: task.question still flows on the events stream
     assert [e.type for e in events].count("task.question") == 1
 
     stream = tg_enabled.outbound_stream
     assert stream == "clams:telegram:outbound"
-    assert bus.xlen(stream) == 1, "opening a question must yield exactly one " \
-                                  "telegram outbound message"
-    msgs = _outbound_entries(bus, stream)
-    assert len(msgs) == 1
-    ob = msgs[0]
-    assert ob.chat_id == 424242
-    # question id (the q:<task_id>:<attempt> idempotency key) in text and key
-    assert ob.idempotency_key == "q:t1:1"
-    assert "q:t1:1" in ob.text
-    # question text and task/workflow ref
-    assert "which DB?" in ob.text
-    assert "t1" in ob.text and "w1" in ob.text
-    # every option rendered with its 1-based number
-    for i, opt in enumerate(OPTIONS, 1):
-        assert f"{i}. {opt}" in ob.text
+    # the push moved to repo_questions.open_question (the insertion point):
+    # the runner itself must publish nothing, or every question would arrive
+    # twice
+    assert bus.xlen(stream) == 0
 
 
 def test_tg_question_push_absent_when_telegram_not_configured(tmp_path, remote,

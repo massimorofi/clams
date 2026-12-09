@@ -206,11 +206,16 @@ def test_previously_cancelled_row_stays_cancelled_and_is_not_flipped():
     conn = fresh_db()
     wf = new_workflow(conn)
     repo_tasks.reconcile_plan(conn, wf, plan("Alpha", "Beta", "Gamma"))
-    gone = task_by_title(conn, wf, "Beta")["task_id"]
+    # Cancel the LAST-sequence row on purpose: a cancelled row sitting on a
+    # slot the new plan needs gets *parked* (reconcile_plan rewrites its
+    # sequence_index/updated_at to vacate the slot — documented behavior),
+    # which would make the updated_at check below a wall-clock-second race.
+    # Off the renumbering path, "not rewritten" is deterministic.
+    gone = task_by_title(conn, wf, "Gamma")["task_id"]
     set_status(conn, gone, "cancelled")
     before = repo_tasks.get_task(conn, gone)["updated_at"]
 
-    out = repo_tasks.reconcile_plan(conn, wf, plan("Alpha", "Gamma"))
+    out = repo_tasks.reconcile_plan(conn, wf, plan("Alpha", "Beta"))
 
     assert status_of(conn, gone) == "cancelled"
     assert out["superseded_terminal"] == []

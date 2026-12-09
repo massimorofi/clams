@@ -693,7 +693,9 @@ class ExecutorRunner:
                                   # it drops the now-dead ref instead of
                                   # resuming into a 409 (claudio#256)
                                   "workspace_removed": not per_wf})
-                self._push_question_telegram(msg, question, options)
+                # the Telegram question push lives at the insertion point
+                # (repo_questions.open_question, planner side): the runner
+                # must not push here or every question would arrive twice.
                 self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
                 if not per_wf:
                     self.wt.remove(brief.repo, msg.task_id, msg.attempt)
@@ -944,34 +946,6 @@ class ExecutorRunner:
             fields["session_ref"] = session_ref
         m = cls(**fields)
         self.bus.publish(self.s.stream_events, contracts.dump_message(m))
-
-    def _push_question_telegram(self, msg: contracts.TaskDispatch,
-                                question: str, options: list[str]) -> None:
-        """Surface an opened question on the Telegram outbound stream.
-
-        Reuses the existing ``clams:telegram:outbound`` path the core consumer
-        already publishes replies to — no new transport, no new poll loop.
-        The question id is the ``q:<task_id>:<attempt>`` idempotency key, the
-        stable identifier the runner holds while the planner opens the row.
-        Best-effort: a notification failure must never change the task's
-        outcome (the question itself already reached the planner via
-        task.question), so every error is logged and swallowed.
-        """
-        try:
-            from ..telegram.config import get_telegram_settings
-            from ..telegram.questions import publish_question
-            ts = get_telegram_settings()
-            if not ts.enabled or not ts.question_chat_id:
-                return
-            publish_question(
-                self.bus, chat_id=ts.question_chat_id,
-                question_id=f"q:{msg.task_id}:{msg.attempt}",
-                task_ref=f"task {msg.task_id} (workflow {msg.workflow_id})",
-                question=question, options=options,
-                outbound_stream=ts.outbound_stream)
-        except Exception:  # noqa: BLE001 — notification only, never fatal
-            log.exception("telegram question push failed for %s a%s",
-                          msg.task_id, msg.attempt)
 
     @staticmethod
     def _shrink_evidence(evidence: dict, tail: int) -> dict:
