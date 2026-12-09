@@ -7,7 +7,9 @@ returned an empty list even when learnings existed (the reported case: 6
 executor + 4 planner learnings, listing empty). :func:`aggregate_improvements`
 is the fixed source: it merges both agent sources into one newest-first list
 where every item exposes ``id``, ``source`` (``executor`` | ``planner``),
-``text`` and ``status`` (``pending`` | ``done``).
+``text``, ``status`` (``pending`` | ``blocked`` | ``done``) and
+``block_reason`` (the non-empty reason a ``blocked`` item carries, ``None``
+otherwise).
 
 The table is created by :func:`ensure_schema` (the same in-code DDL pattern
 :mod:`clams.db.repo_improvements` uses as its fallback), so a database that
@@ -21,6 +23,15 @@ saved invocation and only marks the learning ``done`` when that rerun
 succeeds. A failed rerun leaves the learning exactly as it was — still
 ``pending`` — and records the verification outcome in ``verification`` so
 the operator can see why the action did not close.
+
+A learning may also be put on hold as **blocked**: :func:`block_learning`
+moves a pending learning to ``blocked`` and every transition into that state
+must carry a specific ``block_reason`` — a non-empty sentence saying why the
+improvement cannot be actioned right now. The reason is stored on the row and
+surfaced on every record the helpers return (``get_learning``,
+``list_learnings``, ``aggregate_improvements`` and therefore the
+``GET /api/improvements`` listing); moving back out of ``blocked`` clears it,
+because the reason belongs to the block, not to the learning.
 
 A validated learning may additionally carry **applicability context** in the
 ``applicability`` column: where the lesson applies (affected ``paths`` and
@@ -49,10 +60,13 @@ SOURCE_EXECUTOR = "executor"
 SOURCE_PLANNER = "planner"
 SOURCES = (SOURCE_EXECUTOR, SOURCE_PLANNER)
 
-#: A learning awaits action while ``pending``; ``done`` once it has been applied.
+#: A learning awaits action while ``pending``; ``done`` once it has been
+#: applied; ``blocked`` while it cannot be actioned — and every transition
+#: into ``blocked`` carries a specific non-empty ``block_reason``.
 STATUS_PENDING = "pending"
 STATUS_DONE = "done"
-STATUSES = (STATUS_PENDING, STATUS_DONE)
+STATUS_BLOCKED = "blocked"
+STATUSES = (STATUS_PENDING, STATUS_DONE, STATUS_BLOCKED)
 
 #: The dedupe half is kept verbatim in sync with
 #: ``migrations/026_learnings_external_id.sql``: ``UNIQUE(source, external_id)``
@@ -60,25 +74,30 @@ STATUSES = (STATUS_PENDING, STATUS_DONE)
 #: treats NULLs as distinct, so rows with a NULL ``external_id`` (every row
 #: predating the column, and any internal learning) are never deduped against
 #: each other. The verification columns (``invocation``, ``settings``,
-#: ``verification``) and the applicability column (``applicability``) are
-#: added on top of migration 026 by :func:`_ensure_columns`, so a table
-#: rebuilt by the migration self-heals on the next helper call.
-SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS {TABLE} (
+#: ``verification``), the applicability column (``applicability``) and the
+#: ``block_reason`` column are added on top of migration 026 by
+#: :func:`_ensure_columns`, so a table rebuilt by the migration self-heals on
+#: the next helper call. A table whose ``status`` CHECK predates ``blocked``
+#: (migration 026 and every pre-blocked ``ensure_schema``) is rebuilt with
+#: the current shape by :func:`_ensure_status_check`, preserving rows and ids.
+_TABLE_SHAPE = f"""(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source TEXT NOT NULL CHECK (source IN ('{SOURCE_EXECUTOR}', '{SOURCE_PLANNER}')),
     external_id TEXT,
     text TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT '{STATUS_PENDING}'
-             CHECK (status IN ('{STATUS_PENDING}', '{STATUS_DONE}')),
+             CHECK (status IN ('{STATUS_PENDING}', '{STATUS_DONE}',
+                               '{STATUS_BLOCKED}')),
     created_at TEXT NOT NULL,
     invocation TEXT,
     settings TEXT,
     verification TEXT,
     applicability TEXT,
+    block_reason TEXT,
     UNIQUE(source, external_id)
-)
-"""
+)"""
+
+SCHEMA = f"CREATE TABLE IF NOT EXISTS {TABLE} {_TABLE_SHAPE}"
 
 #: Columns added after migration 026; appended to any pre-existing table by
 #: :func:`_ensure_columns` (SQLite ``ALTER TABLE ADD COLUMN`` is metadata-only,
@@ -88,7 +107,14 @@ _LATER_COLUMNS = (
     ("settings", "TEXT"),       # learned settings (JSON) applied on the rerun
     ("verification", "TEXT"),   # last verification outcome (JSON)
     ("applicability", "TEXT"),  # where the lesson applies (JSON context)
+    ("block_reason", "TEXT"),   # why the learning is blocked (non-empty text)
 )
+
+#: Every column of the current table shape, in order — the copy list of the
+#: :func:`_ensure_status_check` rebuild and the SELECT list of the read helpers.
+_COLUMNS = ("id", "source", "external_id", "text", "status", "created_at",
+            "invocation", "settings", "verification", "applicability",
+            "block_reason")
 
 _INDEXES = (
     f"CREATE INDEX IF NOT EXISTS {TABLE}_status ON {TABLE}(status, id DESC)",
@@ -138,7 +164,9 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
     Idempotent and cheap (one PRAGMA when nothing is missing), and a no-op
     when the table does not exist yet — creating it is ``ensure_schema``'s
     job. Every read/write helper calls this first so a table that was built
-    by migration 026 (or by an older release) self-heals before use.
+    by migration 026 (or by an older release) self-heals before use. After
+    the columns, :func:`_ensure_status_check` heals a ``status`` CHECK that
+    predates the ``blocked`` status.
     """
     existing = set(_table_columns(conn))
     if not existing:
@@ -146,6 +174,60 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
     for name, sql_type in _LATER_COLUMNS:
         if name not in existing:
             conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN {name} {sql_type}")
+    _ensure_status_check(conn)
+
+
+def _table_ddl(conn: sqlite3.Connection) -> str:
+    """The stored CREATE TABLE text of the learnings table; "" when absent."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+        (TABLE,)).fetchone()
+    return str(row[0]) if row is not None and row[0] else ""
+
+
+def _ensure_status_check(conn: sqlite3.Connection) -> None:
+    """Rebuild a table whose ``status`` CHECK predates ``blocked``.
+
+    A CHECK constraint is baked into the table DDL and SQLite cannot ALTER
+    one: migration 026 and every pre-blocked ``ensure_schema`` created the
+    table with ``CHECK (status IN ('pending', 'done'))``, which would reject
+    a ``blocked`` row even after the column heal. Such a table is rebuilt
+    with the current shape, preserving every row and id — the same rebuild
+    pattern as migration 026. The statements run as one transaction when the
+    connection is free to start one; inside a caller's open transaction they
+    simply join it. A read-only connection cannot heal and is skipped — the
+    next writer self-heals before any blocked transition can happen.
+    """
+    ddl = _table_ddl(conn)
+    if not ddl or STATUS_BLOCKED in ddl:
+        return
+    cols = [c for c in _COLUMNS if c in set(_table_columns(conn))]
+    marks = ", ".join(cols)
+    rebuild = f"{TABLE}_rebuild"
+    statements = [
+        f"DROP TABLE IF EXISTS {rebuild}",
+        f"CREATE TABLE {rebuild} {_TABLE_SHAPE}",
+        f"INSERT INTO {rebuild}({marks}) SELECT {marks} FROM {TABLE}",
+        f"DROP TABLE {TABLE}",
+        f"ALTER TABLE {rebuild} RENAME TO {TABLE}",
+        *_INDEXES,
+    ]
+    try:
+        if conn.in_transaction:
+            for stmt in statements:
+                conn.execute(stmt)
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in statements:
+                conn.execute(stmt)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+    except sqlite3.OperationalError as exc:
+        if "readonly" not in str(exc).lower():
+            raise
 
 
 def _norm_invocation(invocation: Optional[str]) -> Optional[str]:
@@ -328,7 +410,14 @@ def applicability_matches(applicability: Any, task_context: Any) -> bool:
     return True
 
 
-def _validate(source: str, status: str, text: str) -> tuple[str, str, str]:
+def _norm_block_reason(block_reason: Any) -> Optional[str]:
+    """Trim a block reason for storage; ``None``/empty stays NULL."""
+    text = str(block_reason or "").strip()
+    return text or None
+
+
+def _validate(source: str, status: str, text: str,
+              block_reason: Any = None) -> tuple[str, str, str]:
     source = str(source or "").strip().lower()
     if source not in SOURCES:
         raise ValueError(f"unknown learning source {source!r}: "
@@ -337,6 +426,8 @@ def _validate(source: str, status: str, text: str) -> tuple[str, str, str]:
     if status not in STATUSES:
         raise ValueError(f"unknown learning status {status!r}: "
                          f"expected one of {list(STATUSES)}")
+    if status == STATUS_BLOCKED and _norm_block_reason(block_reason) is None:
+        raise ValueError("a blocked learning requires a non-empty block_reason")
     text = str(text or "").strip()
     if not text:
         raise ValueError("learning text must not be empty")
@@ -354,7 +445,8 @@ def insert_learning(conn: sqlite3.Connection, source: str, text: str,
                     external_id: Optional[str] = None,
                     invocation: Optional[str] = None,
                     settings: Any = None,
-                    applicability: Any = None) -> int:
+                    applicability: Any = None,
+                    block_reason: Optional[str] = None) -> int:
     """Record one learning from one of the two Claudio agents; returns its id.
 
     ``external_id`` is the caller's external dedupe key: a repeat of the same
@@ -369,15 +461,20 @@ def insert_learning(conn: sqlite3.Connection, source: str, text: str,
     ``applicability`` attaches the context the lesson applies to (affected
     ``paths``/``symbols``, ``tool``/``command``, ``failure_kind``) so
     retrieval can match the learning to candidate tasks.
+
+    A learning recorded straight as ``blocked`` must say why: ``block_reason``
+    is required and non-empty in that case (see :func:`block_learning`).
     """
-    source, status, text = _validate(source, status, text)
+    source, status, text = _validate(source, status, text, block_reason)
     _ensure_columns(conn)
     cur = conn.execute(
         f"INSERT INTO {TABLE}(source, external_id, text, status, created_at,"
-        " invocation, settings, applicability) VALUES(?,?,?,?,?,?,?,?)",
+        " invocation, settings, applicability, block_reason)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
         (source, _norm_external_id(external_id), text, status,
          created_at or now_s(), _norm_invocation(invocation),
-         _norm_settings(settings), _norm_applicability(applicability)))
+         _norm_settings(settings), _norm_applicability(applicability),
+         _norm_block_reason(block_reason)))
     return int(cur.lastrowid)
 
 
@@ -386,28 +483,32 @@ def insert_learning_once(conn: sqlite3.Connection, source: str, text: str,
                          created_at: Optional[str] = None,
                          invocation: Optional[str] = None,
                          settings: Any = None,
-                         applicability: Any = None) -> Optional[int]:
+                         applicability: Any = None,
+                         block_reason: Optional[str] = None) -> Optional[int]:
     """Deduplicated insert: ``ON CONFLICT(source, external_id) DO NOTHING``.
 
     Returns the new row's id, or ``None`` when a learning with the same
     ``(source, external_id)`` already exists (nothing was inserted).
     ``external_id`` is required: NULL external ids never conflict, so a
     dedupe insert without one would silently degrade to a plain insert.
-    ``invocation``/``settings``/``applicability`` are retained exactly as by
-    :func:`insert_learning` when a row is actually inserted.
+    ``invocation``/``settings``/``applicability``/``block_reason`` are
+    retained exactly as by :func:`insert_learning` when a row is actually
+    inserted.
     """
-    source, status, text = _validate(source, status, text)
+    source, status, text = _validate(source, status, text, block_reason)
     external_id = _norm_external_id(external_id)
     if external_id is None:
         raise ValueError("external_id is required for a deduplicated insert")
     _ensure_columns(conn)
     cur = conn.execute(
         f"INSERT INTO {TABLE}(source, external_id, text, status, created_at,"
-        " invocation, settings, applicability) VALUES(?,?,?,?,?,?,?,?)"
+        " invocation, settings, applicability, block_reason)"
+        " VALUES(?,?,?,?,?,?,?,?,?)"
         " ON CONFLICT(source, external_id) DO NOTHING",
         (source, external_id, text, status, created_at or now_s(),
          _norm_invocation(invocation), _norm_settings(settings),
-         _norm_applicability(applicability)))
+         _norm_applicability(applicability),
+         _norm_block_reason(block_reason)))
     return int(cur.lastrowid) if cur.rowcount else None
 
 
@@ -451,27 +552,59 @@ def get_learning(conn: sqlite3.Connection, learning_id: int) -> Optional[dict]:
     """One learning by id, or ``None`` when it does not exist."""
     _ensure_columns(conn)
     row = conn.execute(
-        f"SELECT id, source, external_id, text, status, created_at,"
-        f" invocation, settings, verification, applicability"
-        f" FROM {TABLE} WHERE id=?",
+        f"SELECT {', '.join(_COLUMNS)} FROM {TABLE} WHERE id=?",
         (int(learning_id),)).fetchone()
     return dict(row) if row is not None else None
 
 
-def set_status(conn: sqlite3.Connection, learning_id: int,
-               status: str) -> bool:
+def set_status(conn: sqlite3.Connection, learning_id: int, status: str,
+               block_reason: Optional[str] = None) -> bool:
     """Move one learning to ``status``; False when the id is unknown.
+
+    A transition into ``blocked`` must carry a specific ``block_reason``:
+    an empty one raises instead of writing a blocked row that says nothing
+    about why. Moving to any other status clears the stored ``block_reason``
+    — the reason belongs to the block, not to the learning.
 
     Unguarded status write. The *verified* close-out path is
     :func:`mark_done_verified`, which reruns the saved invocation first.
     """
+    _ensure_columns(conn)
     status = str(status or "").strip().lower()
     if status not in STATUSES:
         raise ValueError(f"unknown learning status {status!r}: "
                          f"expected one of {list(STATUSES)}")
-    cur = conn.execute(f"UPDATE {TABLE} SET status=? WHERE id=?",
-                       (status, int(learning_id)))
+    if status == STATUS_BLOCKED:
+        reason = _norm_block_reason(block_reason)
+        if reason is None:
+            raise ValueError("a blocked learning requires a "
+                             "non-empty block_reason")
+        cur = conn.execute(
+            f"UPDATE {TABLE} SET status=?, block_reason=? WHERE id=?",
+            (status, reason, int(learning_id)))
+    else:
+        cur = conn.execute(
+            f"UPDATE {TABLE} SET status=?, block_reason=NULL WHERE id=?",
+            (status, int(learning_id)))
     return cur.rowcount > 0
+
+
+def block_learning(conn: sqlite3.Connection, learning_id: int,
+                   reason: str) -> bool:
+    """Transition one learning to ``blocked`` with a specific reason.
+
+    Every blocked transition carries its ``block_reason``: an empty or
+    whitespace-only reason raises ``ValueError`` instead of blocking the
+    learning silently. Returns ``False`` for an unknown id; ``True`` once the
+    learning is blocked and its reason is stored on the row (and on every
+    record :func:`get_learning`, :func:`list_learnings` and
+    :func:`aggregate_improvements` returns for it).
+    """
+    reason = _norm_block_reason(reason)
+    if reason is None:
+        raise ValueError("a blocked learning requires a non-empty block_reason")
+    return set_status(conn, learning_id, STATUS_BLOCKED,
+                      block_reason=reason)
 
 
 # ------------------------------------------------- verify-before-done reruns
@@ -615,9 +748,7 @@ def list_learnings(conn: sqlite3.Connection, status: Optional[str] = None,
                    limit: Optional[int] = None) -> list[dict]:
     """Learnings newest first; ``status``/``source`` ``None`` means no filter."""
     _ensure_columns(conn)
-    sql = f"SELECT id, source, external_id, text, status, created_at," \
-          f" invocation, settings, verification, applicability" \
-          f" FROM {TABLE}"
+    sql = f"SELECT {', '.join(_COLUMNS)} FROM {TABLE}"
     clauses: list[str] = []
     params: list[object] = []
     if status:
@@ -640,8 +771,10 @@ def aggregate_improvements(conn: sqlite3.Connection,
     """The improvements data source: every learning from *both* agents.
 
     Merges the executor and the planner learnings into one newest-first list
-    of ``{id, source, text, status, created_at}`` items. ``status=None``
-    means every status; pass ``pending`` or ``done`` to filter.
+    of ``{id, source, text, status, block_reason, created_at}`` items —
+    ``block_reason`` is the non-empty reason a ``blocked`` item carries and
+    ``None`` otherwise. ``status=None`` means every status; pass ``pending``,
+    ``blocked`` or ``done`` to filter.
     """
     items: list[dict] = []
     for agent_source in SOURCES:
