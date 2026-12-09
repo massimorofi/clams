@@ -2,8 +2,9 @@
   "name": "clams",
   "private": true,
   "version": "0.0.0",
-  "description": "Root workspace scripts for repository-level tooling (frontend component tests).",
+  "description": "Root workspace scripts: the repository is Python (pytest), so npm test delegates to the learning verify-before-done suite (rerun the originally failing command; done only when the rerun exits 0); test:frontend runs the frontend component tests.",
   "scripts": {
+    "test": "python3 -m pytest tests/unit/test_learnings_invocation_rerun.py tests/unit/test_improvements_action_verify_rerun.py tests/integration/test_improvements_action.py",
     "test:frontend": "vitest run"
   },
   "devDependencies": {

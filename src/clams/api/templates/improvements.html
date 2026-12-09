@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clams Improvements</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0;
+         background: #f4f5f7; color: #1e2430; }
+  header { display: flex; align-items: center; gap: 12px; padding: 16px 24px;
+           background: #101623; color: #f5f7fa; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .count { font-size: 13px; opacity: .8; }
+  header input { margin-left: auto; padding: 6px 8px; border-radius: 6px;
+                 border: 1px solid #3a4356; background: #1b2333;
+                 color: inherit; }
+  header button.analysis { background: #1b2333; border-color: #7c3aed;
+                           color: #c4b5fd; }
+  main { max-width: 900px; margin: 24px auto; padding: 0 16px; }
+  .error { background: #fde8e8; color: #9b1c1c; border: 1px solid #f5b5b5;
+           padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; }
+  ul.improvements { list-style: none; margin: 0; padding: 0; display: grid;
+                    gap: 12px; }
+  li.improvement { background: #fff; border: 1px solid #dfe3ea;
+                   border-radius: 10px; padding: 14px 16px; display: flex;
+                   justify-content: space-between; gap: 16px;
+                   align-items: flex-start; }
+  li.improvement.done { opacity: .75; background: #eef7ef;
+                        border-color: #bfe3c6; }
+  .improvement-text { font-weight: 600; }
+  .meta { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px;
+          font-size: 12px; color: #5b6472; }
+  .badge { border: 1px solid #c9d2e0; border-radius: 999px; padding: 1px 8px;
+           font-size: 11px; }
+  .badge.status-done { background: #d8f2dc; border-color: #8fd3a0;
+                       color: #145c2e; }
+  .badge.status-pending { background: #fdf3d7; border-color: #e8cf86;
+                          color: #7a5b04; }
+  .badge.status-blocked { background: #fee2e2; border-color: #f2a4a4;
+                          color: #9b1c1c; }
+  .badge.target, .badge.kind { background: #e8f0fe; border-color: #a9c6f5;
+                               color: #1d4ed8; }
+  .badge.merged { background: #ede9fe; border-color: #b7a5f4;
+                  color: #4c1d95; }
+  .block-reason { display: block; margin-top: 6px; font-size: 12px;
+                  color: #9b1c1c; background: #fef2f2;
+                  border: 1px solid #f2a4a4; border-radius: 6px;
+                  padding: 4px 8px; }
+  form.filters { display: flex; align-items: center; gap: 8px;
+                 margin-bottom: 16px; font-size: 13px; color: #5b6472; }
+  form.filters label { display: flex; align-items: center; gap: 6px; }
+  .improvement-actions { display: flex; align-items: center; gap: 8px;
+                         flex-shrink: 0; }
+  form.action-form { display: flex; align-items: center; gap: 8px; }
+  select, button { font: inherit; font-size: 13px; padding: 6px 10px;
+                   border-radius: 8px; border: 1px solid #c9d2e0;
+                   background: #fff; color: inherit; cursor: pointer; }
+  button.create-skill { border-color: #2563eb; color: #2563eb; }
+  button.create-issue { border-color: #16a34a; color: #16a34a; }
+  button[disabled] { opacity: .5; cursor: default; }
+  .done-state { font-weight: 700; color: #145c2e; }
+  .item-error { color: #9b1c1c; font-size: 12px; }
+  .empty { color: #5b6472; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Clams Improvements</h1>
+  <span class="count">{{COUNT}} improvement(s)</span>
+  <button id="analysis-button" type="button" class="analysis"
+          title="Run the analysis engine and show the compacted improvements">Analysis</button>
+  <input id="api-token" type="password" placeholder="API token"
+         autocomplete="off">
+</header>
+<main>
+  {{ERROR}}
+  {{FILTERS}}
+  <ul class="improvements" id="improvements">
+{{ROWS}}
+  </ul>
+</main>
+<script>
+(function () {
+  var params = new URLSearchParams(window.location.search);
+  var tokenInput = document.getElementById('api-token');
+  var list = document.getElementById('improvements');
+  function token() {
+    return params.get('token') || (tokenInput && tokenInput.value.trim()) ||
+           localStorage.getItem('clams_api_token') || '';
+  }
+  if (tokenInput) {
+    tokenInput.value = localStorage.getItem('clams_api_token') || '';
+    tokenInput.addEventListener('change', function () {
+      localStorage.setItem('clams_api_token', tokenInput.value.trim());
+    });
+  }
+  function markDone(item) {
+    item.classList.add('done');
+    item.setAttribute('data-status', 'done');
+    var status = item.querySelector('.badge.status');
+    if (status) {
+      status.textContent = 'done';
+      status.className = 'badge status status-done';
+    }
+    var actions = item.querySelector('.improvement-actions');
+    if (actions) {
+      actions.innerHTML = '<span class="done-state" data-done>Done</span>';
+    }
+  }
+  function bindForm(form) {
+    var chosen = null;
+    form.querySelectorAll('button[name="action"]').forEach(function (btn) {
+      btn.addEventListener('click', function () { chosen = btn; });
+    });
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var submitter = ev.submitter || chosen ||
+                      form.querySelector('button[name="action"]');
+      var item = form.closest('li.improvement');
+      var action = submitter ? submitter.value : 'create_issue';
+      var project = form.elements.project.value;
+      var id = parseInt(form.elements.id.value, 10);
+      form.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+      fetch('/api/improvements/actions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json',
+                   'Authorization': 'Bearer ' + token() },
+        body: JSON.stringify({ id: id, action: action, project: project })
+      }).then(function (r) {
+        return r.json().then(function (body) { return { ok: r.ok, body: body }; });
+      }).then(function (res) {
+        if (res.ok) { markDone(item); return; }
+        var note = document.createElement('span');
+        note.className = 'item-error';
+        note.textContent = (res.body && res.body.error) || 'action failed';
+        item.querySelector('.improvement-actions').prepend(note);
+        form.querySelectorAll('button').forEach(function (b) { b.disabled = false; });
+      }).catch(function () {
+        form.submit();
+      });
+    });
+  }
+  document.querySelectorAll('form[data-improvement-form]').forEach(function (form) {
+    bindForm(form);
+  });
+
+  function escapeHtml(value) {
+    var div = document.createElement('div');
+    div.textContent = value === null || value === undefined ? '' : String(value);
+    return div.innerHTML;
+  }
+  function actionFormHtml(id) {
+    var target = '/improvements/ui/action';
+    if (token()) { target += '?token=' + encodeURIComponent(token()); }
+    var options = ['Claudio', 'Clams'].map(function (project) {
+      return '<option value="' + project + '">' + project + '</option>';
+    }).join('');
+    return '<form method="post" action="' + target + '" class="action-form" ' +
+      'data-improvement-form>' +
+      '<input type="hidden" name="id" value="' + escapeHtml(id) + '">' +
+      '<select name="project" aria-label="Project for improvement ' +
+      escapeHtml(id) + '">' + options + '</select>' +
+      '<button type="submit" name="action" value="create_skill" ' +
+      'class="create-skill">Create skill</button>' +
+      '<button type="submit" name="action" value="create_issue" ' +
+      'class="create-issue">Create issue</button>' +
+      '</form>';
+  }
+  function renderAnalyzed(items) {
+    if (!list) { return; }
+    list.innerHTML = '';
+    if (!items.length) {
+      var empty = document.createElement('li');
+      empty.className = 'empty';
+      empty.textContent = 'The analysis found no improvements to show.';
+      list.appendChild(empty);
+    }
+    items.forEach(function (imp) {
+      var li = document.createElement('li');
+      li.className = 'improvement';
+      li.setAttribute('data-id', imp.id || '');
+      li.setAttribute('data-status', 'pending');
+      var body = document.createElement('div');
+      body.className = 'improvement-body';
+      var text = document.createElement('span');
+      text.className = 'improvement-text';
+      text.textContent = imp.title || '';
+      var meta = document.createElement('span');
+      meta.className = 'meta';
+      var lineage = imp.source_ids || [];
+      meta.innerHTML = '<span class="badge source">' +
+        escapeHtml(imp.source || 'analysis') + '</span>' +
+        '<span class="badge status status-pending">pending</span>' +
+        (lineage.length > 1 ? '<span class="badge merged">merged from ' +
+          lineage.length + '</span>' : '');
+      body.appendChild(text);
+      body.appendChild(meta);
+      var actions = document.createElement('div');
+      actions.className = 'improvement-actions';
+      actions.innerHTML = actionFormHtml(imp.id || 0);
+      li.appendChild(body);
+      li.appendChild(actions);
+      list.appendChild(li);
+      bindForm(li.querySelector('form[data-improvement-form]'));
+    });
+    var count = document.querySelector('header .count');
+    if (count) {
+      count.textContent = items.length + ' consolidated improvement(s)';
+    }
+  }
+  function showAnalysisError(message) {
+    var main = document.querySelector('main');
+    var note = main ? main.querySelector('.error') : null;
+    if (!note && main) {
+      note = document.createElement('div');
+      note.className = 'error';
+      main.insertBefore(note, main.firstChild);
+    }
+    if (note) { note.textContent = message; }
+  }
+  var analysisButton = document.getElementById('analysis-button');
+  if (analysisButton) {
+    analysisButton.addEventListener('click', function () {
+      analysisButton.disabled = true;
+      fetch('/api/improvements/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json',
+                   'Authorization': 'Bearer ' + token() },
+        body: '{}'
+      }).then(function (r) {
+        return r.json().then(
+          function (body) { return { ok: r.ok, body: body }; },
+          function () { return { ok: r.ok, body: {} }; });
+      }).then(function (res) {
+        if (!res.ok) {
+          throw new Error((res.body && (res.body.error || res.body.detail)) ||
+                          'analysis failed');
+        }
+        renderAnalyzed(res.body.improvements || []);
+      }).catch(function (err) {
+        showAnalysisError('Analysis failed: ' +
+                          (err && err.message ? err.message : err));
+      }).then(function () {
+        analysisButton.disabled = false;
+      });
+    });
+  }
+})();
+</script>
+</body>
+</html>
