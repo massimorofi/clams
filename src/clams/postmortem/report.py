@@ -12,10 +12,16 @@ Contract
   in this package that applies a recommendation.
 * A truncated snapshot produces an explicit ``evidence_truncated`` finding, so
   a bounded report says so instead of looking complete.
+* Each task section in ``tasks`` lists one evidence entry per declared
+  acceptance criterion — criterion text, pass/fail outcome, and the
+  gate/command checks backing it — instead of one aggregate verdict the
+  analyst has to map to criteria by hand (#426). A criterion no recorded
+  check backs is reported as ``no evidence``, never as a guessed pass.
 """
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
@@ -25,7 +31,10 @@ from .snapshot import Snapshot, ref_attempt, ref_event, ref_task, ref_workflow
 #: 1.1.0: cancelled tasks get their own ``task_cancelled`` finding, and
 #: cancellation findings carry the explicit ``cancellation_reason`` captured
 #: at the point of cancellation (#416).
-REPORT_SCHEMA_VERSION = "1.1.0"
+#: 1.2.0: each task section lists one evidence entry per acceptance criterion
+#: (criterion text, pass/fail outcome, backing gate/command evidence) instead
+#: of leaving an analyst to map criteria to evidence by hand (#426).
+REPORT_SCHEMA_VERSION = "1.2.0"
 
 REPORT_TYPE = "postmortem"
 
@@ -51,6 +60,13 @@ NO_CANCELLATION_REASON = "no explicit reason recorded"
 
 #: the only status a recommendation may ever have
 PROPOSAL_STATUS = "proposal"
+
+#: the three outcomes a per-criterion evidence entry may carry (#426). A
+#: criterion no recorded check backs is ``no evidence`` — an honest gap,
+#: never a guessed pass.
+CRITERION_PASS = "pass"
+CRITERION_FAIL = "fail"
+CRITERION_NO_EVIDENCE = "no evidence"
 
 
 class ReportContractError(ValueError):
@@ -151,6 +167,138 @@ def _tasks_for(snapshot: Snapshot, workflow_id: str) -> list[dict]:
             out.append(rec)
     return sorted(out, key=lambda r: (r.get("sequence_index", 0),
                                       str(r.get("task_id"))))
+
+
+# ------------------------------------------------- per-criterion evidence (#426)
+#: a criterion and a recorded check speak about the same thing when they share
+#: a distinctive token: a file path, a symbol, a flag, a number — or a long
+#: enough word that is not one of the connective vocabulary below.
+_TOKEN_RE = re.compile(r"[a-z0-9_./+-]+")
+_STOPWORDS = frozenset({
+    "accept", "acceptance", "all", "back", "backing", "check", "checks",
+    "code", "command", "commands", "commit", "commits", "complete", "completed",
+    "completion", "cover", "covered", "covers", "demonstrate", "detail",
+    "evidence", "every", "exit", "expect", "expected", "fail", "failed",
+    "failing", "fails", "from", "into", "must", "observed", "output",
+    "outputs", "pass", "passed", "passes", "passing", "prove", "proves",
+    "record", "recorded", "require", "required", "requires", "return",
+    "returns", "run", "running", "runs", "should", "show", "shown", "shows",
+    "success", "successful", "task", "tasks", "test", "tests", "that",
+    "verify", "verified", "when", "which", "workflow", "workflows", "with",
+})
+
+
+def _distinctive_tokens(text: Any) -> set[str]:
+    """Tokens that can tie one piece of text to another (see ``_TOKEN_RE``).
+
+    Short bare words ("the", "and", "run") carry no pairing signal; paths,
+    symbols, flags and numbers do, and so do long non-stopword words.
+    """
+    out: set[str] = set()
+    for tok in _TOKEN_RE.findall(str(text or "").lower()):
+        if any(ch in tok for ch in "._/-+") or any(ch.isdigit() for ch in tok):
+            out.add(tok)
+        elif len(tok) >= 6 and tok not in _STOPWORDS:
+            out.add(tok)
+    return out
+
+
+def _check_text(check: dict) -> str:
+    return " ".join(str(check.get(k) or "")
+                    for k in ("check", "cmd", "detail", "tail"))
+
+
+def _check_ok(check: dict) -> bool:
+    """A check's verdict: the gate's ``ok`` flag, else an attempt's exit code."""
+    if "ok" in check:
+        return bool(check.get("ok"))
+    if check.get("exit") is not None:
+        return check.get("exit") == 0
+    return False
+
+
+def _task_check_pool(snapshot: Snapshot, task_rec: dict,
+                     attempts: list[dict]) -> list[tuple[dict, str]]:
+    """Every recorded gate/command check of one task, with its evidence ref.
+
+    The task's stored result first (the final gate snapshot), then each
+    attempt's checks — a criterion can be demonstrated by an attempt that
+    never became the final result.
+    """
+    tid = str(task_rec.get("task_id"))
+    pool: list[tuple[dict, str]] = []
+    for c in task_rec.get("gate_checks") or []:
+        if isinstance(c, dict):
+            pool.append((c, ref_task(tid)))
+    for a in attempts:
+        for c in a.get("checks") or []:
+            if isinstance(c, dict):
+                pool.append((c, ref_attempt(tid, a.get("attempt_no"))))
+    return pool
+
+
+def _criterion_entry(criterion: str,
+                     pool: list[tuple[dict, str]], task_ref: str) -> dict:
+    """One evidence entry for one acceptance criterion (#426).
+
+    Backing checks are those whose distinctive tokens intersect the
+    criterion's. Outcome: ``fail`` when any backing check failed, ``pass``
+    when all passed, ``no evidence`` when nothing recorded backs the
+    criterion — the gap is reported, not papered over.
+    """
+    ctoks = _distinctive_tokens(criterion)
+    backing = [(c, ref) for c, ref in pool
+               if ctoks and ctoks & _distinctive_tokens(_check_text(c))]
+    if not backing:
+        outcome = CRITERION_NO_EVIDENCE
+    elif all(_check_ok(c) for c, _ in backing):
+        outcome = CRITERION_PASS
+    else:
+        outcome = CRITERION_FAIL
+    return {
+        "criterion": criterion,
+        "outcome": outcome,
+        "evidence": [{"check": str(c.get("check") or ""),
+                      "cmd": str(c.get("cmd") or ""),
+                      "detail": str(c.get("detail") or c.get("tail") or ""),
+                      "ok": _check_ok(c)} for c, _ in backing],
+        "evidence_refs": sorted({ref for _, ref in backing}) or [task_ref],
+    }
+
+
+def derive_acceptance_sections(snapshot: Snapshot) -> list[dict]:
+    """One section per task: one evidence entry per acceptance criterion.
+
+    Before #426 a task's postmortem said only *that* it ended (its status) —
+    proving which acceptance criterion the recorded gate evidence actually
+    demonstrates meant mapping test files to criteria by hand afterwards.
+    Each section lists the task's declared criteria (the #313 brief list,
+    else the split ``acceptance`` text) with, per criterion, its outcome and
+    the gate/command checks backing it. A task that declared no criteria
+    yields an empty list — nothing is invented.
+    """
+    sections: list[dict] = []
+    wf_recs = [r for r in snapshot.evidence.values() if r.get("kind") == "workflow"]
+    wf_recs.sort(key=lambda r: str(r.get("workflow_id")))
+    for wf in wf_recs:
+        wid = str(wf["workflow_id"])
+        for t in _tasks_for(snapshot, wid):
+            tid = str(t["task_id"])
+            task_ref = ref_task(tid)
+            pool = _task_check_pool(snapshot, t, _attempts_for(snapshot, tid))
+            entries = []
+            for criterion in t.get("acceptance_criteria") or []:
+                text = " ".join(str(criterion or "").split())
+                if text:
+                    entries.append(_criterion_entry(text, pool, task_ref))
+            sections.append({
+                "task_id": tid,
+                "workflow_id": wid,
+                "title": t.get("title"),
+                "status": t.get("status"),
+                "acceptance_evidence": entries,
+            })
+    return sections
 
 
 def derive_findings(snapshot: Snapshot) -> list[dict]:
@@ -343,6 +491,7 @@ def build_report(snapshot: Snapshot, *,
         "workflows": [{k: w.get(k) for k in
                        ("workflow_id", "status", "goal", "replans",
                         "created_at", "updated_at")} for w in wf_recs],
+        "tasks": derive_acceptance_sections(snapshot),
         "findings": findings,
         "recommendations": recommendations,
         "recommendations_are_proposals": True,

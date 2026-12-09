@@ -17,9 +17,13 @@ from typing import Iterable, Optional, Union
 from datetime import datetime
 
 from .report import (  # noqa: F401
+    CRITERION_FAIL,
+    CRITERION_NO_EVIDENCE,
+    CRITERION_PASS,
     NO_CANCELLATION_REASON,
     REPORT_SCHEMA_VERSION,
     build_report,
+    derive_acceptance_sections,
     utc_stamp,
 )
 from .select import (  # noqa: F401
@@ -44,6 +48,9 @@ from .validate import (  # noqa: F401
 )
 
 __all__ = [
+    "CRITERION_FAIL",
+    "CRITERION_NO_EVIDENCE",
+    "CRITERION_PASS",
     "DEFAULT_LIMIT",
     "MAX_REPORT_BYTES",
     "NO_CANCELLATION_REASON",
@@ -56,6 +63,7 @@ __all__ = [
     "build_report",
     "build_snapshot",
     "count_terminal_workflows",
+    "derive_acceptance_sections",
     "is_valid_report",
     "payload_bytes",
     "report_filename",
