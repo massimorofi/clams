@@ -124,6 +124,43 @@ def test_commands_that_do_not_execute_tests(cmd):
     assert command_executes_tests(cmd) is False
 
 
+@pytest.mark.parametrize("cmd", [
+    # a runner that only enumerates exits zero whatever the tests would
+    # have said: it can never fail on a failing test, so it executes nothing
+    "pytest --collect-only tests/test_parser_418.py",
+    "pytest --co -q",
+    "go test -list '.*' ./...",
+    "go test -list=TestParser ./...",
+    "cargo test --list",
+    "rspec --dry-run",
+    "npx jest --listTests",
+])
+def test_runner_invocations_that_only_enumerate_do_not_execute_tests(cmd):
+    assert command_executes_tests(cmd) is False
+
+
+def test_collect_only_run_list_is_rejected():
+    """An 'add tests' task whose only runner collects instead of executes
+    never runs the new tests: rejected with the reason naming the missing
+    test execution."""
+    task = dict(ADD_TESTS_EXECUTING,
+                run=["pytest --collect-only tests/test_parser_418.py -q"])
+    result = check_add_tests_task(task)
+    assert result["accepted"] is False
+    assert "does not execute the new tests" in result["reason"]
+    assert "pytest --collect-only tests/test_parser_418.py -q" in \
+        result["reason"]
+
+
+def test_executing_command_alongside_a_collect_only_one_is_accepted():
+    """The enumerate-only rule removes a command from consideration; one
+    real executing command in the run list still satisfies the gate."""
+    task = dict(ADD_TESTS_EXECUTING,
+                run=["pytest --collect-only tests/test_parser_418.py",
+                     "python3 -m pytest tests/test_parser_418.py -q"])
+    assert check_add_tests_task(task)["accepted"] is True
+
+
 def test_run_list_needs_only_one_executing_command():
     assert run_list_executes_tests(
         ["ls tests/", "python3 -m pytest tests/test_parser_418.py -q"])

@@ -14,7 +14,10 @@ machine-checkable way — a test-runner invocation (``pytest``,
 non-zero exit on test failure propagates to the command's exit status. A
 runner whose status is swallowed (``pytest || true``, ``pytest; echo done``,
 a bare pipe without ``pipefail``) is not machine-checkable and does not
-count. A task whose run list does not execute the tests is rejected with an
+count, and neither does a runner that only enumerates (``pytest
+--collect-only``, ``go test -list``, ``rspec --dry-run``): it exits zero
+whatever the tests would have said. A task whose run list does not execute
+the tests is rejected with an
 actionable reason naming the missing test execution, in the structured
 rejection-record shape of the #312 taxonomy (``criterion`` / ``expected`` /
 ``observed`` / ``evaluated_commit``) that :mod:`clams.gate_verdict` and the
@@ -75,6 +78,15 @@ _TEST_RUNNER_RES = (
     re.compile(r"dotnet\s+test\b"),
     re.compile(r"(?:mvn|gradle|\./gradlew)\s+(?:[\w:.-]+\s+)*test\b"),
 )
+
+#: runner flags that prove the invocation does not *execute* any test:
+#: pytest's ``--collect-only``/``--co`` imports and reports tests without
+#: running one, ``go test -list`` / ``cargo test --list`` / ``jest
+#: --listTests`` enumerate, and ``rspec --dry-run`` reports as if it had
+#: run. None of them can exit non-zero on a test failure, so a runner
+#: carrying one is not machine-checkable execution and never counts.
+_NON_EXECUTING_RUNNER_FLAGS = {"--collect-only", "--co", "--dry-run",
+                               "--listtests", "-list", "--list"}
 
 #: ``set -e`` (also bundled forms like ``set -euo pipefail``) makes a runner
 #: followed by ``;`` still fail the compound; ``set -o pipefail`` makes a
@@ -141,6 +153,22 @@ def _segment_is_test_runner(text: str) -> bool:
     return any(p.match(t) for p in _TEST_RUNNER_RES)
 
 
+def _segment_executes_tests(text: str) -> bool:
+    """True when the segment invokes a test runner *and* actually runs tests.
+
+    A runner invoked with a collect/list/dry-run flag (see
+    ``_NON_EXECUTING_RUNNER_FLAGS``) exits zero whatever the tests would
+    have said, so it executes nothing and does not count.
+    """
+    if not _segment_is_test_runner(text):
+        return False
+    for tok in text.split():
+        flag = tok.split("=", 1)[0].lower()
+        if flag in _NON_EXECUTING_RUNNER_FLAGS:
+            return False
+    return True
+
+
 def _runner_status_propagates(segments: list[tuple[str, str]], i: int,
                               cmd: str) -> bool:
     """True when a failing test run at segment ``i`` exits the command non-zero.
@@ -176,16 +204,18 @@ def command_executes_tests(cmd: str) -> bool:
     """True when ``cmd`` executes a test suite and exits non-zero on failure.
 
     A command counts only when it invokes a test runner at command position
-    (not ``echo``/``cat``/``py_compile``, which never run the tests) and the
-    runner's non-zero exit propagates to the command's exit status. A
-    vacuous command (:func:`clams.contracts.is_vacuous_check`) never counts.
+    (not ``echo``/``cat``/``py_compile``, which never run the tests), the
+    invocation actually runs tests (not ``--collect-only``/``-list``/
+    ``--dry-run``, which only enumerate them), and the runner's non-zero
+    exit propagates to the command's exit status. A vacuous command
+    (:func:`clams.contracts.is_vacuous_check`) never counts.
     """
     if not isinstance(cmd, str) or not cmd.strip():
         return False
     if is_vacuous_check(cmd):
         return False
     segments = _split_segments(cmd)
-    return any(_segment_is_test_runner(text)
+    return any(_segment_executes_tests(text)
                and _runner_status_propagates(segments, i, cmd)
                for i, (_, text) in enumerate(segments))
 
