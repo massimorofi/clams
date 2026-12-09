@@ -307,8 +307,14 @@ class WorktreeManager:
         cutoff = time.time() - max_age_hours * 3600
         if not self.work_root.exists():
             return 0
+        from .carryover import CARRYOVER_DIRNAME
         for proj in self.work_root.iterdir():
             if not proj.is_dir():
+                continue
+            if proj.name == CARRYOVER_DIRNAME:
+                # cancellation-carryover patch store (executor.carryover),
+                # not a project dir: its files are consumed by successors,
+                # never aged out here
                 continue
             removed = False
             for wt in proj.iterdir():

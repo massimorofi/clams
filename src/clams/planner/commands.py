@@ -552,6 +552,38 @@ def _purge_queue(conn, task) -> None:
                  (task["task_id"],))
 
 
+def _notify_carryover(conn, task) -> None:
+    """Tell the runner a running task was cancelled so it can capture that
+    task's partial diff for its successor (cancellation carryover).
+
+    The runner owns the worktrees; the planner only knows the task row. This
+    publishes a ``task.cancel`` message carrying the repo + workflow scope
+    the runner needs to locate the tree and file the patch under the right
+    workflow. Enqueued through the outbox (invariant 3: the outbox is the
+    only path to Redis), idempotent per task attempt so a command replay
+    cannot double-publish. Best-effort: a task with no repo in its brief is
+    skipped — there is no tree to capture."""
+    try:
+        brief = json.loads(task["brief_json"] or "{}")
+    except (TypeError, ValueError):
+        brief = {}
+    repo = str(brief.get("repo") or "").strip()
+    if not repo:
+        return
+    from .. import contracts
+    from ..config import get_settings
+    s = get_settings()
+    msg = contracts.TaskCancel(
+        task_id=task["task_id"], attempt=int(task["attempt"] or 1),
+        lease_token=str(task["lease_token"] or ""),
+        workflow_id=str(task["workflow_id"]), repo=repo)
+    repo_outbox.enqueue(
+        conn, "bus_publish",
+        {"stream": s.stream_tasks,
+         "msg": json.loads(contracts.dump_message(msg))},
+        idempotency_key=f"cancel:{task['task_id']}:{task['attempt']}")
+
+
 def _cancel(conn, target: Optional[str], payload: dict, issuer: str,
             *, claudio_e=None) -> dict:
     if not target:
@@ -581,6 +613,10 @@ def _cancel(conn, target: Optional[str], payload: dict, issuer: str,
                     "reconciled_by": "gate_evidence"}
         repo_questions.cancel_open_for_task(conn, target)
         _purge_queue(conn, task)
+        if was_running:
+            # a running task may hold uncommitted work its successor should
+            # inherit — tell the runner to capture it (cancellation carryover)
+            _notify_carryover(conn, task)
         if was_running and _stop_agent_run(claudio_e, task["session_ref"]):
             repo_events.append_event(conn, "task", target, "info",
                                      "claudio run cancelled")
@@ -603,6 +639,8 @@ def _cancel(conn, target: Optional[str], payload: dict, issuer: str,
             if final == "success":
                 rescued += 1
             _purge_queue(conn, t)
+            if was_running and final != "success":
+                _notify_carryover(conn, t)
             if was_running and _stop_agent_run(claudio_e, t["session_ref"]):
                 stopped += 1
     repo_workflows.set_status(conn, target, "cancelled")

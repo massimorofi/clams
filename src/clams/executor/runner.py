@@ -23,6 +23,7 @@ from ..claudio_client import (ChatResponse, ClaudioClient, ClaudioError,
                               ClaudioUnavailable, SessionNotFound)
 from ..context.sessions import EXECUTOR_SCOPE
 from ..context.workspace import WorkflowLock
+from . import carryover
 from . import evidence as evidence_mod
 from .evidence import EvidenceGate
 from .pre_dispatch import auto_complete_evidence, detect_already_done
@@ -360,6 +361,7 @@ class ExecutorRunner:
             self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
             return
         if msg.type == "task.cancel":
+            self._capture_carryover(msg)
             self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
             return
         if msg.type == "workflow.integrate":
@@ -396,6 +398,26 @@ class ExecutorRunner:
             except Exception:  # noqa: BLE001 - leave unacked for redelivery
                 log.exception("task %s: degraded result emit failed",
                               msg.task_id)
+
+    # ------------------------------------------------------ cancellation carryover
+    def _capture_carryover(self, msg: contracts.TaskCancel) -> None:
+        """Snapshot a cancelled task's uncommitted work for its successor.
+
+        When a task is cancelled mid-run, its worktree (kept after the run
+        until the reaper ages it out) may hold a partial diff the successor
+        should start from. Capture it into the carryover store so the next
+        task of the same workflow seeds from it. Best-effort: a missing
+        worktree, a clean tree, or a git error all just mean nothing to carry
+        and never affect the ack.
+        """
+        if not getattr(msg, "repo", "") or not getattr(msg, "workflow_id", ""):
+            return  # legacy cancel message without carryover scope fields
+        try:
+            carryover.capture_cancelled_worktree(
+                self.wt, msg.repo, msg.task_id, msg.attempt, msg.workflow_id)
+        except Exception:  # noqa: BLE001 - carryover must never block the ack
+            log.exception("task %s: cancellation carryover capture failed",
+                          msg.task_id)
 
     # ------------------------------------------------------- workflow context
     @property
@@ -622,6 +644,22 @@ class ExecutorRunner:
             return
 
         try:
+            # cancellation carryover: a fresh per-task tree of this workflow
+            # starts from the partial diffs its cancelled predecessors left
+            # (per_workflow mode shares one workspace, so the uncommitted
+            # changes are already in the tree and there is nothing to seed).
+            # Best-effort: a conflicting patch is parked, never fatal.
+            if not per_wf:
+                try:
+                    carried = carryover.seed_successor_from_carryover(
+                        self.wt, msg.workflow_id, worktree)
+                    if carried:
+                        log.info("task %s: seeded from cancelled-task "
+                                 "carryover: %s", msg.task_id,
+                                 ", ".join(carried))
+                except Exception:  # noqa: BLE001 - seeding never blocks dispatch
+                    log.exception("task %s: carryover seeding failed",
+                                  msg.task_id)
             # pre-dispatch already-done gate (#332, #431): a task about to
             # receive its FIRST attempt is checked against the current HEAD
             # before any session is paid for. When the gate commands already
