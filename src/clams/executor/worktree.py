@@ -12,7 +12,7 @@ import re
 import shutil
 import subprocess
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from ..context.workspace import WORKSPACE_PREFIX
@@ -23,6 +23,80 @@ log = logging.getLogger("clams.worktree")
 
 class GitError(Exception):
     pass
+
+
+# ---------------------------------------------------------------- gate dirt
+# Issue #405: the gate's dirty-worktree check (the evidence gate's
+# ``clean_tree`` check, which reads ``status_porcelain``) failed checkouts
+# whose only dirt was bytecode the gate's *own verification re-runs*
+# regenerate — ``__pycache__/`` dirs and ``*.pyc`` files written *after* the
+# agent committed (``python3 -m py_compile``, pytest importing modules, any
+# test run). That dirt is the gate measuring itself, not the work, so it
+# must not fail the verdict.
+#
+# Two halves, both needed:
+#  * ``status_porcelain`` enumerates untracked paths individually
+#    (``--untracked-files=all``). Default porcelain collapses a fully
+#    untracked directory to a single ``?? pkg/`` entry, which both hides
+#    real dirt (a new source file inside ``pkg/`` is invisible behind the
+#    dir) and misclassifies it (a dir holding only bytecode is one opaque
+#    entry). With every untracked file on its own line, each path is judged
+#    on its own name.
+#  * untracked bytecode artifacts — a path with a ``__pycache__`` segment
+#    or a ``*.pyc`` file — are dropped. Tracked statuses (`` M``, staged,
+#    renames, conflicts...) always pass through: the ignore covers
+#    regeneration, not edits.
+
+_REGENERATED_ARTIFACT_DIRS = frozenset({"__pycache__"})
+_REGENERATED_ARTIFACT_SUFFIXES = (".pyc",)
+
+
+def _unquote_porcelain_path(path: str) -> str:
+    """Undo git's C-style quoting of porcelain paths (``"a\\tb"`` -> ``"a\tb"``).
+
+    git quotes paths containing unusual bytes or quotes; the artifact test
+    needs the real path, and a quoted ``__pycache__`` entry must still match.
+    """
+    if len(path) >= 2 and path.startswith('"') and path.endswith('"'):
+        return path[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return path
+
+
+def is_regenerated_artifact(path: str) -> bool:
+    """True when an untracked porcelain path is a bytecode cache the gate
+    regenerates itself (a ``__pycache__/`` entry or a ``*.pyc`` file).
+
+    A trailing ``/`` marks a collapsed untracked *directory*: git never
+    lists its contents, so the suffix test must not fire on the dir's name
+    — ``snap.pyc/`` may hide real files and stays dirty.
+    ``status_porcelain`` enumerates with ``-uall`` so collapsed entries do
+    not arise there; the guard keeps the classifier honest for any caller
+    that passes default porcelain through.
+    """
+    raw = _unquote_porcelain_path(path)
+    parts = PurePosixPath(raw.rstrip("/")).parts
+    if not parts:
+        return False
+    if any(p in _REGENERATED_ARTIFACT_DIRS for p in parts):
+        return True
+    if raw.endswith("/"):
+        return False
+    return parts[-1].endswith(_REGENERATED_ARTIFACT_SUFFIXES)
+
+
+def filter_regenerated_dirt(porcelain: str) -> str:
+    """Drop untracked bytecode-cache entries from ``git status --porcelain``.
+
+    Porcelain v1 lines are ``XY<space><path>``; only ``??`` (untracked)
+    lines are candidates for removal — every tracked status passes through
+    untouched.
+    """
+    kept = []
+    for line in porcelain.splitlines():
+        if line.startswith("?? ") and is_regenerated_artifact(line[3:]):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def _slug(repo: str) -> str:
@@ -363,7 +437,21 @@ class WorktreeManager:
         return int(out.strip() or 0)
 
     def status_porcelain(self, path: Path) -> str:
-        return _run(["git", "status", "--porcelain"], cwd=path)
+        """Working-tree dirt as ``git status --porcelain``, minus regenerated
+        bytecode caches (#405).
+
+        Untracked paths are enumerated individually (``--untracked-files=all``)
+        so a collapsed ``?? pkg/`` entry neither hides a real new source file
+        nor misclassifies a dir that holds only bytecode — every untracked
+        file is judged on its own path. Untracked ``__pycache__/`` / ``*.pyc``
+        entries, which the gate's own verification re-runs write after the
+        agent committed, are filtered out; genuine dirt (tracked
+        modifications, real untracked files) passes through. This is the
+        single hook every ``clean_tree`` consumer reads through.
+        """
+        out = _run(["git", "status", "--porcelain", "--untracked-files=all"],
+                   cwd=path)
+        return filter_regenerated_dirt(out)
 
     def push(self, path: Path, branch: str) -> None:
         _run(["git", "push", "-u", "origin", branch], cwd=path)
