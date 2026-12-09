@@ -4,6 +4,8 @@
     dispatched ─(task.started)→ running
     running ─(result success + gate pass)→ success
     running ─(result failed | gate fail | lease expired)→ attempt<max ? ready : failed
+    running ─(identical check failed on CIRCUIT_BREAK_THRESHOLD consecutive
+              attempts)→ failed (circuit break: remaining attempts not scheduled)
     running ─(task.question)→ waiting_input ─(answer cmd)→ ready
     any non-terminal ─(cancel cmd)→ cancelled
 
@@ -788,6 +790,13 @@ def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,
     counter is handed back unchanged, because a rerun — not the agent's work —
     is what the evidence asks for. Only complete failing evidence (a code
     failure) consumes the attempt budget.
+
+    The retry ladder is also *circuit-broken* early: when the identical failed
+    check (same name, command, exit code and reason — see
+    ``repo_attempts.failure_signature``) repeats on ``CIRCUIT_BREAK_THRESHOLD``
+    consecutive attempts, another run cannot say anything new, so the task
+    lands on 'failed' with a circuit-break error_log and the remaining
+    attempts are never scheduled.
     """
     row = get_task(conn, task_id)
     if row is None or row["attempt"] != attempt or row["lease_token"] != lease_token:
@@ -803,6 +812,7 @@ def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,
             and row["session_ref"]
             and result["session_ref"] != row["session_ref"]):
         return None
+    checks = repo_attempts.failed_checks(result)
     extra: dict[str, Any] = {
         "result_json": json.dumps(result),
         "session_ref": result.get("session_ref") or row["session_ref"],
@@ -829,11 +839,28 @@ def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,
         extra["attempt"] = max(0, row["attempt"] - 1)
         return transition(conn, task_id, "ready", **extra)
     elif not config_class and row["attempt"] < row["max_attempts"]:
-        # failed / gate fail: retry while attempts remain (config-class never)
-        extra["lease_token"] = None
-        extra["lease_expires_at"] = None
-        extra["executor_id"] = None
-        dst = "ready"
+        # failed / gate fail: retry while attempts remain (config-class
+        # never) — unless the identical check has already failed on the
+        # previous consecutive attempt(s). A third run of the same failing
+        # check returns the same verdict, so the ladder circuit-breaks here:
+        # terminal 'failed' now, remaining budget never spent.
+        sig = repo_attempts.failure_signature(checks)
+        streak = (repo_attempts.identical_failure_streak(conn, task_id, sig) + 1
+                  if sig else 0)
+        if sig and streak >= repo_attempts.CIRCUIT_BREAK_THRESHOLD:
+            reason = repo_attempts.circuit_break_reason(checks, streak)
+            extra["error_log"] = reason
+            extra["result_json"] = json.dumps({
+                **result,
+                "circuit_break": {"streak": streak,
+                                  "threshold": repo_attempts.CIRCUIT_BREAK_THRESHOLD,
+                                  "reason": reason}})
+            dst = "failed"
+        else:
+            extra["lease_token"] = None
+            extra["lease_expires_at"] = None
+            extra["executor_id"] = None
+            dst = "ready"
     elif env_class:
         # environment prerequisite missing (exit 127 / "command not found"):
         # the same command in the same image fails identically forever, so the
@@ -855,7 +882,7 @@ def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,
         attempt_no=attempt, lease_token=lease_token, status=dst,
         failure_class=repo_attempts.classify_failure(outcome, gate_passed,
                                                      error_code),
-        checks=repo_attempts.failed_checks(result), result=result,
+        checks=checks, result=result,
         error_excerpt=str(result.get("log_tail") or error_code or ""),
         branch_name=str(result.get("branch") or ""),
         commit_sha=str(result.get("commit_sha") or ""))

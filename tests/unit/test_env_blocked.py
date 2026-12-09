@@ -4,7 +4,9 @@ A gate command whose binary is absent fails identically on every retry, so
 running the ladder against it is pure waste: the workflow must stop after ONE
 execution, park the task on 'blocked' (the agent's work was never wrong) and
 record a root cause naming the missing command and its exit code. A genuine
-failure (exit 1) must still consume the full retry budget.
+failure (exit 1) is not an environment failure: the task lands on 'failed' —
+and when the identical check repeats on consecutive attempts the ladder
+circuit-breaks there instead of spending the remaining retries.
 """
 from __future__ import annotations
 
@@ -213,9 +215,11 @@ def test_env_missing_command_blocks_task_after_single_execution(repo, tmp_path):
     assert attempts[0]["status"] == "blocked"
 
 
-def test_exit_one_still_consumes_full_retry_budget(repo, tmp_path):
+def test_exit_one_circuit_breaks_on_identical_repeat(repo, tmp_path):
     """The control case: a genuine failure (exit 1) is not an environment
-    failure, so every attempt is spent before the task fails."""
+    failure — the task lands on 'failed', not 'blocked'. And because the
+    identical check fails again on the next attempt, the ladder circuit-breaks
+    there instead of spending the remaining retries."""
     ws, base_sha = repo
     counter = str(tmp_path / "runs")
     conn = _db(tmp_path)
@@ -225,9 +229,13 @@ def test_exit_one_still_consumes_full_retry_budget(repo, tmp_path):
                            ws, base_sha)
 
     assert row["status"] == "failed"
-    assert _executions(counter) == 3
-    assert row["attempt"] == 3
     assert "root_cause" not in json.loads(row["result_json"])
+    # the identical repeat trips the breaker at the threshold: one retry of
+    # budget is never spent
+    assert row["attempt"] == repo_attempts.CIRCUIT_BREAK_THRESHOLD
+    assert row["attempt"] < row["max_attempts"]
+    assert _executions(counter) == repo_attempts.CIRCUIT_BREAK_THRESHOLD
+    assert "circuit break" in row["error_log"]
 
 
 def test_env_blocked_task_is_not_revived_by_unblock_stranded(tmp_path):
