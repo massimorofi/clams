@@ -309,10 +309,15 @@ def test_runner_gates_base_task_against_seed_head(origin, tmp_path):
     seed_head = _git("rev-parse", "main", cwd=seed)
     assert _git("rev-parse", "refs/heads/main", cwd=clone) != seed_head
 
+    # the gate demands both the upstream file (proving the seed carried it)
+    # and the task's own deliverable: with only fix.txt the pre-dispatch
+    # already-done detector would auto-complete the task on the seeded tree
+    # and the commit gate would never run
     brief = contracts.Brief(
         objective="prove the upstream fix is visible",
         acceptance="fix.txt present; task commits its own file",
-        run=["test -f fix.txt"], writable=["*.py"], repo="o/r", base_ref="main")
+        run=["test -f fix.txt", "test -f agent.py"],
+        writable=["*.py"], repo="o/r", base_ref="main")
     msg = contracts.TaskDispatch(task_id="t2", workflow_id="w1", attempt=1,
                                  lease_token="L1", brief=brief)
     bus.publish(s.stream_tasks, contracts.dump_message(msg))
