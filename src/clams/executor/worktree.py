@@ -12,17 +12,146 @@ import re
 import shutil
 import subprocess
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from ..context.workspace import WORKSPACE_PREFIX
 from .provision import warm_dependency_cache
+from .scope import is_writable
 
 log = logging.getLogger("clams.worktree")
 
 
 class GitError(Exception):
     pass
+
+
+# ---------------------------------------------------------------- gate dirt
+# Issue #405: the gate's dirty-worktree check (the evidence gate's
+# ``clean_tree`` check, which reads ``status_porcelain``) failed checkouts
+# whose only dirt was bytecode the gate's *own verification re-runs*
+# regenerate — ``__pycache__/`` dirs and ``*.pyc`` files written *after* the
+# agent committed (``python3 -m py_compile``, pytest importing modules, any
+# test run). That dirt is the gate measuring itself, not the work, so it
+# must not fail the verdict.
+#
+# Two halves, both needed:
+#  * ``status_porcelain`` enumerates untracked paths individually
+#    (``--untracked-files=all``). Default porcelain collapses a fully
+#    untracked directory to a single ``?? pkg/`` entry, which both hides
+#    real dirt (a new source file inside ``pkg/`` is invisible behind the
+#    dir) and misclassifies it (a dir holding only bytecode is one opaque
+#    entry). With every untracked file on its own line, each path is judged
+#    on its own name.
+#  * untracked bytecode artifacts — a path with a ``__pycache__`` segment
+#    or a ``*.pyc`` file — are dropped. Tracked statuses (`` M``, staged,
+#    renames, conflicts...) always pass through: the ignore covers
+#    regeneration, not edits.
+
+_REGENERATED_ARTIFACT_DIRS = frozenset({"__pycache__"})
+_REGENERATED_ARTIFACT_SUFFIXES = (".pyc",)
+
+
+def _unquote_porcelain_path(path: str) -> str:
+    """Undo git's C-style quoting of porcelain paths (``"a\\tb"`` -> ``"a\tb"``).
+
+    git quotes paths containing unusual bytes or quotes; the artifact test
+    needs the real path, and a quoted ``__pycache__`` entry must still match.
+    """
+    if len(path) >= 2 and path.startswith('"') and path.endswith('"'):
+        return path[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return path
+
+
+def is_regenerated_artifact(path: str) -> bool:
+    """True when an untracked porcelain path is a bytecode cache the gate
+    regenerates itself (a ``__pycache__/`` entry or a ``*.pyc`` file).
+
+    A trailing ``/`` marks a collapsed untracked *directory*: git never
+    lists its contents, so the suffix test must not fire on the dir's name
+    — ``snap.pyc/`` may hide real files and stays dirty.
+    ``status_porcelain`` enumerates with ``-uall`` so collapsed entries do
+    not arise there; the guard keeps the classifier honest for any caller
+    that passes default porcelain through.
+    """
+    raw = _unquote_porcelain_path(path)
+    parts = PurePosixPath(raw.rstrip("/")).parts
+    if not parts:
+        return False
+    if any(p in _REGENERATED_ARTIFACT_DIRS for p in parts):
+        return True
+    if raw.endswith("/"):
+        return False
+    return parts[-1].endswith(_REGENERATED_ARTIFACT_SUFFIXES)
+
+
+def filter_regenerated_dirt(porcelain: str) -> str:
+    """Drop untracked bytecode-cache entries from ``git status --porcelain``.
+
+    Porcelain v1 lines are ``XY<space><path>``; only ``??`` (untracked)
+    lines are candidates for removal — every tracked status passes through
+    untouched.
+    """
+    kept = []
+    for line in porcelain.splitlines():
+        if line.startswith("?? ") and is_regenerated_artifact(line[3:]):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+# ------------------------------------------------------- changed-since scope
+# Issue #421: the changed-since rule — "which files changed since this
+# attempt's baseline?" — cordoned off a task's own legitimate test-file
+# updates. The #405 fix above made the dirt path ignore bytecode the gate
+# regenerates itself, but every *real* change was still judged the same way,
+# so a task editing a test file inside the writable scope its brief declares
+# (e.g. realigning a test with current behavior) was flagged like an
+# out-of-scope edit. The rule must be scope-aware: a change inside the task's
+# declared writable globs is an *expected* change — test files included —
+# and only changes outside that scope are violations. The glob semantics are
+# the scope gate's (:func:`clams.executor.scope.is_writable`), so this path
+# and the evidence gate's ``scope`` check can never disagree about what
+# "writable" means.
+
+def porcelain_paths(porcelain: str) -> list[str]:
+    """Changed paths from ``git status --porcelain`` output, one per entry.
+
+    Renames (``R  old -> new``) report the *new* path — that is the file as
+    it stands now. git's C-style quoting is undone so callers see real
+    paths; blank lines are ignored. Bytecode filtering is not this
+    function's job: feed it :meth:`WorktreeManager.status_porcelain`
+    output (already #405-filtered) to get the gate's view of the dirt.
+    """
+    out: list[str] = []
+    for line in porcelain.splitlines():
+        if not line.strip():
+            continue
+        # porcelain v1: XY<space>path; a rename is "old -> new"
+        path = line[3:]
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        out.append(_unquote_porcelain_path(path))
+    return out
+
+
+def classify_changes_vs_scope(changed: list[str], writable: list[str],
+                              forbidden: list[str]) -> dict[str, list[str]]:
+    """Split changed paths into expected changes and violations.
+
+    A path inside the task's declared writable scope (and outside its
+    specific forbidden patterns) is an *expected* change — the task is
+    allowed to touch it, its own test files included. Everything else is a
+    violation. Order is preserved within each bucket.
+    """
+    expected: list[str] = []
+    violations: list[str] = []
+    for path in changed:
+        if is_writable(path, writable, forbidden):
+            expected.append(path)
+        else:
+            violations.append(path)
+    return {"expected": expected, "violations": violations}
 
 
 def _slug(repo: str) -> str:
@@ -362,8 +491,66 @@ class WorktreeManager:
         out = _run(["git", "rev-list", "--count", f"{base}..HEAD"], cwd=path)
         return int(out.strip() or 0)
 
+    def _is_ancestor_of_head(self, path: Path, ref: str) -> bool:
+        """True when ``ref`` resolves in ``path`` and is reachable from its HEAD.
+
+        ``merge-base --is-ancestor`` exits 1 (and 128 on an unresolvable ref),
+        so a bad ref answers "no" here rather than raising — a baseline probe
+        must never break the measurement it guards.
+        """
+        proc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", ref, "HEAD"],
+            cwd=str(path), capture_output=True, text=True, env=trust_env())
+        return proc.returncode == 0
+
+    def changed_since(self, path: Path, ref: str,
+                      checkpoint_sha: Optional[str] = None) -> list[str]:
+        """Every file changed since the baseline: committed on the branch
+        *and* still-uncommitted working-tree dirt (regenerated bytecode
+        excluded, #405), deduplicated in first-seen order.
+
+        This is the changed-since measurement the #421 rule judges. A retry
+        caught mid-edit has changes that are not yet commits; the rule must
+        see them and classify them by the task's declared scope
+        (:func:`classify_changes_vs_scope`) instead of cordoning legitimate
+        in-scope work — the task's own test-file updates included — off as
+        violations.
+
+        ``checkpoint_sha`` is the workflow checkpoint the rule measures from
+        when one is known, mirroring the evidence gate's baseline discipline
+        (``checkpoint_sha or base_ref``, executor/evidence.py): the checkpoint
+        sits *ahead* of the workflow base ref once earlier tasks of the
+        workflow have landed, so their commits are **baseline, not changes**.
+        Measuring from a stale base ref instead charged a task its
+        predecessors' files — out-of-scope "violations" no edit of the task's
+        own can remove. A checkpoint that does not resolve to an ancestor of
+        HEAD (unknown sha, unrelated branch) is ignored and ``ref`` is used:
+        the fallback can only ever be the pre-checkpoint behaviour, never a
+        narrower or broken measurement.
+        """
+        baseline = ref
+        if checkpoint_sha and self._is_ancestor_of_head(path, checkpoint_sha):
+            baseline = checkpoint_sha
+        committed = self.changed_files(path, baseline)
+        dirt = porcelain_paths(self.status_porcelain(path))
+        return list(dict.fromkeys(committed + dirt))
+
     def status_porcelain(self, path: Path) -> str:
-        return _run(["git", "status", "--porcelain"], cwd=path)
+        """Working-tree dirt as ``git status --porcelain``, minus regenerated
+        bytecode caches (#405).
+
+        Untracked paths are enumerated individually (``--untracked-files=all``)
+        so a collapsed ``?? pkg/`` entry neither hides a real new source file
+        nor misclassifies a dir that holds only bytecode — every untracked
+        file is judged on its own path. Untracked ``__pycache__/`` / ``*.pyc``
+        entries, which the gate's own verification re-runs write after the
+        agent committed, are filtered out; genuine dirt (tracked
+        modifications, real untracked files) passes through. This is the
+        single hook every ``clean_tree`` consumer reads through.
+        """
+        out = _run(["git", "status", "--porcelain", "--untracked-files=all"],
+                   cwd=path)
+        return filter_regenerated_dirt(out)
 
     def push(self, path: Path, branch: str) -> None:
         _run(["git", "push", "-u", "origin", branch], cwd=path)
