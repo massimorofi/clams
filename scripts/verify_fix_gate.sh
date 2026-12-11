@@ -8,6 +8,12 @@
 # runs anywhere without the project venv. It exits non-zero unless ALL of the
 # following hold:
 #
+#   0. The pre-gate semantics check passes: scripts/pre-gate-semantics.sh runs
+#      AHEAD of the gate checks below — when the change set touches analysis
+#      semantics paths it runs the scope and behavior suites and fails fast
+#      with their output (superseded-behavior assertions surface before the
+#      gate, not at it); when semantics are unchanged it exits 0 without
+#      running them. PRE_GATE_FORCE_SEMANTICS=1 forces that path.
 #   1. docs/issue-201-root-cause.md exists and is non-empty.
 #   2. src/clams/fixgate.py defines the gate: validate_evidence,
 #      normalize_issue_ref, missing_kinds, apply_gate, and both failure
@@ -31,6 +37,17 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 if ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: python3 is required but not available" >&2
+    exit 1
+fi
+
+# --- 0. pre-gate semantics check (runs AHEAD of the gate) --------------------
+# Superseded-behavior assertions must surface before the gate, not at it:
+# when the change set touches analysis-semantics paths, run the repo's scope
+# and behavior suites first and fail fast with their output. When semantics
+# are unchanged the script exits 0 without running them. Set
+# PRE_GATE_FORCE_SEMANTICS=1 to force the semantics-changed path.
+if ! sh "$ROOT/scripts/pre-gate-semantics.sh"; then
+    echo "FAIL: pre-gate semantics check failed (see its output above)" >&2
     exit 1
 fi
 

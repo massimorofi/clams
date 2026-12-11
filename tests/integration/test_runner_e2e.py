@@ -151,9 +151,13 @@ def test_second_task_seeds_from_integration_branch(tmp_path, remote):
         (ws / "notes.txt").write_text("notes\n")
         _commit(ws, "t2 work")
 
+    # the gate must verify t2's OWN deliverable, not only the dependency's
+    # file: a gate that already passes on the seed ref is pre-dispatch
+    # auto-completed without an attempt (#332), which would hide the seeding
+    # behaviour this test exists to pin
     b2 = contracts.Brief(objective="document the module",
                          acceptance="notes.txt exists",
-                         run=["test -f new.py && echo ok"],
+                         run=["test -f new.py && test -f notes.txt && echo ok"],
                          writable=["*.txt"], repo="o/r", base_ref="main")
     _dispatch(bus, s, brief=b2, task_id="t2", token="L2")
     res2 = _run_one(ExecutorRunner(s, bus, FakeClaudio(write_notes), wt),

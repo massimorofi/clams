@@ -22,7 +22,10 @@ exact commit the gate evaluated, and ``changed_files_vs_base`` is the
 changed-file set measured against the workflow's ``base_ref`` —
 ``changed_files`` is the *scope* baseline (the seed ref this attempt started
 from) and is deliberately narrower on checkpointed workflows, which starved
-the diff summary of change data while the branch had commits.
+the diff summary of change data while the branch had commits. ``diff_summary``
+is the per-task diff summary against the task's own baseline: the changed
+files classified added/modified/deleted — a non-empty commit records its
+paths there, an empty commit an empty list.
 
 Every rejection also carries a structured record (issue #312): the failed
 criterion identifier, the expected evidence, the observed evidence, and the
@@ -58,7 +61,7 @@ from ..contracts import is_vacuous_check
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
 from .provision import preflight_toolchains
 from .scope import check_scope
-from .worktree import WorktreeManager
+from .worktree import WorktreeManager, empty_diff_summary
 
 #: `/bin/sh: 1: npm: not found` / `bash: npm: command not found`.
 #: End-of-line anchored and last-match-wins: a script may echo informational
@@ -491,6 +494,10 @@ class EvidenceGate:
                 changed_vs_base = self.wt.changed_files(worktree, base_ref)
             except Exception:  # noqa: BLE001
                 changed_vs_base = []
+            try:
+                diff_summary = self.wt.diff_summary(worktree, baseline)
+            except Exception:  # noqa: BLE001
+                diff_summary = empty_diff_summary()
             return {"passed": False, "outcome": OUTCOME_FAILED,
                     "failure_class": FAILURE_ENVIRONMENT,
                     "reason": f"preflight: {pre['root_cause']}"[:1000],
@@ -500,7 +507,8 @@ class EvidenceGate:
                     "changed_files": changed,
                     "evaluated_commit": evaluated_commit,
                     "base_ref": base_ref,
-                    "changed_files_vs_base": changed_vs_base}
+                    "changed_files_vs_base": changed_vs_base,
+                    "diff_summary": diff_summary}
         if pre["provisioned"]:
             # a clean no-op preflight adds no evidence; a provisioning it
             # performed is audit-relevant, so only that case is recorded
@@ -658,6 +666,16 @@ class EvidenceGate:
             changed_vs_base = self.wt.changed_files(worktree, base_ref)
         except Exception:  # noqa: BLE001
             changed_vs_base = []
+        # The per-task diff summary: this task's own commits (vs the baseline
+        # the commits check used) recorded as changed paths classified
+        # added/modified/deleted. A non-empty commit records its files here
+        # even when the scope-baseline diff above is empty (checkpointed
+        # workflows); an empty commit yields an empty list — the emptiness is
+        # the evidence, not a gap.
+        try:
+            diff_summary = self.wt.diff_summary(worktree, baseline)
+        except Exception:  # noqa: BLE001
+            diff_summary = empty_diff_summary()
 
         # Verdict class: a failure whose every failing check was cut off
         # (truncated log / no exit code) is inconclusive — the gate never saw
@@ -690,7 +708,8 @@ class EvidenceGate:
             "changed_files": changed,
             "evaluated_commit": evaluated_commit,
             "base_ref": base_ref,
-            "changed_files_vs_base": changed_vs_base}
+            "changed_files_vs_base": changed_vs_base,
+            "diff_summary": diff_summary}
         # one taxonomy, one source of truth
         verdict["failure_class"] = classify_gate_failure(verdict)
         return verdict

@@ -24,8 +24,10 @@ from ..claudio_client import (ChatResponse, ClaudioClient, ClaudioError,
 from ..context.sessions import EXECUTOR_SCOPE
 from ..context.workspace import WorkflowLock
 from . import budget as budget_mod
+from . import carryover
 from . import evidence as evidence_mod
 from .evidence import EvidenceGate
+from .pre_dispatch import auto_complete_evidence, detect_already_done
 from .reuse import EvidenceReuseCache, gate_with_reuse
 from .worktree import WorktreeManager
 
@@ -126,6 +128,38 @@ def detect_needs_input(text: str) -> Optional[tuple[str, list[str]]]:
         return None
     opts = [o.strip() for o in (m.group("opts") or "").split("|") if o.strip()]
     return m.group("q").strip(), opts
+
+
+#: The executor stops with this marker when the session is waiting on a human
+#: approval (a gated tool call, a sign-off only a person may give). The work
+#: is neither done nor wrong, so running the evidence gate over the
+#: half-finished tree would fail the attempt for something the agent was
+#: never allowed to finish — burning a retry and, at the end of the ladder,
+#: marking the task failed. Like NEEDS_INPUT the marker parks the task in the
+#: resumable ``waiting_input`` state: the attempt count is untouched, the
+#: worktree is kept, and the human approval resumes the same session.
+AWAITING_APPROVAL_RE = re.compile(
+    r"^[ \t]*AWAITING[ _-]*APPROVAL\b[ \t]*:?[ \t]*(?P<reason>.*)$",
+    re.IGNORECASE | re.MULTILINE)
+
+#: Reason recorded when the marker carries none of its own.
+AWAITING_APPROVAL_DEFAULT_REASON = ("the executor stopped pending a human "
+                                    "approval")
+
+
+def detect_awaiting_approval(text: str) -> Optional[str]:
+    """Return the approval reason when the final output carries the
+    awaiting-approval marker, else ``None``.
+
+    The marker must start its own line (like ``NEEDS_INPUT:``) so prose that
+    merely mentions an approval — "the PR is awaiting approval" — never parks
+    a task that actually finished its work.
+    """
+    m = AWAITING_APPROVAL_RE.search(text or "")
+    if not m:
+        return None
+    reason = " ".join((m.group("reason") or "").split())
+    return reason or AWAITING_APPROVAL_DEFAULT_REASON
 
 
 class ExecutorRunner:
@@ -334,6 +368,7 @@ class ExecutorRunner:
             self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
             return
         if msg.type == "task.cancel":
+            self._capture_carryover(msg)
             self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
             return
         if msg.type == "workflow.integrate":
@@ -370,6 +405,26 @@ class ExecutorRunner:
             except Exception:  # noqa: BLE001 - leave unacked for redelivery
                 log.exception("task %s: degraded result emit failed",
                               msg.task_id)
+
+    # ------------------------------------------------------ cancellation carryover
+    def _capture_carryover(self, msg: contracts.TaskCancel) -> None:
+        """Snapshot a cancelled task's uncommitted work for its successor.
+
+        When a task is cancelled mid-run, its worktree (kept after the run
+        until the reaper ages it out) may hold a partial diff the successor
+        should start from. Capture it into the carryover store so the next
+        task of the same workflow seeds from it. Best-effort: a missing
+        worktree, a clean tree, or a git error all just mean nothing to carry
+        and never affect the ack.
+        """
+        if not getattr(msg, "repo", "") or not getattr(msg, "workflow_id", ""):
+            return  # legacy cancel message without carryover scope fields
+        try:
+            carryover.capture_cancelled_worktree(
+                self.wt, msg.repo, msg.task_id, msg.attempt, msg.workflow_id)
+        except Exception:  # noqa: BLE001 - carryover must never block the ack
+            log.exception("task %s: cancellation carryover capture failed",
+                          msg.task_id)
 
     # ------------------------------------------------------- workflow context
     @property
@@ -553,6 +608,28 @@ class ExecutorRunner:
             text = f"{text}\n\n{warning}"
         return text
 
+    def _pre_dispatch_detection(self, msg: contracts.TaskDispatch,
+                                brief: contracts.Brief,
+                                worktree: Any) -> Optional[dict[str, Any]]:
+        """Consult the pre-dispatch already-done detector for a first attempt.
+
+        Returns the verdict dict when the work is already true of the current
+        HEAD (gate commands already pass on the tree the attempt would start
+        from, or the declared deliverables are already implemented), else
+        None. A detector error is not-done: a check that cannot be made must
+        never block the dispatch that used to happen unconditionally.
+        """
+        try:
+            detection = detect_already_done(
+                worktree, brief.model_dump(), brief.base_ref,
+                cache=self.evidence_cache,
+                request_id=f"{msg.task_id}:{msg.attempt}")
+        except Exception:  # noqa: BLE001 - a failed check is not-done
+            log.exception("task %s: pre-dispatch detection failed; "
+                          "dispatching normally", msg.task_id)
+            return None
+        return detection if detection.get("already_done") else None
+
     def run_task(self, msg: contracts.TaskDispatch, d: Delivered) -> None:
         brief = msg.brief
         per_wf = self._per_workflow
@@ -583,6 +660,15 @@ class ExecutorRunner:
             worktree, branch = self.wt.add(brief.repo, msg.task_id,
                                            msg.attempt, base,
                                            name=wt_name, reuse=per_wf)
+            # The exact commit this attempt starts from: add() branches from
+            # the current HEAD of the seed ref, and the gate must measure
+            # against that same commit — a clone-local base ref that lags the
+            # branch tip would hide commits already on the branch from the
+            # gate's run checks and charge them to this task's diff.
+            try:
+                seed_sha = self.wt.head_commit(worktree)
+            except Exception:  # noqa: BLE001 - provenance, never fatal
+                seed_sha = ""
         except Exception as exc:  # noqa: BLE001
             self._release(lock)
             self._emit_result(msg, "failed", session_ref=session_ref, branch="",
@@ -592,6 +678,51 @@ class ExecutorRunner:
             return
 
         try:
+            # cancellation carryover: a fresh per-task tree of this workflow
+            # starts from the partial diffs its cancelled predecessors left
+            # (per_workflow mode shares one workspace, so the uncommitted
+            # changes are already in the tree and there is nothing to seed).
+            # Best-effort: a conflicting patch is parked, never fatal.
+            if not per_wf:
+                try:
+                    carried = carryover.seed_successor_from_carryover(
+                        self.wt, msg.workflow_id, worktree)
+                    if carried:
+                        log.info("task %s: seeded from cancelled-task "
+                                 "carryover: %s", msg.task_id,
+                                 ", ".join(carried))
+                except Exception:  # noqa: BLE001 - seeding never blocks dispatch
+                    log.exception("task %s: carryover seeding failed",
+                                  msg.task_id)
+            # pre-dispatch already-done gate (#332, #431): a task about to
+            # receive its FIRST attempt is checked against the current HEAD
+            # before any session is paid for. When the gate commands already
+            # pass, or the brief's declared deliverables are already
+            # implemented on this tree, the task is completed without
+            # dispatching an attempt at all — no session, no gate re-run.
+            # A not-done verdict (or a detector error) falls straight through:
+            # dispatch proceeds exactly as before.
+            if msg.attempt == 1:
+                detection = self._pre_dispatch_detection(msg, brief, worktree)
+                if detection is not None:
+                    evidence = auto_complete_evidence(detection)
+                    log.info("task %s: %s", msg.task_id, evidence["reason"])
+                    self._emit_result(msg, "success", session_ref=session_ref,
+                                      branch=branch,
+                                      commit_sha=str(
+                                          detection.get("head_commit") or ""),
+                                      evidence=evidence, changed_files=[],
+                                      log_tail="", error_code="",
+                                      session_gen=session_gen,
+                                      checkpoint_before=checkpoint_before,
+                                      checkpoint_after=checkpoint_before,
+                                      context_tokens=context_tokens,
+                                      usage={})
+                    self.bus.ack(self.s.stream_tasks, self.s.group_executors,
+                                 d.id)
+                    if not per_wf:
+                        self.wt.remove(brief.repo, msg.task_id, msg.attempt)
+                    return
             self._emit("task.started", msg, session_ref=session_ref,
                        extra={"executor_id": self.executor_id,
                               "session_gen": session_gen,
@@ -674,21 +805,59 @@ class ExecutorRunner:
                                   # it drops the now-dead ref instead of
                                   # resuming into a 409 (claudio#256)
                                   "workspace_removed": not per_wf})
-                self._push_question_telegram(msg, question, options)
+                # the Telegram question push lives at the insertion point
+                # (repo_questions.open_question, planner side): the runner
+                # must not push here or every question would arrive twice.
                 self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
                 if not per_wf:
                     self.wt.remove(brief.repo, msg.task_id, msg.attempt)
                 return
 
+            approval = detect_awaiting_approval(final)
+            if approval:
+                # An approval wait is a parked state, not a verdict: the gate
+                # would reject the half-finished tree, burn a retry and — at
+                # the end of the ladder — mark the task failed for work the
+                # agent was never allowed to finish. Park it resumable on the
+                # same machinery NEEDS_INPUT uses (task.question →
+                # waiting_input; the answer command requeues to ready without
+                # touching the attempt count) and keep the worktree, so the
+                # approval resumes on the tree the marker stopped on.
+                question = f"AWAITING_APPROVAL: {approval}"
+                self._emit("task.question", msg, session_ref=session_ref,
+                           extra={"question": question,
+                                  "options": ["approve", "reject"],
+                                  "idempotency_key":
+                                      f"approval:{msg.task_id}:{msg.attempt}",
+                                  # the worktree is deliberately kept: the
+                                  # session and its half-finished files are
+                                  # resumable, nothing was destroyed
+                                  "workspace_removed": False})
+                # as with NEEDS_INPUT above: the Telegram question push lives
+                # at the insertion point (repo_questions.open_question,
+                # planner side), so the approval question reaches Telegram
+                # through that single path — pushing here too would deliver
+                # every approval request twice.
+                self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
+                return
+
             gate = EvidenceGate(self.wt)
-            # scope is measured from the seed ref (`base`), not the workflow
-            # base: on retry work reuse the branch already carries the previous
+            # scope is measured from the seed ref — the exact commit this
+            # attempt was branched from (`seed_sha`), not the workflow base:
+            # on retry work reuse the branch already carries the previous
             # attempt's files, and charging them to this attempt is
-            # unsatisfiable.
+            # unsatisfiable. For a base task (no checkpoint, seeded from the
+            # workflow base ref) the commit gate's baseline is that same seed
+            # HEAD: the base ref name can resolve to a clone-local ref that
+            # lags the branch tip, and measuring from it would charge the task
+            # with upstream commits and files it never touched.
+            gate_base = brief.base_ref
+            if seed_sha and not checkpoint_before and base == brief.base_ref:
+                gate_base = seed_sha
             evidence = gate_with_reuse(
-                gate, worktree, brief.model_dump(), brief.base_ref,
+                gate, worktree, brief.model_dump(), gate_base,
                 self.evidence_cache,
-                scope_base=base,
+                scope_base=seed_sha or base,
                 checkpoint_sha=checkpoint_before or None,
                 decision_event=self._decision_event(msg, final),
                 # evidence belongs to a request, not just to a tree: two tasks
@@ -929,34 +1098,6 @@ class ExecutorRunner:
             fields["session_ref"] = session_ref
         m = cls(**fields)
         self.bus.publish(self.s.stream_events, contracts.dump_message(m))
-
-    def _push_question_telegram(self, msg: contracts.TaskDispatch,
-                                question: str, options: list[str]) -> None:
-        """Surface an opened question on the Telegram outbound stream.
-
-        Reuses the existing ``clams:telegram:outbound`` path the core consumer
-        already publishes replies to — no new transport, no new poll loop.
-        The question id is the ``q:<task_id>:<attempt>`` idempotency key, the
-        stable identifier the runner holds while the planner opens the row.
-        Best-effort: a notification failure must never change the task's
-        outcome (the question itself already reached the planner via
-        task.question), so every error is logged and swallowed.
-        """
-        try:
-            from ..telegram.config import get_telegram_settings
-            from ..telegram.questions import publish_question
-            ts = get_telegram_settings()
-            if not ts.enabled or not ts.question_chat_id:
-                return
-            publish_question(
-                self.bus, chat_id=ts.question_chat_id,
-                question_id=f"q:{msg.task_id}:{msg.attempt}",
-                task_ref=f"task {msg.task_id} (workflow {msg.workflow_id})",
-                question=question, options=options,
-                outbound_stream=ts.outbound_stream)
-        except Exception:  # noqa: BLE001 — notification only, never fatal
-            log.exception("telegram question push failed for %s a%s",
-                          msg.task_id, msg.attempt)
 
     @staticmethod
     def _shrink_evidence(evidence: dict, tail: int) -> dict:

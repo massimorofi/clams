@@ -11,8 +11,9 @@ Routes
     listing is the improvements *data source*: it aggregates the queued
     proposals *and* every Claudio learning from both agents (the Claudio
     Executor and the Claudio Planner), each learning exposing ``id``,
-    ``source`` (``executor`` | ``planner``), ``text`` and ``status``
-    (``pending`` | ``done``).
+    ``source`` (``executor`` | ``planner``), ``text``, ``status``
+    (``pending`` | ``blocked`` | ``done``) and ``block_reason`` — the
+    non-empty reason a ``blocked`` learning carries (``None`` otherwise).
 ``POST /api/improvements/decisions``
     ``{"ids": [...], "decision": "accept"|"refuse"}`` — accepting is atomic
     per suggestion: the GitHub issue is created *first* (routed by type: a

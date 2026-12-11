@@ -214,10 +214,6 @@ def commit_file(name: str) -> Callable[[Path], None]:
     return _act
 
 
-def nothing(ws: Path) -> None:
-    return None
-
-
 def _settings(tmp_path, mode="per_workflow"):
     # work_root and claudio_workspace_root are pinned to the same directory and
     # capacity to 1 so the per_workflow shared-storage validator can never fire
@@ -232,9 +228,13 @@ def _settings(tmp_path, mode="per_workflow"):
 
 
 def _brief(**over) -> contracts.Brief:
+    # the gate verifies the agent's own deliverable, not a constant: a gate
+    # that already passes on the seed ref is pre-dispatch auto-completed
+    # without an attempt (#332), which would hide the session behaviour
+    # these tests exist to pin
     b = dict(objective="do the thing", acceptance="a file exists",
-             run=["echo CHECK_OK"], writable=["*.py"], repo="o/r",
-             base_ref="main")
+             run=["test -f a.py && echo CHECK_OK"], writable=["*.py"],
+             repo="o/r", base_ref="main")
     b.update(over)
     return contracts.Brief(**b)
 
@@ -259,34 +259,40 @@ def _results(events):
 # ------------------------------------------------------------------------ tests
 def test_per_workflow_one_session_one_workspace_checkpoint_advances_twice(
         tmp_path, remote, usage_db):
-    """3 tasks: one session_id, one workspace, checkpoint advances exactly twice."""
+    """3 tasks: one session_id, one workspace, checkpoint advances exactly
+    twice — the third task's gate already passes on the shared workspace, so
+    it is pre-dispatch auto-completed without an attempt (#332)."""
     s = _settings(tmp_path)
     bus = InMemoryBus()
     bus.ensure_group(s.stream_tasks, s.group_executors)
     wt = WorktreeManager(s.work_root, remote_url_template=str(remote))
     ctx = FakeContext()
     fake = FakeClaudio([Step(action=commit_file("a.py")),
-                        Step(action=commit_file("b.py")),
-                        Step(action=nothing,
-                             final="nothing to change here\n"
-                                   "DECISION: verification only, no change "
-                                   "required")])
+                        Step(action=commit_file("b.py"))])
     runner = ExecutorRunner(s, bus, fake, wt, context=ctx, usage_sink=usage_db)
 
     ev1 = _run_one(runner, bus, s, task_id="t1")
-    ev2 = _run_one(runner, bus, s, task_id="t2")
-    ev3 = _run_one(runner, bus, s, task_id="t3")
+    b2 = _brief(run=["test -f b.py && echo CHECK_OK"])
+    ev2 = _run_one(runner, bus, s, task_id="t2", brief=b2)
+    # t3 is verification-only: its gate is already true of the workspace t2
+    # left behind, so the pre-dispatch detector completes it for free
+    ev3 = _run_one(runner, bus, s, task_id="t3", brief=b2)
     r1, r2, r3 = _results(ev1)[0], _results(ev2)[0], _results(ev3)[0]
 
     assert (r1.outcome, r2.outcome, r3.outcome) == ("success",) * 3
 
-    # --- exactly one session and one workspace across all three chat calls
+    # --- exactly one session and one workspace across the two chat calls;
+    # t3 dispatched no attempt at all
     session_ids = {c["session_id"] for c in fake.calls}
     workspaces = {c["workspace_dir"] for c in fake.calls}
-    assert len(fake.calls) == 3
+    assert len(fake.calls) == 2
     assert session_ids == {"sess-1"}
     assert len(workspaces) == 1
     assert Path(workspaces.pop()).name == "wf-w1"
+    assert not [e for e in ev3 if e.type == "task.started"]
+    assert r3.evidence["auto_complete"] == "pre_dispatch_auto_complete"
+    assert "pre-dispatch auto-completion" in r3.evidence["reason"]
+    assert r3.evidence["gate"]["source"] == "fresh"
 
     # --- checkpoint advances exactly twice (t3 changed nothing)
     assert len(ctx.checkpoint_calls) == 2
@@ -306,26 +312,26 @@ def test_per_workflow_one_session_one_workspace_checkpoint_advances_twice(
     commits2 = [c for c in r2.evidence["checks"] if c["check"] == "commits"][0]
     assert commits2["baseline"] == r1.checkpoint_after
     assert commits2["baseline_kind"] == "checkpoint_sha"
-    commits3 = [c for c in r3.evidence["checks"] if c["check"] == "commits"][0]
-    assert commits3["count"] == 0 and commits3["zero_diff"] is True
 
     # --- every event carries the context accounting
-    for ev in (r1, r2, r3):
+    for ev in (r1, r2):
         assert ev.session_ref == "sess-1"
         assert ev.session_gen == 1
         assert ev.usage.get("total_tokens") == 120
+    assert r3.session_ref == "sess-1"
+    assert r3.usage == {}
     started = [e for e in ev1 if e.type == "task.started"][0]
     assert started.session_ref == "sess-1"
     assert started.session_gen == 1
     assert started.checkpoint_before == ""
 
-    # --- one context_usage write per chat call
-    assert len(runner.usage_rows) == 3
+    # --- one context_usage write per chat call (t3 made none)
+    assert len(runner.usage_rows) == 2
     row = usage_db.execute(
         "SELECT * FROM context_usage WHERE workflow_id='w1'").fetchone()
-    assert row["events"] == 3
-    assert row["input_tokens"] == 300
-    assert row["output_tokens"] == 60
+    assert row["events"] == 2
+    assert row["input_tokens"] == 200
+    assert row["output_tokens"] == 40
     assert row["cold_start"] == 0
     assert row["session_ref"] == "sess-1"
 

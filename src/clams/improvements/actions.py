@@ -27,6 +27,15 @@ creation that fails (bad credentials, GitHub error, no configured client)
 raises before anything is written, so the learning stays ``pending`` and the
 operator can retry it; only a delivered artifact closes the improvement.
 
+Marking done is itself gated on a **verify-before-done rerun**
+(:func:`clams.db.repo_learnings.mark_done_verified`): the command that
+originally failed and produced the learning is saved on the row as its
+``invocation``, and every close-out reruns it first. The learning reaches
+``done`` only when that rerun now exits 0 (or when the learning saved no
+invocation to rerun); a rerun that still fails raises :class:`ActionError`
+(409), leaves the learning ``pending`` — the action stays open for retry —
+and records the failed verification outcome on the row.
+
 Every external call goes through :data:`client_factory`, resolved lazily and
 replaceable by tests, so importing this module never needs a network and never
 needs ``httpx`` installed. The API action endpoint is operator-initiated and
@@ -231,17 +240,45 @@ def create_issue(client: Any, repo: str, learning: dict,
             or (f"https://github.com/{repo}/issues/{number}" if number else "")}
 
 
+def _close_verified(conn, learning_id: int) -> dict:
+    """Mark one learning done, but only after its rerun proves the lesson.
+
+    Thin wrapper over :func:`clams.db.repo_learnings.mark_done_verified`:
+    the saved original failing invocation is rerun first and the outcome is
+    recorded on the row. Returns the ``{marked_done, status, verification}``
+    outcome; a failed rerun leaves the learning exactly as it was.
+    """
+    return repo_learnings.mark_done_verified(conn, int(learning_id))
+
+
+def _verification_blocked(learning_id: int, outcome: dict) -> ActionError:
+    """The 409 raised when the verify-before-done rerun still fails.
+
+    The learning stays ``pending`` — the action is left open for a retry
+    once the fix really works — and the failed verification outcome has
+    already been recorded on the row by the rerun.
+    """
+    verification = outcome.get("verification") or {}
+    detail = str(verification.get("detail")
+                 or "rerun of the original failing command did not succeed")
+    return ActionError(f"improvement {learning_id} was not marked done: "
+                       f"{detail}", status=409)
+
+
 def apply_action(conn, settings: Any, learning_id: int, action: Any,
                  project: Any) -> dict:
     """Perform one action for one improvement, then mark it done.
 
-    Returns ``{id, action, project, repo, status, result, event_id}``.
-    Raises :class:`ActionError`: 404 unknown improvement, 409 already done,
-    503 no configured client, 502 the creation call failed. In every failure
-    case the learning is left ``pending`` and nothing was closed.
+    Returns ``{id, action, project, repo, status, result, verification,
+    event_id}``. Raises :class:`ActionError`: 404 unknown improvement,
+    409 already done, 409 the verify-before-done rerun of the original
+    failing command still fails, 503 no configured client, 502 the creation
+    call failed. In every failure case the learning is left ``pending`` and
+    nothing was closed.
 
     ``dismiss`` needs no project and no GitHub client: it only marks the
-    learning done, so it short-circuits before any external call.
+    learning done, so it short-circuits before any external call. It is
+    still subject to the verify-before-done rerun like every other close-out.
     """
     action_type = normalize_action(action)
     project_key = (None if action_type == ACTION_DISMISS
@@ -256,19 +293,21 @@ def apply_action(conn, settings: Any, learning_id: int, action: Any,
                           status=409)
 
     if action_type == ACTION_DISMISS:
-        if not repo_learnings.set_status(conn, int(learning_id),
-                                         repo_learnings.STATUS_DONE):
-            raise ActionError(f"improvement {learning_id} could not be marked "
-                              "done", status=500)
+        outcome = _close_verified(conn, int(learning_id))
+        if not outcome["marked_done"]:
+            raise _verification_blocked(learning_id, outcome)
         event_id = repo_events.append_event(
             conn, "improvement", str(int(learning_id)), "info",
             f"improvement {learning_id} dismissed",
-            {"action": ACTION_DISMISS})
+            {"action": ACTION_DISMISS,
+             "verification": outcome["verification"]})
         log.info("improvement %s dismissed", learning_id)
         return {"id": int(learning_id), "action": ACTION_DISMISS,
                 "project": None, "repo": None,
                 "status": repo_learnings.STATUS_DONE,
-                "result": {"dismissed": True}, "event_id": event_id}
+                "result": {"dismissed": True},
+                "verification": outcome["verification"],
+                "event_id": event_id}
 
     client = build_client(settings)
     if client is None:
@@ -288,21 +327,22 @@ def apply_action(conn, settings: Any, learning_id: int, action: Any,
                           f"{PROJECT_LABELS[project_key]} failed: {exc}",
                           status=502) from exc
 
-    # the artifact exists: only now does the improvement leave the queue
-    if not repo_learnings.set_status(conn, int(learning_id),
-                                     repo_learnings.STATUS_DONE):
-        raise ActionError(f"improvement {learning_id} could not be marked done",
-                          status=500)
+    # the artifact exists: the improvement leaves the queue only when the
+    # rerun of the command that originally failed now succeeds as well
+    outcome = _close_verified(conn, int(learning_id))
+    if not outcome["marked_done"]:
+        raise _verification_blocked(learning_id, outcome)
 
     event_id = repo_events.append_event(
         conn, "improvement", str(int(learning_id)), "info",
         f"improvement {learning_id} {action_type} on "
         f"{PROJECT_LABELS[project_key]}: {result.get('url') or result.get('path')}",
         {"action": action_type, "project": project_key, "repo": repo_name,
-         "result": result})
+         "result": result, "verification": outcome["verification"]})
     log.info("improvement %s actioned: %s -> %s", learning_id, action_type,
              result.get("url") or result.get("path"))
     return {"id": int(learning_id), "action": action_type,
             "project": PROJECT_LABELS[project_key], "repo": repo_name,
             "status": repo_learnings.STATUS_DONE, "result": result,
+            "verification": outcome["verification"],
             "event_id": event_id}
