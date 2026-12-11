@@ -549,6 +549,61 @@ class WorktreeManager:
              cwd=clone)
         return merged
 
+    # ------------------------------------------- pre-landing conflict check
+    def _merge_tree_check(self, clone: Path, ours: str,
+                          theirs: str) -> tuple[list[str], str]:
+        """Dry-run the merge of `theirs` onto `ours` with ``git merge-tree``.
+
+        merge-tree merges entirely in the object store: no worktree is
+        created, no branch moves, nothing is pushed — which is what makes it
+        usable as a check *before* landing. Exit 0 means the merge would be
+        clean; exit 1 means it would conflict and the ``--name-only`` output
+        lists the conflicted paths followed by git's own ``CONFLICT (...)``
+        lines. Anything else — a missing ref, or a git too old for
+        ``--write-tree`` — returns "no conflicts" so callers fall back to
+        attempting the real merge: the check is an early warning, never a
+        new hard dependency.
+        """
+        if not (self._ref_sha(clone, ours) and self._ref_sha(clone, theirs)):
+            return [], ""
+        proc = subprocess.run(
+            ["git", "merge-tree", "--write-tree", "--name-only", ours, theirs],
+            cwd=str(clone), capture_output=True, text=True, env=trust_env())
+        if proc.returncode == 1:
+            files: list[str] = []
+            for line in proc.stdout.splitlines()[1:]:  # line 0: tree oid
+                if not line.strip():
+                    break  # the conflicted-path list ends at the first blank
+                files.append(line.strip())
+            # exit 1 with no parsable paths is inconclusive, not a conflict:
+            # let the real merge be the judge.
+            return (files, proc.stdout) if files else ([], "")
+        if proc.returncode != 0:
+            log.warning("merge-tree dry run in %s (%s vs %s) inconclusive "
+                        "(exit %d): %s", clone, ours, theirs,
+                        proc.returncode,
+                        (proc.stderr or proc.stdout).strip()[:200])
+        return [], ""
+
+    def pre_land_conflicts(self, repo: str, integration_ref: str,
+                           base_ref: str) -> list[str]:
+        """Paths on which landing `integration_ref` onto the current
+        `base_ref` tip would conflict, checked against the clone's refs as
+        they are now (callers that want the live tip fetch first —
+        ``merge_to_base`` does).
+
+        Empty means "would merge cleanly" *or* "could not tell"; callers
+        treat empty as proceed, exactly the pre-check behaviour.
+        """
+        clone = self.repo_dir(repo)
+        if not (clone / ".git").exists():
+            return []
+        start = base_ref
+        if self._ref_sha(clone, f"refs/remotes/origin/{base_ref}"):
+            start = f"origin/{base_ref}"
+        files, _raw = self._merge_tree_check(clone, start, integration_ref)
+        return files
+
     def merge_to_base(self, repo: str, integration_ref: str,
                       base_ref: str) -> str:
         """Merge `integration_ref` into `base_ref` and push it. Returns the sha
@@ -564,6 +619,12 @@ class WorktreeManager:
         branch, because a checked-out local branch is never fast-forwarded by
         ``fetch`` and would silently merge into a stale tip.
 
+        Before anything is checked out, a ``git merge-tree`` dry run against
+        the freshly fetched base tip detects a conflicted landing early: the
+        GitError it raises carries git's own CONFLICT lines, so the planner's
+        conflict path (``_conflict_files`` → question / agent resolution)
+        flags it without a real merge ever being attempted.
+
         Raises GitError on a conflict or a rejected push (a protected base
         branch, for instance). Nothing changes in that case: the merge is
         aborted and nothing is pushed.
@@ -574,6 +635,12 @@ class WorktreeManager:
         start = base_ref
         if self._ref_sha(clone, f"refs/remotes/origin/{base_ref}"):
             start = f"origin/{base_ref}"
+        files, raw = self._merge_tree_check(clone, start, integration_ref)
+        if files:
+            raise GitError(
+                f"git merge-tree pre-land check: merging {integration_ref} "
+                f"into {base_ref} would conflict; nothing was merged or "
+                f"pushed\n{raw.strip()[:500]}")
         path = self.work_root / _slug(repo) / "integrate-base"
         if path.exists():
             shutil.rmtree(path, ignore_errors=True)
