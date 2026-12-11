@@ -90,7 +90,7 @@ async function main() {
   }));
 
   const app = await import(pathToFileURL(path.join(BUILD_DIR, 'app.mjs')).href);
-  const { React, act, createRoot, QueryClient, QueryClientProvider, WorkflowsView } = app;
+  const { React, act, createRoot, QueryClient, QueryClientProvider, CommandProvider, WorkflowsView } = app;
 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const root = createRoot(document.getElementById('root'));
@@ -99,7 +99,11 @@ async function main() {
       React.createElement(
         QueryClientProvider,
         { client },
-        React.createElement(WorkflowsView, { onOpen: () => {} }),
+        React.createElement(
+          CommandProvider,
+          null,
+          React.createElement(WorkflowsView, { onOpen: () => {} }),
+        ),
       ),
     );
   });
