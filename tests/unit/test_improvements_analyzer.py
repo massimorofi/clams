@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from clams.db import repo_projects, repo_tasks, repo_workflows
+from clams.db.conn import immediate
 from clams.improvements import analyzer
 from clams.planner import review
 
@@ -218,6 +219,54 @@ def test_flag_off_means_no_analysis_and_no_request(store, monkeypatch):
     assert store.rows == []
 
 
+def _review_with_hooks(db, workflow, settings):
+    """Review + the post-commit terminal hooks, the way the planner loop's
+    callers run them: ``review_workflow`` returns the pending terminal
+    status and ``review_side_effects`` runs the hooks outside any
+    transaction."""
+    term = review.review_workflow(db, workflow, settings)
+    if term is not None:
+        review.review_side_effects(db, workflow, settings, term)
+
+
+def test_terminal_hooks_run_outside_any_write_transaction(db, store, workflow):
+    """The terminal hooks' LLM round-trip must never run inside a write
+    transaction.
+
+    Live finding (Dec 2026): the planner's self-heal sweep wrapped
+    ``review_workflow`` in ``BEGIN IMMEDIATE``, so the postmortem analysis
+    held the SQLite write lock for the whole round-trip — minutes of
+    "database is locked" for every other writer, including the improvements
+    queue passes and the planner's own heartbeat. ``review_workflow`` now
+    only reports the pending transition; ``review_side_effects`` runs the
+    hooks after the caller's transaction commits. This pins the contract at
+    the seam: the client sees no open transaction while it is called, and
+    nothing is requested while one is.
+    """
+    seen = {}
+
+    class WatchingClient(StubClient):
+        def chat(self, message, **kwargs):
+            seen["in_transaction"] = db.in_transaction
+            return super().chat(message, **kwargs)
+
+    client = WatchingClient(VALID_PROPOSALS)
+    monkey_client = pytest.MonkeyPatch()
+    monkey_client.setattr(analyzer, "client_factory", lambda s: client)
+    try:
+        with immediate(db):
+            term = review.review_workflow(db, workflow, StubSettings())
+            assert term == "done"
+            assert client.calls == [], "no LLM call inside the transaction"
+        assert db.in_transaction is False
+        review.review_side_effects(db, workflow, StubSettings(), term)
+    finally:
+        monkey_client.undo()
+
+    assert seen.get("in_transaction") is False
+    assert len(store.rows) == 2, "the hooks still ran, just post-commit"
+
+
 def test_terminal_workflow_creates_proposals_once_and_second_pass_creates_none(
         db, store, workflow):
     """Driving a workflow to a terminal state runs the analysis exactly once."""
@@ -227,15 +276,15 @@ def test_terminal_workflow_creates_proposals_once_and_second_pass_creates_none(
     monkey_client.setattr(analyzer, "client_factory", lambda s: client)
     try:
         assert repo_workflows.get_workflow(db, workflow)["status"] == "running"
-        review.review_workflow(db, workflow, settings)
+        _review_with_hooks(db, workflow, settings)
 
         assert repo_workflows.get_workflow(db, workflow)["status"] == "done"
         assert len(store.rows) == 2
         assert len(client.calls) == 1
 
         # a second terminal pass (the review path runs repeatedly in a cycle)
-        review.review_workflow(db, workflow, settings)
-        review.review_workflow(db, workflow, settings)
+        _review_with_hooks(db, workflow, settings)
+        _review_with_hooks(db, workflow, settings)
 
         assert len(store.rows) == 2, "a second terminal pass creates no proposals"
         assert len(client.calls) == 1, "analysis is not re-requested"
@@ -248,7 +297,7 @@ def test_terminal_workflow_with_flag_off_creates_nothing(db, store, workflow):
     monkey_client = pytest.MonkeyPatch()
     monkey_client.setattr(analyzer, "client_factory", lambda s: client)
     try:
-        review.review_workflow(db, workflow, StubSettings(improvements_analysis_enabled=False))
+        _review_with_hooks(db, workflow, StubSettings(improvements_analysis_enabled=False))
         assert repo_workflows.get_workflow(db, workflow)["status"] == "done"
         assert store.rows == []
         assert client.calls == []
@@ -265,7 +314,7 @@ def test_analysis_never_breaks_the_terminal_path(db, store, workflow):
     monkey_client = pytest.MonkeyPatch()
     monkey_client.setattr(analyzer, "client_factory", lambda s: Exploding())
     try:
-        review.review_workflow(db, workflow, StubSettings())
+        _review_with_hooks(db, workflow, StubSettings())
     finally:
         monkey_client.undo()
 

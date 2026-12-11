@@ -100,7 +100,9 @@ def _strand_one_task(db):
     for st in ("ready", "dispatched", "running", "success"):
         repo_tasks.transition(db, t1, st)
     repo_tasks.transition(db, t2, "blocked")
-    review_mod.review_workflow(db, wf, s)
+    term = review_mod.review_workflow(db, wf, s)
+    if term is not None:
+        review_mod.review_side_effects(db, wf, s, term)
     return wf, t2
 
 
