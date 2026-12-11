@@ -154,7 +154,7 @@ def test_is_vacuous_check_scoped_grep_is_honest():
     """#325: a grep reading explicit plain files fails when the file or its
     content is missing — honest verification, not a tree-wide search."""
     assert not c.is_vacuous_check(
-        "grep -qiE '^#+[[:space:]].*telegram' README.md")
+        "grep -qiE '^#+[[:space:]].*setup' README.md")
     assert not c.is_vacuous_check("grep -qF 'exact sentence' docs/guide.md")
     assert not c.is_vacuous_check(
         "test -f README.md && grep -q 'setup' README.md")
@@ -190,7 +190,7 @@ def test_plan_accepts_scoped_grep_verification():
     """#325: the check that blocked workflow 9149ce0d (issue #319) is a
     file-scoped content check and must validate."""
     p = _plan(1)
-    p.tasks[0].run = ["grep -qiE '^#+[[:space:]].*telegram' README.md"]
+    p.tasks[0].run = ["grep -qiE '^#+[[:space:]].*setup' README.md"]
     c.validate_plan(p)  # must not raise
 
 
