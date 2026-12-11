@@ -1,5 +1,6 @@
-"""`clams` command line: planner | executor | api | migrate | healthcheck |
-status | monitor | command | postmortem | skills | workflow."""
+"""`clams` command line: planner | executor | api | claudio-telegram |
+migrate | healthcheck | status | monitor | command | postmortem | skills |
+workflow."""
 from __future__ import annotations
 
 import argparse
@@ -46,6 +47,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("planner", help="run the planner loop (single DB writer)")
     sub.add_parser("executor", help="run an executor-runner")
     sub.add_parser("api", help="serve the HTTP API + SPA")
+    ct = sub.add_parser(
+        "claudio-telegram",
+        help="run the Claudio Telegram channel connector (operator chat "
+             "served by the claudio-gateway service)")
+    ct.add_argument("--once", action="store_true",
+                    help="run one health/question cycle and exit")
     sub.add_parser("migrate", help="apply pending DB migrations")
 
     hc = sub.add_parser("healthcheck", help="container healthcheck")
@@ -252,6 +259,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _executor(settings)
     if args.cmd == "api":
         return _api(settings)
+    if args.cmd == "claudio-telegram":
+        # lazy import: registering the channel is what importing its module
+        # does, and only this subcommand needs the connector loaded.
+        from ..channels.claudio_telegram import CHANNEL as _ct_channel
+        return _ct_channel.main(argv=["--once"] if args.once else [])
     return 1
 
 

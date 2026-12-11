@@ -28,6 +28,7 @@ documents): [docs/index.md](docs/index.md).
 | [GitHub setup](docs/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules, pushed task branches and merged task branch deletion |
 | [Workflow recovery runbook](docs/workflow-recovery.md) | Recovering a blocked/failed workflow with one `recover` command: orphan + stale-success sweeps, replan from the last successful step, idempotency & audit trail |
 | [Workflow memory](docs/workflow-memory.md) | Two-tier workflow context, `per_task`/`per_workflow` sessions and workspaces, budget accounting and project memory |
+| [Claudio Telegram channel](docs/claudio-telegram.md) | Operator chat via the claudio-gateway service: `CLAMS_CLAUDIO_TELEGRAM_*` configuration, monitoring, and the executor question/answer flow |
 
 ## Architecture at a glance
 

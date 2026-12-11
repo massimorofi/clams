@@ -1,0 +1,547 @@
+"""The Claudio Telegram channel — Clams' side of the operator chat.
+
+Per ``telegram-claudio-spec.md`` the Telegram transport, polling,
+authorization, session routing and delivery all live in the separate
+``claudio-gateway`` service; Clams never talks to Telegram itself. This
+module is the thin Clams-side connector that:
+
+* exposes the configuration the spec requires — credentials for reaching
+  the claudio-gateway service and the least-privilege read-only Clams API
+  credential the Claudio Planner grounds operational answers in
+  (*credentials*); the chat/sender allowlists and the question target chat
+  (*targets*); the poll/health cadence and the degradation bound
+  (*monitoring*); and the question-push / answer behavior
+  (*question-answering*);
+* monitors the connection to the service (:meth:`
+  ClaudioTelegramChannel.health`, :meth:`ClaudioTelegramChannel.run_once`);
+* pushes open executor questions to the service so an operator can answer
+  them from the Telegram chat (:meth:`
+  ClaudioTelegramChannel.push_open_questions`);
+* queues operator answers through the sanctioned command-intake path —
+  ``INSERT INTO commands`` via :mod:`clams.db.repo_commands`, applied by
+  the planner — never a direct domain-table write. This preserves Clams'
+  invariant that the planner is the sole domain-state writer.
+
+Every field maps to an env var ``CLAMS_CLAUDIO_TELEGRAM_<FIELD_UPPER>``.
+Like the deleted bespoke channel's settings this is a deliberately
+*separate* settings surface from ``clams.config.Settings``: the connector
+may run in its own process, and keeping its keys out of the core
+``Settings`` preserves the ``.env.example`` parity contract
+(tests/unit/test_env_parity.py), which this module may not touch.
+
+Secrets (``adapter_token``, ``clams_api_token``) must never be echoed to
+logs or serialization — use :meth:`ClaudioTelegramSettings.redacted` for
+anything printable. Boot-guard errors name the missing variable only,
+never its value.
+
+Importing this module registers :data:`CHANNEL` in the channel registry
+(:mod:`clams.channels`); the CLI subcommand ``clams claudio-telegram`` is
+the startup wiring that runs it.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import signal
+import time
+from datetime import datetime, timezone
+from functools import lru_cache
+from typing import Any, Callable, Optional
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from . import register_channel
+
+log = logging.getLogger("clams.channels.claudio_telegram")
+
+#: Stable registry name of this channel (also the CLI subcommand name).
+CHANNEL_NAME = "claudio-telegram"
+
+#: Telegram hard limit for a single message, in characters.
+TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+
+#: settings whose values must never appear in logs / dumps
+SECRET_FIELDS = ("adapter_token", "clams_api_token")
+
+#: supervisor exit codes (mirrors the deleted bespoke channel's contract)
+EXIT_OK = 0
+EXIT_CONFIG = 2
+
+
+def _parse_id_list(raw: str) -> set[int]:
+    """Parse a comma-separated list of numeric ids; blanks are ignored."""
+    out: set[int] = set()
+    for item in raw.split(","):
+        item = item.strip()
+        if item:
+            out.add(int(item))
+    return out
+
+
+class ClaudioTelegramConfigError(Exception):
+    pass
+
+
+class ClaudioTelegramSettings(BaseSettings):
+    """Configuration for the Claudio Telegram channel.
+
+    Read from the environment with prefix ``CLAMS_CLAUDIO_TELEGRAM_``.
+    Defaults are safe: the channel is disabled, deny-by-default on access,
+    and every secret is empty (never checked in).
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="CLAMS_CLAUDIO_TELEGRAM_", env_file=".env",
+        env_file_encoding="utf-8", extra="ignore",
+    )
+
+    # --- master switch -----------------------------------------------------
+    enabled: bool = False
+
+    # --- credentials ---------------------------------------------------------
+    #: base URL of the claudio-gateway service (the Claudio Telegram adapter)
+    adapter_url: str = ""
+    #: bearer token Clams uses to reach that service. Never log it.
+    adapter_token: str = ""
+    #: Clams API base the Claudio Planner grounds operational answers in
+    clams_api_url: str = ""
+    #: least-privilege *read-only* Clams API credential handed to the
+    #: planner skill. The spec requires this boundary be real, not just a
+    #: prompt instruction — this token must not be able to call mutations.
+    clams_api_token: str = ""
+
+    # --- targets ---------------------------------------------------------------
+    #: comma-separated numeric chat ids allowed to talk to Clams. Empty
+    #: means the ``deny_unlisted`` policy decides.
+    allowed_chat_ids: str = ""
+    #: per-sender allowlist; even inside an allowlisted group a sender must
+    #: be individually listed (spec: deny by default).
+    allowed_user_ids: str = ""
+    #: secure default: with an empty allowlist nothing is admitted.
+    deny_unlisted: bool = True
+    #: chat that receives executor-question pushes. ``0`` = not configured.
+    question_chat_id: int = 0
+
+    # --- monitoring ------------------------------------------------------------
+    monitor_enabled: bool = True
+    #: seconds between poll+deliver cycles of the connector loop
+    poll_interval_s: int = 5
+    #: seconds between health probes of the claudio-gateway service
+    health_interval_s: int = 30
+    #: consecutive transport failures after which the connector degrades
+    max_consecutive_errors: int = 5
+
+    # --- question-answering ------------------------------------------------------
+    #: push open executor questions to the operator chat
+    question_push_enabled: bool = True
+    #: accept an operator answer only while the question is still open and
+    #: younger than this (seconds); stale answers create no command
+    answer_expiry_s: int = 86400
+    #: mutations require an explicit operator confirmation in-chat first
+    confirm_required: bool = True
+    #: answers longer than this are rejected rather than truncated
+    max_answer_length: int = TELEGRAM_MAX_MESSAGE_LENGTH
+
+    @field_validator("poll_interval_s", "health_interval_s", mode="before")
+    @classmethod
+    def _check_intervals(cls, v: object) -> int:
+        v = int(v)  # type: ignore[arg-type]
+        if v < 1:
+            raise ValueError(f"interval must be >= 1, got {v}")
+        return v
+
+    @field_validator("max_consecutive_errors", mode="before")
+    @classmethod
+    def _check_consec(cls, v: object) -> int:
+        v = int(v)  # type: ignore[arg-type]
+        if v < 1:
+            raise ValueError(f"max_consecutive_errors must be >= 1, got {v}")
+        return v
+
+    @field_validator("question_chat_id", mode="before")
+    @classmethod
+    def _check_question_chat(cls, v: object) -> int:
+        v = int(v)  # type: ignore[arg-type]
+        if v < 0:
+            raise ValueError(f"question_chat_id must be >= 0, got {v}")
+        return v
+
+    @field_validator("answer_expiry_s", mode="before")
+    @classmethod
+    def _check_expiry(cls, v: object) -> int:
+        v = int(v)  # type: ignore[arg-type]
+        if v < 1:
+            raise ValueError(f"answer_expiry_s must be >= 1, got {v}")
+        return v
+
+    @field_validator("max_answer_length", mode="before")
+    @classmethod
+    def _check_answer_len(cls, v: object) -> int:
+        v = int(v)  # type: ignore[arg-type]
+        if not (1 <= v <= TELEGRAM_MAX_MESSAGE_LENGTH):
+            raise ValueError(
+                "max_answer_length must be between 1 and "
+                f"{TELEGRAM_MAX_MESSAGE_LENGTH}, got {v}")
+        return v
+
+    # ------------------------------------------------------------------ helpers
+    def allowed_chats(self) -> set[int]:
+        """Parsed chat allowlist from ``allowed_chat_ids``."""
+        return _parse_id_list(self.allowed_chat_ids)
+
+    def allowed_users(self) -> set[int]:
+        """Parsed sender allowlist from ``allowed_user_ids``."""
+        return _parse_id_list(self.allowed_user_ids)
+
+    def is_allowed(self, chat_id: int, user_id: Optional[int] = None) -> bool:
+        """Admission policy for one inbound (chat, sender) pair.
+
+        Deny by default: the chat must be allowlisted (or the allowlist be
+        empty with ``deny_unlisted`` off) *and*, when a sender is given and
+        a sender allowlist is configured, the sender must be listed too —
+        even inside an allowlisted group.
+        """
+        chats = self.allowed_chats()
+        if chats:
+            if chat_id not in chats:
+                return False
+        elif self.deny_unlisted:
+            return False
+        if user_id is not None:
+            users = self.allowed_users()
+            if users and user_id not in users:
+                return False
+        return True
+
+    def redacted(self) -> dict[str, Any]:
+        """Printable view: secrets replaced by a fixed marker, never echoed."""
+        data = self.model_dump()
+        for name in SECRET_FIELDS:
+            if data.get(name):
+                data[name] = "***"
+        return data
+
+    # ------------------------------------------------------------------ guards
+    def boot_guard(self) -> None:
+        """Fail fast when the channel is enabled but unusable.
+
+        Error messages name the missing/invalid variable only — never a
+        secret value.
+        """
+        if not self.enabled:
+            return
+        url = self.adapter_url.strip()
+        if not url:
+            raise ClaudioTelegramConfigError(
+                "CLAMS_CLAUDIO_TELEGRAM_ADAPTER_URL is required when the "
+                "channel is enabled (base URL of the claudio-gateway "
+                "service).")
+        if not url.startswith(("http://", "https://")):
+            raise ClaudioTelegramConfigError(
+                "CLAMS_CLAUDIO_TELEGRAM_ADAPTER_URL must start with http:// "
+                f"or https://, got {url!r}.")
+        if not self.adapter_token.strip():
+            raise ClaudioTelegramConfigError(
+                "CLAMS_CLAUDIO_TELEGRAM_ADAPTER_TOKEN is required when the "
+                "channel is enabled (bearer token for the claudio-gateway "
+                "service).")
+        if self.question_push_enabled and self.question_chat_id <= 0:
+            raise ClaudioTelegramConfigError(
+                "CLAMS_CLAUDIO_TELEGRAM_QUESTION_CHAT_ID must be a positive "
+                "chat id when question push is enabled.")
+        try:
+            self.allowed_chats()
+        except ValueError:
+            raise ClaudioTelegramConfigError(
+                "CLAMS_CLAUDIO_TELEGRAM_ALLOWED_CHAT_IDS must be a "
+                "comma-separated list of numeric chat ids.") from None
+        try:
+            self.allowed_users()
+        except ValueError:
+            raise ClaudioTelegramConfigError(
+                "CLAMS_CLAUDIO_TELEGRAM_ALLOWED_USER_IDS must be a "
+                "comma-separated list of numeric user ids.") from None
+
+
+@lru_cache(maxsize=1)
+def get_claudio_telegram_settings() -> ClaudioTelegramSettings:
+    return ClaudioTelegramSettings()
+
+
+def reset_claudio_telegram_settings_cache() -> None:
+    get_claudio_telegram_settings.cache_clear()
+
+
+def is_secret_field(name: str) -> bool:
+    """True for settings whose value must never be logged."""
+    return name in SECRET_FIELDS
+
+
+class ClaudioTelegramChannel:
+    """Clams' connector to the Claudio Telegram channel.
+
+    All runtime seams (the HTTP client, the clock, the sleeper) are
+    injectable so the connector is testable offline; nothing here opens a
+    network connection at import or construction time.
+    """
+
+    name = CHANNEL_NAME
+
+    def __init__(self,
+                 settings: Optional[ClaudioTelegramSettings] = None,
+                 *,
+                 client: Any = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        self._settings = settings
+        self._client = client
+        self._clock = clock
+        self.consecutive_errors = 0
+
+    @property
+    def settings(self) -> ClaudioTelegramSettings:
+        return self._settings if self._settings is not None \
+            else get_claudio_telegram_settings()
+
+    @classmethod
+    def from_settings(cls,
+                      settings: Optional[ClaudioTelegramSettings] = None,
+                      **kw: Any) -> "ClaudioTelegramChannel":
+        return cls(settings or get_claudio_telegram_settings(), **kw)
+
+    # ------------------------------------------------------------------ surface
+    def describe(self) -> dict[str, Any]:
+        """Redacted, printable description of the channel and its config."""
+        s = self.settings
+        return {
+            "name": self.name,
+            "enabled": s.enabled,
+            "credentials": {
+                "adapter_url": s.adapter_url,
+                "adapter_token": "***" if s.adapter_token else "",
+                "clams_api_url": s.clams_api_url,
+                "clams_api_token": "***" if s.clams_api_token else "",
+            },
+            "targets": {
+                "allowed_chat_ids": sorted(s.allowed_chats()),
+                "allowed_user_ids": sorted(s.allowed_users()),
+                "deny_unlisted": s.deny_unlisted,
+                "question_chat_id": s.question_chat_id,
+            },
+            "monitoring": {
+                "monitor_enabled": s.monitor_enabled,
+                "poll_interval_s": s.poll_interval_s,
+                "health_interval_s": s.health_interval_s,
+                "max_consecutive_errors": s.max_consecutive_errors,
+            },
+            "question_answering": {
+                "question_push_enabled": s.question_push_enabled,
+                "answer_expiry_s": s.answer_expiry_s,
+                "confirm_required": s.confirm_required,
+                "max_answer_length": s.max_answer_length,
+            },
+        }
+
+    # ------------------------------------------------------------------ http
+    def _http(self):
+        """Lazily build the HTTP client toward the claudio-gateway service."""
+        if self._client is None:
+            import httpx
+            s = self.settings
+            self._client = httpx.Client(
+                base_url=s.adapter_url.rstrip("/"),
+                headers={"Authorization": f"Bearer {s.adapter_token}"},
+                timeout=10.0)
+        return self._client
+
+    def health(self) -> dict[str, Any]:
+        """Probe the claudio-gateway service; degrade after too many faults."""
+        try:
+            resp = self._http().get("/healthz")
+            ok = resp.status_code == 200
+        except Exception as exc:  # transport fault, not a config error
+            self.consecutive_errors += 1
+            return {"ok": False, "error": type(exc).__name__,
+                    "degraded": self.consecutive_errors
+                    >= self.settings.max_consecutive_errors}
+        if ok:
+            self.consecutive_errors = 0
+        else:
+            self.consecutive_errors += 1
+        return {"ok": ok, "status_code": getattr(resp, "status_code", 0),
+                "degraded": self.consecutive_errors
+                >= self.settings.max_consecutive_errors}
+
+    # ---------------------------------------------------------- question flows
+    def push_open_questions(self, conn) -> list[dict[str, Any]]:
+        """Push each open executor question to the operator chat.
+
+        Read-only against Clams state; the outbound POST is at-least-once
+        (an ambiguous send may duplicate — never described as exactly-once).
+        Returns one receipt per pushed question.
+        """
+        from ..db import repo_questions
+        s = self.settings
+        if not (s.question_push_enabled and s.question_chat_id > 0):
+            return []
+        receipts: list[dict[str, Any]] = []
+        for row in repo_questions.list_open(conn):
+            try:
+                options = json.loads(row["options"]) if row["options"] else []
+            except (ValueError, TypeError):
+                options = []
+            payload = {
+                "chat_id": s.question_chat_id,
+                "question_id": row["question_id"],
+                "task_id": row["task_id"],
+                "question": row["question"],
+                "options": options,
+            }
+            resp = self._http().post("/notify/question", json=payload)
+            resp.raise_for_status()
+            receipts.append({"question_id": row["question_id"],
+                             "delivered": True})
+        return receipts
+
+    def queue_answer(self, conn, question_id: int, answer_text: str, *,
+                     issued_by: str = CHANNEL_NAME,
+                     idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Queue an operator answer through the sanctioned command path.
+
+        The question must still be open and within ``answer_expiry_s``;
+        stale/invalid answers create no command. A retried confirmation
+        carrying the same ``idempotency_key`` never creates a duplicate
+        command. The planner — the sole domain-state writer — applies it.
+        """
+        from ..db import repo_commands
+        s = self.settings
+        answer_text = (answer_text or "").strip()
+        if not answer_text:
+            return {"status": "rejected",
+                    "reason": "answer text must not be empty"}
+        if len(answer_text) > s.max_answer_length:
+            return {"status": "rejected",
+                    "reason": f"answer exceeds {s.max_answer_length} chars"}
+        q = conn.execute(
+            "SELECT * FROM questions WHERE question_id=?",
+            (question_id,)).fetchone()
+        if q is None:
+            return {"status": "rejected",
+                    "reason": f"unknown question {question_id}"}
+        if q["status"] != "open":
+            # Race-safe: the question may have been answered/expired/cancelled
+            # elsewhere (e.g. the UI) between listing and answering.
+            return {"status": "rejected",
+                    "reason": f"question {question_id} already {q['status']}"}
+        if not self._within_answer_window(q):
+            return {"status": "rejected",
+                    "reason": f"question {question_id} is too old to answer"}
+        try:
+            options = json.loads(q["options"]) if q["options"] else []
+        except (ValueError, TypeError):
+            options = []
+        answer = answer_text
+        if answer_text.isdigit() and options:
+            n = int(answer_text)
+            if 1 <= n <= len(options):
+                answer = options[n - 1]
+            else:
+                return {"status": "rejected",
+                        "reason": f"question {question_id} has "
+                                  f"{len(options)} option(s); choose "
+                                  f"1-{len(options)} or answer in free text"}
+        if idempotency_key:
+            dup = conn.execute(
+                "SELECT command_id FROM commands WHERE kind='answer' "
+                "AND status='new' "
+                "AND json_extract(payload, '$.idempotency_key') = ?",
+                (idempotency_key,)).fetchone()
+            if dup is not None:
+                return {"status": "duplicate",
+                        "command_id": dup["command_id"]}
+        payload: dict[str, Any] = {"question_id": question_id,
+                                   "answer": answer}
+        if idempotency_key:
+            payload["idempotency_key"] = idempotency_key
+        cid = repo_commands.insert_command(
+            conn, "answer", payload, issued_by, target=str(question_id))
+        conn.commit()
+        return {"status": "queued", "command_id": cid}
+
+    def _within_answer_window(self, q) -> bool:
+        asked_at = q["asked_at"] if "asked_at" in q.keys() else None
+        if not asked_at:
+            return True
+        try:
+            dt = datetime.strptime(str(asked_at), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return True
+        age = self._clock() - dt.replace(tzinfo=timezone.utc).timestamp()
+        return age <= self.settings.answer_expiry_s
+
+    # ------------------------------------------------------------------ loop
+    def run_once(self, conn=None) -> dict[str, Any]:
+        """One monitoring cycle: health probe + question push."""
+        report: dict[str, Any] = {"channel": self.name,
+                                  "health": self.health()}
+        if conn is not None:
+            report["questions_pushed"] = self.push_open_questions(conn)
+        return report
+
+    def main(self, argv: Optional[list[str]] = None, *,
+             sleep: Callable[[float], None] = time.sleep) -> int:
+        """Supervisor entry for ``clams claudio-telegram``.
+
+        * disabled -> exit 0, nothing touched;
+        * config error (boot guard) -> exit 2, operator must fix the env;
+        * otherwise loop health probes + question pushes until SIGTERM.
+        """
+        import argparse
+        parser = argparse.ArgumentParser(prog="clams claudio-telegram")
+        parser.add_argument("--once", action="store_true",
+                            help="run one cycle and exit (healthcheck)")
+        args = parser.parse_args(argv or [])
+
+        s = self.settings
+        try:
+            s.boot_guard()
+        except ClaudioTelegramConfigError as exc:
+            log.error("claudio-telegram config error: %s", exc)
+            return EXIT_CONFIG
+        if not s.enabled:
+            log.info("claudio-telegram channel disabled; nothing to do")
+            return EXIT_OK
+
+        stop = {"now": False}
+
+        def _handle(signum, frame):  # pragma: no cover - signal path
+            stop["now"] = True
+
+        signal.signal(signal.SIGTERM, _handle)
+        signal.signal(signal.SIGINT, _handle)
+
+        conn = self._connect_db()
+        try:
+            while not stop["now"]:
+                report = self.run_once(conn)
+                log.info("claudio-telegram cycle: %s", report["health"])
+                if args.once:
+                    break
+                sleep(s.poll_interval_s)
+        finally:
+            conn.close()
+        return EXIT_OK
+
+    @staticmethod
+    def _connect_db():
+        """Open Clams' SQLite (read for questions, command-intake writes)."""
+        from ..config import Settings
+        from ..db import connect
+        return connect(Settings().db_path)
+
+
+#: The default connector instance, registered at import time so the channel
+#: is discoverable through :mod:`clams.channels` as soon as this module is
+#: imported (which is what the CLI startup wiring does).
+CHANNEL = register_channel(ClaudioTelegramChannel())

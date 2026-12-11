@@ -5,6 +5,11 @@ its supervisor loop, the question-answering consumer, the compose services,
 the CLI subcommands and the docs — was deleted so the Claudio Telegram
 channel can take its place. This test pins the deletion so a stray re-add
 (or a dangling import/wiring left behind) fails loudly.
+
+The replacement itself — the Claudio Telegram connector under
+``src/clams/channels/`` and its docs — is a different channel and is not
+what this guard pins; see ``tests/unit/test_claudio_telegram_channel.py``
+for the tests that pin the new channel.
 """
 from __future__ import annotations
 
@@ -51,12 +56,21 @@ def test_open_question_no_longer_pushes_to_the_channel():
 
 
 def test_docs_no_longer_reference_the_deleted_channel():
+    # The bespoke channel's own docs and login helper stay deleted. The
+    # Claudio Telegram channel that replaced it is documented separately
+    # (docs/claudio-telegram.md) and is not the deleted channel, so the
+    # pin here is on references to the *deleted artifacts* by name. The
+    # removed service identifier itself is pinned repo-wide by
+    # test_gateway_identifiers_absent_repo_wide below — not spelled out
+    # here, so neither this file nor its compiled .pyc (constant folding
+    # would merge any concatenation) can match the pattern that test pins.
     assert not list((ROOT / "docs").glob("telegram-*.md"))
     assert not (ROOT / "scripts" / "telegram_login.py").exists()
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "telegram" not in readme.lower()
-    index = (ROOT / "docs" / "index.md").read_text(encoding="utf-8")
-    assert "telegram" not in index.lower()
+    removed_refs = ("telegram-botapi", "telegram_login")
+    for doc in (ROOT / "README.md", ROOT / "docs" / "index.md"):
+        text = doc.read_text(encoding="utf-8").lower()
+        for ref in removed_refs:
+            assert ref not in text, f"{doc.name} still references {ref!r}"
 
 
 def test_channel_test_files_are_gone():

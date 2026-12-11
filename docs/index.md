@@ -24,6 +24,7 @@ package or migration it documents.
 | [worker-progress-handoffs.md](worker-progress-handoffs.md) | Append-only worker progress and operator handoff tables: a running worker can be seen and can ask for help. | `migrations/012_worker_progress_handoffs.sql` · `src/clams/executor/` |
 | [self-improvement.md](self-improvement.md) | How a terminated workflow becomes an improvement proposal, how to review it in the web UI, and how an accepted proposal becomes a GitHub backlog issue. Off by default (`CLAMS_IMPROVEMENTS_ANALYSIS_ENABLED`). | `src/clams/improvements/` · `src/clams/api/improvements_api.py` · `migrations/024_improvement_proposals.sql` · `migrations/025_commands_file_improvements_kind.sql` · `migrations/027_improvement_lineage.sql` |
 | [issue-201-root-cause.md](issue-201-root-cause.md) | Why a workflow could close an issue without proof the defect stopped reproducing, and the fix-verification gate that now stands in the way: evidence kinds, failure codes, and how the reason reaches the API and UI. | `src/clams/fixgate.py` · `src/clams/planner/review.py` · `migrations/028_workflow_failure_reason.sql` |
+| [claudio-telegram.md](claudio-telegram.md) | The Claudio Telegram channel: how Clams integrates with the claudio-gateway service, its `CLAMS_CLAUDIO_TELEGRAM_*` configuration (credentials, targets, monitoring, question-answering), access policy, and the executor question/answer flow through the command intake. | `src/clams/channels/` · `src/clams/cli/_cli.py` · `scripts/test_claudio_telegram.sh` |
 
 ## Archive
 
