@@ -558,7 +558,9 @@ def test_consolidate_prompt_is_registered_and_valid():
     rendered = spec.default.format(**spec.sample)
     assert "{proposals}" not in rendered
     # the JSON shape in the template survived the brace escaping
-    assert '"understanding": [{"id": <id>, "asks": "<one line>"}]' in rendered
+    assert '"understanding": [{"id": <id>, "asks": "<short phrase>"}]' in rendered
     assert '"groups": [{"member_ids": [<id>, <id>],' in rendered
     assert '"successor_id": <member id or null>' in rendered
     assert '"conflicts": [{"member_ids": [<id>, <id>],' in rendered
+    assert spec.default.count("{proposals}") == 1
+    assert "do not inspect code" in spec.default

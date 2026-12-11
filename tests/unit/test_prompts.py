@@ -54,6 +54,35 @@ def test_validate_rejects_unknown_and_missing_placeholders():
     assert prompts.validate("plan", None) is None  # reset always ok
 
 
+def test_consolidate_prompt_contract_rejects_duplicate_input_and_wrong_schema():
+    template = prompts.PROMPTS["consolidate"].default
+    assert prompts.validate("consolidate", template) is None
+    assert "exactly once" in prompts.validate(
+        "consolidate", template + "\n{proposals}")
+    incompatible = template.replace('"groups"', '"relationships"')
+    assert "JSON response keys" in prompts.validate("consolidate", incompatible)
+
+
+def test_consolidate_validation_explains_json_brace_escaping():
+    template = 'Use {proposals}; return {"ids": []}'
+    error = prompts.validate("consolidate", template)
+
+    assert error is not None
+    assert "escape literal JSON braces as {{ and }}" in error
+    assert "{proposals} as the placeholder" in error
+
+
+def test_legacy_consolidate_override_falls_back_to_builtin(db, caplog):
+    template = prompts.PROMPTS["consolidate"].default
+    legacy = template.replace('"groups"', '"relationships"') + "\n{proposals}"
+    prompts.set_override(db, "consolidate", legacy)
+
+    rendered = prompts.render(db, "consolidate", proposals="id: 1")
+
+    assert '"groups"' in rendered
+    assert "exactly once" in caplog.text
+
+
 # ---------------------------------------------------------------- command
 
 def test_prompt_patch_command_apply_and_reject(db):

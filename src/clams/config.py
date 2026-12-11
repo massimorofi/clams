@@ -214,10 +214,9 @@ class Settings(BaseSettings):
     # agent run per finished workflow and every proposal needs triage.
     improvements_analysis_enabled: bool = False
     # Request timeout (s) for the improvements analysis calls to the planner
-    # agent: the workflow-postmortem analysis and the Analysis button's
-    # semantic consolidation pass. A full-backlog consolidation prompt is
-    # large and the agent may reason for minutes over it; 120 s was too
-    # tight and the pass died in timeout. Editable from the configuration UI.
+    # agent: workflow-postmortem analysis and semantic consolidation. The
+    # latter may include the full surviving queue, so keep this configurable;
+    # its prompt must stay focused on the grouping contract. Editable in the UI.
     improvements_analysis_timeout_s: int = 600
 
     # --- misc ----------------------------------------------------------------------------
