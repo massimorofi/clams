@@ -965,10 +965,26 @@ class ExecutorRunner:
         for c in ev.get("checks", []):
             c = dict(c)
             ot = str(c.get("output_tail") or "")
+            # A spill-failure entry has no artifact: its excerpt is the only
+            # copy of the output left anywhere. Cutting it here to fit the
+            # payload cap must be recorded on the entry — discarding the last
+            # copy in silence is the exact failure the spill report exists to
+            # prevent.
+            spill_only = "spill_error" in c and "output_artifact" not in c
             if tail <= 0:
                 c.pop("output_tail", None)
+                if spill_only and ot:
+                    c["output_tail_shrunk"] = (
+                        f"output excerpt ({len(ot)} chars) discarded by the "
+                        "payload cap: no spill artifact exists to recover "
+                        "the full output")
             elif len(ot) > tail:
                 c["output_tail"] = "..." + ot[-tail:]
+                if spill_only:
+                    c["output_tail_shrunk"] = (
+                        f"output excerpt ({len(ot)} chars) cut to its last "
+                        f"{tail} chars by the payload cap: no spill artifact "
+                        "exists to recover the full output")
             # the scope check embeds the whole changed-file list; a task that
             # commits dozens of artifacts made that list alone exceed the cap,
             # so stage 2 still overflowed and fell through to the stage that
@@ -979,6 +995,37 @@ class ExecutorRunner:
             checks.append(c)
         ev["checks"] = checks
         return ev
+
+    @staticmethod
+    def _spill_reports(evidence: dict) -> list:
+        """Compact spill-failure records for the last-resort trim stages.
+
+        Stages 3-4 of the payload-cap ladder discard every check entry — and
+        with them ``spill_error``, the record that says the artifact write
+        failed. A green run check is not in ``failed`` either, so without
+        this summary the executor would learn nothing about the missing
+        artifact at the final stage. Bounded so stage 4 stays
+        guaranteed-to-fit, and the bound is honest: reports past the cap are
+        counted in an explicit omission note, never dropped in silence.
+        """
+        out = []
+        omitted = 0
+        for c in ((evidence or {}).get("checks") or []):
+            if not c.get("spill_error"):
+                continue
+            if len(out) >= 4:
+                omitted += 1
+                continue
+            who = str(c.get("cmd") or c.get("check") or "?")[:120]
+            out.append(
+                f"{who}: {str(c['spill_error'])[:240]}; this result's trim "
+                "stages then discarded the check entries — the excerpt kept "
+                "in the entry is not in this payload")
+        if omitted:
+            out.append(f"(+{omitted} more spill failure(s) not individually "
+                       "reported: each left its command's full output with "
+                       "no artifact and no copy in this payload)")
+        return out
 
     def _emit_result(self, msg: contracts.TaskDispatch, outcome: str, *,
                      session_ref: str, branch: str, evidence: dict,
@@ -1037,6 +1084,22 @@ class ExecutorRunner:
         # and the whole point is that consumers never have to parse prose.
         rejections = [r for r in ((evidence or {}).get("rejections") or [])
                       if isinstance(r, dict)][:8]
+        # the spill-failure report survives even the stages that discard
+        # every check: the executor must still learn the artifact is missing
+        # and that the entry's fallback excerpt did not make it into the
+        # payload
+        spill_errors = self._spill_reports(evidence)
+        last_resort = {"reason": reason, "failed": fails,
+                       "root_cause": root_cause, "rejections": rejections,
+                       "failure_class": failure_class,
+                       "evaluated_commit": evaluated_commit, "trimmed": True}
+        # guaranteed to fit: reason alone, so the ladder can never exhaust
+        bare = {"reason": reason, "root_cause": root_cause,
+                "failure_class": failure_class,
+                "evaluated_commit": evaluated_commit, "trimmed": True}
+        if spill_errors:
+            last_resort["spill_errors"] = spill_errors
+            bare["spill_errors"] = spill_errors
         attempts = [
             {**base, "evidence": evidence,
              "changed_files": (changed_files or [])[:200],
@@ -1050,18 +1113,9 @@ class ExecutorRunner:
              "changed_files": [f"{len(changed_files or [])} files "
                                "(list omitted)"],
              "log_tail": ""},
-            {**base, "evidence": {"reason": reason, "failed": fails,
-                                  "root_cause": root_cause,
-                                  "rejections": rejections,
-                                  "failure_class": failure_class,
-                                  "evaluated_commit": evaluated_commit,
-                                  "trimmed": True},
+            {**base, "evidence": last_resort,
              "changed_files": [], "log_tail": ""},
-            # guaranteed to fit: reason alone, so the ladder can never exhaust
-            {**base, "evidence": {"reason": reason, "root_cause": root_cause,
-                                  "failure_class": failure_class,
-                                  "evaluated_commit": evaluated_commit,
-                                  "trimmed": True},
+            {**base, "evidence": bare,
              "changed_files": [], "log_tail": ""},
         ]
         for i, extra in enumerate(attempts):

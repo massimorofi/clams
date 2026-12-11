@@ -383,15 +383,26 @@ class EvidenceGate:
 
         Output within ``OUTPUT_TAIL_LIMIT`` is stored verbatim — normal-sized
         output is untouched. Anything larger keeps only a bounded excerpt in
-        the entry and the full text goes to a scratch artifact file whose path
-        is recorded as ``output_artifact``. A spill failure (read-only volume,
-        disk full) must never fail an otherwise-green check, so it degrades
-        back to the old truncation with a warning.
+        the entry (``output_tail_truncated`` says so) and the full text goes
+        to a scratch artifact file whose path is recorded as
+        ``output_artifact``.
+
+        A spill failure (read-only volume, disk full) must never fail an
+        otherwise-green check, but it must never pass in silence either: the
+        artifact was the only complete copy of the output, so its failure is
+        recorded on the entry as ``spill_error`` — which rides back with the
+        verdict to the executor and planner — and logged at error level. The
+        entry keeps the bounded excerpt and the true ``output_chars``, and
+        the record states plainly that the full text is not recoverable.
         """
         if len(output) <= OUTPUT_TAIL_LIMIT:
             entry["output_tail"] = output
             return
+        # the recorded tail is a cut of a longer log: the verdict (the exit
+        # code) is still complete, but the record is not — say so instead of
+        # letting a trimmed log read as the whole story
         entry["output_tail"] = output[-OUTPUT_TAIL_LIMIT:]
+        entry["output_tail_truncated"] = True
         # Full size of the command's output, recorded even when the spill
         # itself fails: the transcript keeps only the bounded excerpt, but
         # the session still produced all of it, and the per-session
@@ -403,7 +414,15 @@ class EvidenceGate:
             path = self.scratch_dir / f"run{cmd_index}-{uuid.uuid4().hex[:12]}.txt"
             path.write_text(output, encoding="utf-8", errors="replace")
         except OSError as exc:
-            log.warning("output spill to %s failed: %s", self.scratch_dir, exc)
+            # No artifact exists, so the complete output is gone. That loss
+            # must be explicit — on the entry the executor reads and in the
+            # log — never a quiet degradation a bounded excerpt hides.
+            entry["spill_error"] = (
+                f"output spill to {self.scratch_dir} failed: {exc}; the "
+                f"complete output ({len(output)} chars) has no artifact and "
+                f"is not recoverable — the entry keeps only its last "
+                f"{OUTPUT_TAIL_LIMIT} chars")
+            log.error("output spill to %s failed: %s", self.scratch_dir, exc)
             return
         entry["output_artifact"] = str(path)
 
@@ -555,13 +574,11 @@ class EvidenceGate:
                         entry["truncated"] = True
             else:
                 entry["exit"] = rc
+                # _record_output owns the excerpt/artifact split and marks
+                # ``output_tail_truncated`` whenever the entry holds a cut of
+                # a longer log; a failed spill additionally records
+                # ``spill_error`` so the missing artifact is explicit.
                 self._record_output(entry, output, cmd_index=cmd_index)
-                if len(output) > OUTPUT_TAIL_LIMIT:
-                    # the recorded tail is a cut of a longer log: the verdict
-                    # (the exit code) is still complete, but the record is
-                    # not — say so instead of letting a trimmed log read as
-                    # the whole story
-                    entry["output_tail_truncated"] = True
                 # The exit code is the verdict. Requiring non-empty output made
                 # any silent-by-design command unsatisfiable: claudio#133 T4
                 # burned 3 attempts on `git commit -q ... || true`, which
