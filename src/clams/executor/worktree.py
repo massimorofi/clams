@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from ..context.workspace import WORKSPACE_PREFIX
 from .provision import warm_dependency_cache
@@ -77,6 +77,13 @@ def _run(args: list[str], cwd: Optional[Path] = None,
         raise GitError(f"{_cmd_label(args)} failed {proc.returncode}: "
                        f"{detail[:600]}")
     return proc.stdout
+
+
+def empty_diff_summary() -> dict[str, Any]:
+    """The zero-change diff summary — the shape every consumer can index
+    without None checks (also the fallback when git cannot be read)."""
+    return {"changed_files": [], "added": [], "modified": [], "deleted": [],
+            "file_count": 0}
 
 
 class WorktreeManager:
@@ -394,6 +401,52 @@ class WorktreeManager:
             base = base_ref
         out = _run(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=path)
         return [l for l in out.splitlines() if l.strip()]
+
+    def diff_summary(self, path: Path, base_ref: str) -> dict[str, Any]:
+        """Per-task diff summary: the files the commits changed, classified
+        added / modified / deleted.
+
+        ``changed_files`` is the flat path list the scope check needs; this
+        is the *what happened to each path* view for the task record. A
+        non-empty commit records its changed paths under the bucket matching
+        git's status (``A`` added, ``D`` deleted, ``M``/``T`` modified); an
+        empty commit (``git commit --allow-empty``) changes nothing, so every
+        list is empty — the emptiness is the evidence, not a gap. A rename
+        accounts for both sides (old path deleted, new path added); a copy
+        adds only the destination (the source survives).
+        """
+        try:
+            base = _run(["git", "merge-base", "HEAD", base_ref],
+                        cwd=path).strip()
+        except GitError:
+            base = base_ref
+        out = _run(["git", "diff", "--name-status", f"{base}...HEAD"],
+                   cwd=path)
+        summary = empty_diff_summary()
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            status, src = parts[0][:1], parts[1]
+            if status == "A":
+                summary["added"].append(src)
+            elif status == "D":
+                summary["deleted"].append(src)
+            elif status == "R" and len(parts) > 2:
+                # rename: the old path is gone, the new one appears
+                summary["deleted"].append(src)
+                summary["added"].append(parts[2])
+            elif status == "C" and len(parts) > 2:
+                # copy: only the destination is new, the source survives
+                summary["added"].append(parts[-1])
+            else:  # M, T and anything unexpected: changed in place
+                summary["modified"].append(src)
+        summary["changed_files"] = (summary["added"] + summary["modified"]
+                                    + summary["deleted"])
+        summary["file_count"] = len(summary["changed_files"])
+        return summary
 
     def commits_ahead(self, path: Path, base_ref: str) -> int:
         try:
