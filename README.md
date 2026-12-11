@@ -28,7 +28,6 @@ documents): [docs/index.md](docs/index.md).
 | [GitHub setup](docs/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules, pushed task branches and merged task branch deletion |
 | [Workflow recovery runbook](docs/workflow-recovery.md) | Recovering a blocked/failed workflow with one `recover` command: orphan + stale-success sweeps, replan from the last successful step, idempotency & audit trail |
 | [Workflow memory](docs/workflow-memory.md) | Two-tier workflow context, `per_task`/`per_workflow` sessions and workspaces, budget accounting and project memory |
-| [Telegram gateway](docs/telegram-gateway.md) | Optional Telegram user gateway: `CLAMS_TELEGRAM_*` configuration keys, environment variables, boot guards, routing behavior, retry/backoff/DLQ policy |
 
 ## Architecture at a glance
 
@@ -81,70 +80,6 @@ cp .env.claudio.example .env.claudio-executor
 ```
 
 Full walkthrough with token generation and verification: [docs/quickstart.md](docs/quickstart.md).
-
-## Tutorial: connect your Telegram account
-
-The optional [Telegram gateway](docs/telegram-gateway.md) bridges a Telegram
-*user* account (MTProto-style credentials) with the Clams core: inbound
-messages from allowed chats are routed into the core, and core replies are
-delivered back to Telegram with chunking, retry/backoff and dead-lettering.
-Every key below is read by `src/clams/telegram/config.py` from the process
-environment or the repo-root `.env`, always with the `CLAMS_TELEGRAM_`
-prefix.
-
-1. **Get API credentials.** Open <https://my.telegram.org/apps>, sign in with
-   your Telegram phone number, create an application and note the numeric
-   `CLAMS_TELEGRAM_API_ID` and the hex `CLAMS_TELEGRAM_API_HASH` it gives
-   you (the values go into the env vars of those names).
-2. **Create a session.** Log in once with a MTProto client (e.g. Telethon)
-   using your phone number — `CLAMS_TELEGRAM_PHONE` — and the credentials
-   from step 1; the client writes a session file. Point
-   `CLAMS_TELEGRAM_SESSION` at that file path (or paste the session string).
-   The session is a secret: never commit it, and it is never logged.
-3. **Turn the gateway on.** Set `CLAMS_TELEGRAM_ENABLED=true`. With the flag
-   off (the default) nothing in Clams talks to Telegram.
-4. **Lock down who may talk to Clams.** Put your own numeric chat id in
-   `CLAMS_TELEGRAM_ALLOWED_CHAT_IDS` (comma-separated list) and keep
-   `CLAMS_TELEGRAM_DENY_UNLISTED=true` — the secure default that rejects
-   every chat absent from the allowlist.
-5. **Tune the message limits (optional).** `CLAMS_TELEGRAM_MAX_MESSAGE_LENGTH`
-   (1–4096, default 4096) is the chunk size long replies are split into,
-   `CLAMS_TELEGRAM_POLL_LIMIT` (1–200, default 50) caps updates per poll,
-   `CLAMS_TELEGRAM_MAX_SEND_ATTEMPTS` (≥ 1, default 3) and
-   `CLAMS_TELEGRAM_BACKOFF_BASE_S` (≥ 0, default 2) drive retry and backoff
-   of a failing outbound message, and `CLAMS_TELEGRAM_MAX_CONSECUTIVE_ERRORS`
-   (≥ 1, default 5) is how many transport failures in a row degrade the
-   gateway before it disconnects, and `CLAMS_TELEGRAM_POLL_INTERVAL_S`
-   (≥ 1, default 5) is the pause in seconds between poll cycles.
-6. **Point the gateway at the Clams bus (optional).** The defaults are
-   usually right: `CLAMS_TELEGRAM_INBOUND_STREAM=clams:telegram:inbound`,
-   `CLAMS_TELEGRAM_OUTBOUND_STREAM=clams:telegram:outbound`,
-   `CLAMS_TELEGRAM_DLQ_STREAM=clams:dlq`,
-   `CLAMS_TELEGRAM_STREAM_GROUP=telegram`,
-   `CLAMS_TELEGRAM_CONSUMER=telegram-gateway`.
-7. **Start and verify.** The gateway runs as the profile-gated
-   `telegram-gateway` service: add `COMPOSE_PROFILES=telegram` to `.env` and
-   restart the stack (`./clamsctl rebuild && ./clamsctl start`), or run
-   `clams telegram` directly. It fails fast at boot if it is enabled but
-   `CLAMS_TELEGRAM_API_ID`, `CLAMS_TELEGRAM_API_HASH` or
-   `CLAMS_TELEGRAM_SESSION` is missing. Then send a message from an allowed
-   chat and watch it reach the `clams:telegram:inbound` stream. The
-   companion `telegram-consumer` service (same profile) answers slash
-   commands from that stream — `/status`, `/workflows`, `/replan <id>`,
-   `/pause`, `/resume` — and replies arrive back in the chat.
-
-Minimal `.env` block:
-
-```dotenv
-CLAMS_TELEGRAM_ENABLED=true
-CLAMS_TELEGRAM_API_ID=1234567
-CLAMS_TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
-CLAMS_TELEGRAM_SESSION=/data/telegram/clams.session
-CLAMS_TELEGRAM_PHONE=+15550101234
-CLAMS_TELEGRAM_ALLOWED_CHAT_IDS=111111111
-CLAMS_TELEGRAM_DENY_UNLISTED=true
-COMPOSE_PROFILES=telegram
-```
 
 ## Tests
 

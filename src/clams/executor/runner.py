@@ -805,9 +805,6 @@ class ExecutorRunner:
                                   # it drops the now-dead ref instead of
                                   # resuming into a 409 (claudio#256)
                                   "workspace_removed": not per_wf})
-                # the Telegram question push lives at the insertion point
-                # (repo_questions.open_question, planner side): the runner
-                # must not push here or every question would arrive twice.
                 self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
                 if not per_wf:
                     self.wt.remove(brief.repo, msg.task_id, msg.attempt)
@@ -833,11 +830,6 @@ class ExecutorRunner:
                                   # session and its half-finished files are
                                   # resumable, nothing was destroyed
                                   "workspace_removed": False})
-                # as with NEEDS_INPUT above: the Telegram question push lives
-                # at the insertion point (repo_questions.open_question,
-                # planner side), so the approval question reaches Telegram
-                # through that single path — pushing here too would deliver
-                # every approval request twice.
                 self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
                 return
 

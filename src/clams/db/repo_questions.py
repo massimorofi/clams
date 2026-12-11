@@ -14,17 +14,8 @@ log = logging.getLogger("clams.repo_questions")
 def open_question(conn: sqlite3.Connection, task_id: str, attempt: int,
                   question: str, options: list[str],
                   idempotency_key: str,
-                  expires_hours: int = 24,
-                  *, bus=None) -> Optional[int]:
-    """Insert unless the idempotency key already exists. Returns question_id.
-
-    On a real insert the question is also surfaced on the Telegram outbound
-    stream (:func:`_push_telegram`), so the push fires at the insertion point
-    for *every* caller — exactly once per inserted row (a duplicate
-    idempotency key inserts nothing and pushes nothing). ``bus`` may be
-    injected by callers that already hold one; otherwise the push builds its
-    own from the core settings.
-    """
+                  expires_hours: int = 24) -> Optional[int]:
+    """Insert unless the idempotency key already exists. Returns question_id."""
     try:
         with conn.execute(
             "INSERT INTO questions(task_id, attempt, question, options, status, "
@@ -35,51 +26,7 @@ def open_question(conn: sqlite3.Connection, task_id: str, attempt: int,
             question_id = cur.fetchone()["question_id"]
     except sqlite3.IntegrityError:
         return None  # duplicate idempotency_key
-    _push_telegram(conn, bus, task_id, attempt, question, options,
-                   idempotency_key)
     return question_id
-
-
-def _push_telegram(conn: sqlite3.Connection, bus, task_id: str, attempt: int,
-                   question: str, options: list[str],
-                   question_id: str) -> None:
-    """Surface an inserted question on the Telegram outbound stream.
-
-    Reuses the existing ``clams:telegram:outbound`` path the core consumer
-    already publishes replies to — no new transport, no new poll loop.
-    The question id is the idempotency key (``q:<task_id>:<attempt>``), the
-    stable identifier for the inserted row.
-
-    Best-effort: a notification failure must never change the question's
-    outcome (the row is already inserted), so every error is logged and
-    swallowed. When the caller holds no bus, one is built from the core
-    settings so the push fires at the insertion point for every caller.
-    """
-    try:
-        from ..telegram.config import get_telegram_settings
-        ts = get_telegram_settings()
-        if not ts.enabled or not ts.question_chat_id:
-            return
-        if bus is None:
-            from ..bus import RedisBus
-            from ..config import Settings
-            bus = RedisBus(Settings().redis_url)
-        workflow_id = ""
-        row = conn.execute(
-            "SELECT workflow_id FROM tasks WHERE task_id=?",
-            (task_id,)).fetchone()
-        if row is not None:
-            workflow_id = row["workflow_id"]
-        from ..telegram.questions import publish_question
-        publish_question(
-            bus, chat_id=ts.question_chat_id,
-            question_id=question_id,
-            task_ref=f"task {task_id} (workflow {workflow_id})",
-            question=question, options=options,
-            outbound_stream=ts.outbound_stream)
-    except Exception:  # noqa: BLE001 — notification only, never fatal
-        log.exception("telegram question push failed for %s a%s",
-                      task_id, attempt)
 
 
 def list_open(conn: sqlite3.Connection) -> list[sqlite3.Row]:

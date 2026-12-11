@@ -46,10 +46,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("planner", help="run the planner loop (single DB writer)")
     sub.add_parser("executor", help="run an executor-runner")
     sub.add_parser("api", help="serve the HTTP API + SPA")
-    sub.add_parser("telegram", help="run the Telegram gateway supervisor")
-    sub.add_parser("telegram-consumer",
-                   help="consume Telegram inbound messages and answer "
-                        "slash commands (core side of the gateway)")
     sub.add_parser("migrate", help="apply pending DB migrations")
 
     hc = sub.add_parser("healthcheck", help="container healthcheck")
@@ -256,12 +252,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _executor(settings)
     if args.cmd == "api":
         return _api(settings)
-    if args.cmd == "telegram":
-        from ..telegram.supervisor import main as _telegram_main
-        return _telegram_main()
-    if args.cmd == "telegram-consumer":
-        from ..telegram.consumer import main as _telegram_consumer_main
-        return _telegram_consumer_main()
     return 1
 
 
