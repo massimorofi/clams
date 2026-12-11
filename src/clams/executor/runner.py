@@ -539,11 +539,13 @@ class ExecutorRunner:
         """The task prompt, with the transcript-budget warning appended.
 
         The warning is injected into the executor's context (the prompt)
-        whenever the session's cumulative transcript usage has crossed the
+        when the session's cumulative transcript usage crosses the
         configured threshold — before the practical size budget is reached —
         so the agent can switch to compact output / file redirection while
-        there is still room to finish. A rolled-over session has a fresh
-        transcript, so its usage starts at zero again.
+        there is still room to finish. It is injected once per crossing:
+        later prompts on the same crossing stay silent. A rolled-over
+        session has a fresh transcript, so its usage starts at zero again
+        and a future crossing warns afresh.
         """
         text = build_prompt(brief)
         warning = self.transcript.warning_for(session_ref)

@@ -8,7 +8,8 @@ session plus every command output the evidence gate records — and, once the
 total crosses a configured warning threshold (before the practical size
 budget is reached), produces a warning the runner injects into the
 executor's prompt: the transcript is near budget, so keep command output
-compact or redirect large output to files.
+compact or redirect large output to files. The warning fires once per
+crossing — a session that stays near budget is not nagged on every prompt.
 
 Spilled output is accounted at its full size, not the bounded excerpt: the
 transcript entry keeps only ``OUTPUT_TAIL_LIMIT`` chars, but the session
@@ -83,7 +84,12 @@ class TranscriptBudget:
     and a rolled-over session (new ref, empty transcript) starts from zero.
     ``warning_for`` returns the injection block once usage has *crossed*
     (reached) the threshold — ``budget * warn_fraction`` — and the budget
-    itself has not been configured away.
+    itself has not been configured away. It warns **once per crossing**:
+    the first call after a session crosses the threshold returns the block
+    and marks the crossing; later calls stay silent while usage remains at
+    or above the threshold. A fresh crossing re-arms the warning — either
+    usage falling back below the threshold, or a rolled-over session (new
+    ref, zero usage), which is why the warn mark is tracked per session.
     """
 
     def __init__(self, budget_chars: int = DEFAULT_TRANSCRIPT_BUDGET_CHARS,
@@ -91,6 +97,7 @@ class TranscriptBudget:
         self.budget_chars = int(budget_chars)
         self.warn_fraction = float(warn_fraction)
         self._usage: dict[str, int] = {}
+        self._warned: set[str] = set()
 
     @classmethod
     def from_settings(cls, settings: Any) -> "TranscriptBudget":
@@ -125,8 +132,20 @@ class TranscriptBudget:
         return self.usage(session_ref) >= self.threshold
 
     def warning_for(self, session_ref: str) -> str:
-        """The warning block to inject, or '' when not near budget."""
-        if not self.is_near_budget(session_ref):
+        """The warning block to inject, or '' when not near budget.
+
+        Once per crossing: the first call after the session's usage crosses
+        the threshold returns the block (naming the threshold and the
+        current output size) and marks the crossing as warned; later calls
+        return '' while usage stays at or above the threshold. Falling back
+        below it re-arms the warning for a future crossing.
+        """
+        key = str(session_ref or "")
+        if not self.is_near_budget(key):
+            self._warned.discard(key)
             return ""
-        return budget_warning_text(self.usage(session_ref),
+        if key in self._warned:
+            return ""
+        self._warned.add(key)
+        return budget_warning_text(self.usage(key),
                                    self.budget_chars, self.threshold)
