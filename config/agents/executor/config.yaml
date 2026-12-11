@@ -62,7 +62,7 @@ agent:
   instructions: null
   max_turns: 150
   max_auto_continues: 10
-  max_budget_usd: 200
+  max_budget_usd: 10000000000
   max_model_calls: 0
   max_run_seconds: 0
   max_run_tokens: 0
