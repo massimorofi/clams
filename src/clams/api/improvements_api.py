@@ -78,6 +78,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 from datetime import datetime, timezone
 from typing import Any, List, Optional, Tuple
 
@@ -193,24 +194,40 @@ def _acquire_lock(conn: sqlite3.Connection, settings) -> str:
         return stamp
 
 
-def _release_lock(conn: sqlite3.Connection, stamp: str) -> None:
+def _release_lock(conn: sqlite3.Connection, stamp: str, *,
+                  attempts: int = 5, backoff_s: float = 1.0) -> None:
     """Compare-and-clear: release only the lock this pass wrote.
 
     A pass whose lock went stale must not wipe the stamp of the pass that
     took it over: if the stored ``started_at`` is no longer this pass's
     stamp, the lock belongs to someone else and stays.
+
+    Retries with a short backoff on contention: the release is a single
+    write, but a concurrent writer holding the DB lock (the planner's
+    review path, another pass) can make the first attempt fail with
+    ``database is locked``. Giving up on the first failure used to leave
+    the queue locked for the whole staleness horizon (live finding: 22
+    minutes of "Analysis in progress" in the UI after one contended
+    release), so a few retries are worth the bounded delay.
     """
-    try:
-        with immediate(conn):
-            raw = get_runtime_state(conn, ANALYSIS_LOCK_KEY)
-            try:
-                held = str(json.loads(raw or "").get("started_at") or "")
-            except (TypeError, ValueError, AttributeError):
-                held = ""
-            if held == stamp:
-                set_runtime_state(conn, ANALYSIS_LOCK_KEY, "")
-    except Exception:  # noqa: BLE001 - a stuck lock goes stale on its own
-        log.warning("could not release the improvement analysis lock")
+    for i in range(attempts):
+        try:
+            with immediate(conn):
+                raw = get_runtime_state(conn, ANALYSIS_LOCK_KEY)
+                try:
+                    held = str(json.loads(raw or "").get("started_at") or "")
+                except (TypeError, ValueError, AttributeError):
+                    held = ""
+                if held == stamp:
+                    set_runtime_state(conn, ANALYSIS_LOCK_KEY, "")
+            return
+        except Exception:  # noqa: BLE001 - a stuck lock goes stale on its own
+            if i == attempts - 1:
+                log.warning("could not release the improvement analysis lock "
+                            "after %d attempts; it will go stale on its own",
+                            attempts)
+            else:
+                time.sleep(backoff_s)
 
 
 def _locked_response(started_at: str) -> JSONResponse:

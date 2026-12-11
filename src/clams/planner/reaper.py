@@ -31,8 +31,12 @@ def reap_expired_leases(conn, settings, *, gh_enabled: bool = False) -> list[str
     for wf in workflows:
         with immediate(conn):
             review_mod.strand_dependents(conn, wf)
-            review_mod.review_workflow(conn, wf, settings,
-                                       gh_enabled=gh_enabled)
+            term = review_mod.review_workflow(conn, wf, settings,
+                                              gh_enabled=gh_enabled)
+        # terminal hooks make LLM round-trips: run them after the review
+        # transaction commits, never holding the write lock
+        if term is not None:
+            review_mod.review_side_effects(conn, wf, settings, term)
     return reaped
 
 
@@ -54,6 +58,10 @@ def expire_questions(conn, settings, *, gh_enabled: bool = False) -> dict:
     for wf in workflows:
         with immediate(conn):
             review_mod.strand_dependents(conn, wf)
-            review_mod.review_workflow(conn, wf, settings,
-                                       gh_enabled=gh_enabled)
+            term = review_mod.review_workflow(conn, wf, settings,
+                                              gh_enabled=gh_enabled)
+        # terminal hooks make LLM round-trips: run them after the review
+        # transaction commits, never holding the write lock
+        if term is not None:
+            review_mod.review_side_effects(conn, wf, settings, term)
     return {"questions": qids, "tasks": tids}

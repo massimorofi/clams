@@ -117,9 +117,9 @@ def _block_a_workflow(db, settings):
     for st in ("ready", "dispatched", "running", "success"):
         repo_tasks.transition(db, t1, st)
     repo_tasks.transition(db, t2, "blocked")
-    review_mod.review_workflow(db, wf, settings)
-    # the review path's memory-promotion hook leaves its transaction open on
-    # this connection (pre-existing); commit so the next BEGIN starts clean
+    term = review_mod.review_workflow(db, wf, settings)
+    if term is not None:
+        review_mod.review_side_effects(db, wf, settings, term)
     db.commit()
     return wf
 

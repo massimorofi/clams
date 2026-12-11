@@ -374,6 +374,45 @@ def test_analysis_lock_horizon_is_frozen_at_acquisition(client):
     assert _lock_running(conn, settings) == (False, "")
 
 
+def test_release_lock_retries_past_transient_contention(app_db):
+    """One contended release must not strand the queue for the whole
+    staleness horizon.
+
+    Live finding (Dec 2026): the analysis passes finished, but the release
+    hit "database is locked" (a planner review held the write lock), gave
+    up on the first failure, and the UI showed "Analysis in progress" for
+    the full 22-minute horizon. The release now retries with a short
+    backoff: once the other writer is done, the lock clears.
+    """
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from clams.api.improvements_api import (_acquire_lock, _lock_running,
+                                            _release_lock)
+
+    conn, path = app_db
+    conn.execute("PRAGMA busy_timeout=10")  # fail fast, like a contended pass
+    settings = SimpleNamespace(improvements_analysis_timeout_s=600)
+    stamp = _acquire_lock(conn, settings)
+
+    def hold_and_release():
+        other = connect(path)
+        other.execute("BEGIN IMMEDIATE")
+        time.sleep(0.15)
+        other.execute("ROLLBACK")
+        other.close()
+
+    contender = threading.Thread(target=hold_and_release)
+    contender.start()
+    try:
+        _release_lock(conn, stamp, attempts=5, backoff_s=0.1)
+    finally:
+        contender.join()
+
+    assert _lock_running(conn, settings) == (False, "")
+
+
 def test_legacy_lock_stamp_falls_back_to_live_horizon(client):
     """A stamp written without the frozen horizon (pre-upgrade) still works:
     the staleness check falls back to the live computation."""

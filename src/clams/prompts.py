@@ -8,7 +8,9 @@ planner drains commands; the API only inserts them).
 Templates are ``str.format`` templates. Placeholders are fixed per prompt and
 validated on save (see :func:`validate`); a template that fails to render at
 run time falls back to the built-in default so a bad edit can never wedge
-planning or execution.
+planning or execution. The consolidation override is also revalidated when
+loaded, so legacy prompts with duplicate proposal insertion or an incompatible
+response contract fall back to the built-in template.
 
 The executor process has no DB access (bus-only), so the planner injects the
 effective executor template into the dispatch brief
@@ -221,49 +223,37 @@ Otherwise, finish with a concise summary of the changes and checks actually
 run."""
 
 CONSOLIDATE_DEFAULT = """
-You are consolidating the Clams improvement queue. The proposals below were
-collected from workflow postmortems. Work in two phases, in order.
+You are the semantic consolidation step for the Clams improvement queue.
+Use only the proposal records below. This is a narrow grouping task, not a
+repository review: do not inspect code, propose initiatives, or produce
+root-cause analysis, plans, or prioritization.
 
-Phase 1 — understand each proposal on its own, before comparing anything.
-For every proposal write one line stating what change it actually asks for
-and which component it targets. Relations judged without this grounding
-are guesses; several proposals look different in wording yet ask for one
-change, and some look alike yet pull in opposite directions.
+Return only high-confidence relationships:
+- "similar": proposals request substantially the same independently
+  actionable change; group them.
+- "subsumption": one proposal fully includes another; group them and set
+  successor_id to the broader proposal.
+- "conflict": proposals require incompatible behavior; report them for a
+  human and do not group them.
 
-Phase 2 — relate the proposals to each other by meaning, not vocabulary:
-- similar: two or more proposals ask for the same change, or only make
-  sense together. Put them in one group.
-- subsumption: one proposal fully contains another — doing the broader
-  one delivers the narrower one as a part of it. Group them and name the
-  broader proposal as the successor (successor_id), so the narrower row is
-  absorbed into the one that already covers it.
-- conflict: two proposals cannot both be done — carrying out one undoes
-  or contradicts the other (opposite guidance, incompatible behaviour,
-  one removes what the other adds). Never group conflicting proposals;
-  report them under conflicts so a human decides between them.
+Do not merge proposals merely because they share a theme, dependency, or
+root cause. Groups and conflicts must contain proposals with the same target.
+Use only listed ids, put an id in at most one group, and leave uncertain or
+standalone proposals ungrouped. For each proposal, give the UI a short
+understanding line of at most 12 words. Keep each "why" to one short sentence.
 
-Rules:
-- Only group proposals that share the same target. Proposals for different
-  repositories are different work and must never be grouped.
-- Use only the ids from the list below. Never invent an id, and never put
-  an id in more than one group.
-- A group needs at least two distinct ids. Leave a proposal that stands
-  alone out of every group.
-- When in doubt, leave proposals ungrouped: merging unrelated work hides
-  it. A conflict you are unsure about is still worth reporting.
-- Every proposal gets exactly one understanding entry.
+Return exactly one JSON object with these keys and shapes:
+{{"understanding": [{{"id": <id>, "asks": "<short phrase>"}}],
+  "groups": [{{"member_ids": [<id>, <id>],
+              "relation": "similar" | "subsumption",
+              "successor_id": <member id or null>,
+              "why": "<short reason>"}}],
+  "conflicts": [{{"member_ids": [<id>, <id>], "why": "<short reason>"}}]}}
+Every group needs at least two distinct ids. For "similar", successor_id is
+null; for "subsumption", it must identify a member. If there are no
+relationships, return empty groups and conflicts arrays. Do not add keys.
 
-Reply with one JSON object and nothing else, in this exact shape:
-{{"understanding": [{{"id": <id>, "asks": "<one line>"}}],
- "groups": [{{"member_ids": [<id>, <id>],
-             "relation": "similar" | "subsumption",
-             "successor_id": <member id or null>, "why": "<one sentence>"}}],
- "conflicts": [{{"member_ids": [<id>, <id>], "why": "<one sentence>"}}]}}
-"successor_id" is required for a subsumption group and must be one of that
-group's member ids; it is null or omitted for a similar group. If nothing
-relates, reply {{"understanding": [...], "groups": [], "conflicts": []}}.
-
-Proposals:
+Proposal records (provided once):
 
 {proposals}
 """
@@ -348,14 +338,10 @@ PROMPTS: dict[str, PromptSpec] = {
     "consolidate": PromptSpec(
         name="consolidate",
         label="Improvements — semantic consolidation",
-        description="Sent to the planner agent when the Analysis button runs: "
-                    "first understands each in-scope improvement proposal on "
-                    "its own, then relates them by meaning — similar rows "
-                    "merge, a subsuming row absorbs the rows it already "
-                    "covers (successor_id names the subsumer), and conflicting "
-                    "rows are reported for a human instead of merged. Only "
-                    "member ids are taken from the reply; the successor, the "
-                    "folded detail and the lineage stay deterministic.",
+        description="A narrow semantic grouping pass over the surviving "
+                    "improvement queue. The reply must preserve the "
+                    "understanding/groups/conflicts JSON contract; keep "
+                    "overrides concise and include {proposals} exactly once.",
         placeholders=("proposals",),
         default=CONSOLIDATE_DEFAULT,
         sample={"proposals": "id: 42\ntarget: clams\ntitle: sample title\n"
@@ -385,7 +371,16 @@ def get_override(conn, name: str) -> Optional[str]:
 
 
 def effective_template(conn, name: str) -> str:
-    return get_override(conn, name) or PROMPTS[name].default
+    override = get_override(conn, name)
+    if not override:
+        return PROMPTS[name].default
+    if name == "consolidate":
+        error = validate(name, override)
+        if error:
+            log.warning("prompt %r override is incompatible (%s); "
+                        "using built-in default", name, error)
+            return PROMPTS[name].default
+    return override
 
 
 def set_override(conn, name: str, template: Optional[str]) -> dict[str, str]:
@@ -449,11 +444,25 @@ def validate(name: str, template: Optional[str]) -> Optional[str]:
         return f"template is not a valid format string: {exc}"
     unknown = sorted(used - set(spec.placeholders))
     if unknown:
-        return (f"unknown placeholder(s) {', '.join(unknown)}; allowed: "
-                + ", ".join(spec.placeholders))
+        message = (f"unknown placeholder(s) {', '.join(unknown)}; allowed: "
+                   + ", ".join(spec.placeholders))
+        if name == "consolidate":
+            message += ("; escape literal JSON braces as {{ and }}; keep "
+                        "{proposals} as the placeholder")
+        return message
     missing = sorted(set(spec.placeholders) - used)
     if missing:
         return (f"missing required placeholder(s): {', '.join(missing)}")
+    if name == "consolidate":
+        if template.count("{proposals}") != 1:
+            return "consolidation prompt must include {proposals} exactly once"
+        required_keys = ('"understanding"', '"id"', '"asks"', '"groups"',
+                         '"member_ids"', '"relation"', '"successor_id"',
+                         '"conflicts"', '"why"')
+        missing_keys = [key for key in required_keys if key not in template]
+        if missing_keys:
+            return ("consolidation prompt must preserve the JSON response "
+                    f"keys: {', '.join(missing_keys)}")
     try:
         template.format(**spec.sample)
     except Exception as exc:  # noqa: BLE001
@@ -474,6 +483,6 @@ def catalog(conn) -> list[dict[str, Any]]:
             "placeholders": list(spec.placeholders),
             "default": spec.default,
             "override": override,
-            "effective": override or spec.default,
+            "effective": effective_template(conn, name),
         })
     return out

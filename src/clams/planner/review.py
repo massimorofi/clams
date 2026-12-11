@@ -18,14 +18,21 @@ def apply_event(conn, msg, msg_id: str, settings, *, gh_enabled: bool = False) -
 
     The caller XACKs only after this transaction commits.
     """
+    pending: list[tuple[str, str]] = []
     with immediate(conn):
         from ..db import repo_events as re_
         if re_.was_processed(conn, msg_id):
             return "dup"
-        status = _apply(conn, msg, settings, gh_enabled=gh_enabled)
+        status = _apply(conn, msg, settings, gh_enabled=gh_enabled,
+                        pending=pending)
         re_.mark_processed(conn, msg_id)
     if status == "applied" and msg.type == "task.result":
         _record_context_result(conn, msg, settings)
+    # terminal hooks run after the apply transaction commits, same convention
+    # as the context recording above: they make LLM round-trips and must not
+    # hold the write lock (see review_workflow / review_side_effects).
+    for wid, term in pending:
+        review_side_effects(conn, wid, settings, term)
     return status
 
 
@@ -57,7 +64,8 @@ def _record_context_result(conn, msg, settings) -> None:
         log.exception("context recording failed for task %s", msg.task_id)
 
 
-def _apply(conn, msg, settings, *, gh_enabled: bool) -> str:
+def _apply(conn, msg, settings, *, gh_enabled: bool,
+           pending: Optional[list] = None) -> str:
     t = msg.type
     if t == "executor.alive":
         repo_executors.upsert_alive(conn, msg.executor_id, msg.version,
@@ -193,8 +201,10 @@ def _apply(conn, msg, settings, *, gh_enabled: bool) -> str:
             projection.project_task_state(conn, msg.task_id,
                                           _repo_of(conn, msg.task_id),
                                           row["status"], msg.attempt)
-        review_workflow(conn, row["workflow_id"], settings,
-                        gh_enabled=gh_enabled)
+        term = review_workflow(conn, row["workflow_id"], settings,
+                               gh_enabled=gh_enabled)
+        if term is not None and pending is not None:
+            pending.append((row["workflow_id"], term))
         return "applied"
 
     log.warning("ignoring event type %s", t)
@@ -272,14 +282,37 @@ TERMINAL_WORKFLOW = ("done", "failed", "blocked", "cancelled")
 
 
 def review_workflow(conn, workflow_id: str, settings,
-                    *, gh_enabled: bool = False) -> None:
-    """Review a workflow, then run the terminal hooks once if it just became
-    terminal.
+                    *, gh_enabled: bool = False) -> Optional[str]:
+    """Review a workflow; report the terminal hooks the caller must run.
 
-    These fire on the non-terminal -> terminal transition and on nothing
-    else, so each runs exactly once however many times the review path runs
-    over a workflow (the core review below also returns early for an
-    already-terminal workflow):
+    Returns the workflow's terminal status when this call took it from
+    non-terminal to terminal — the hooks fire on that transition and on
+    nothing else, so each runs exactly once however many times the review
+    path runs over a workflow (the core review below also returns early for
+    an already-terminal workflow) — and ``None`` when nothing is pending.
+
+    A caller that wraps this in a transaction MUST then call
+    :func:`review_side_effects` with the returned status, after the
+    transaction commits. The hooks make LLM round-trips, and running them
+    inside the caller's ``BEGIN IMMEDIATE`` starves every other SQLite
+    writer for the whole round-trip (live finding: a postmortem analysis
+    held the write lock for minutes, failing the improvements queue passes
+    and the planner's own heartbeat).
+    """
+    before = repo_workflows.get_workflow(conn, workflow_id)
+    was_terminal = before is not None and before["status"] in TERMINAL_WORKFLOW
+    _review_workflow(conn, workflow_id, settings, gh_enabled=gh_enabled)
+    if was_terminal:
+        return None
+    after = repo_workflows.get_workflow(conn, workflow_id)
+    if after is None or after["status"] not in TERMINAL_WORKFLOW:
+        return None
+    return after["status"]
+
+
+def review_side_effects(conn, workflow_id: str, settings, status: str) -> None:
+    """The terminal hooks of :func:`review_workflow`, run after its
+    transaction commits.
 
     * on a transition into 'blocked': the Planner reviews the recorded
       ``block_reason`` and its 'how to move forward' reply is stored on the
@@ -291,17 +324,19 @@ def review_workflow(conn, workflow_id: str, settings,
       :func:`clams.context.promote.promote_workflow_memory`.
 
     All are best-effort: they never raise and can never change a workflow's
-    outcome.
+    outcome. They make LLM round-trips and must run with no write
+    transaction open (see :func:`review_workflow`); a stray open
+    transaction is logged as a warning rather than silently holding the
+    write lock across the round-trips.
     """
-    before = repo_workflows.get_workflow(conn, workflow_id)
-    was_terminal = before is not None and before["status"] in TERMINAL_WORKFLOW
-    _review_workflow(conn, workflow_id, settings, gh_enabled=gh_enabled)
-    if was_terminal:
-        return
-    after = repo_workflows.get_workflow(conn, workflow_id)
-    if after is None or after["status"] not in TERMINAL_WORKFLOW:
-        return
-    if after["status"] == "blocked":
+    try:
+        if conn.in_transaction:  # tripwire for callers that forgot to commit
+            log.warning("review side effects for workflow %s run inside an "
+                        "open transaction: the write lock will be held "
+                        "across the LLM round-trips", workflow_id)
+    except AttributeError:  # pragma: no cover - test doubles without the attr
+        pass
+    if status == "blocked":
         # the run just blocked: hand the recorded block_reason (blocking step
         # + cause) back to the Planner and store its 'how to move forward'
         # suggestion on the workflow record as planner_suggestion. Best-effort

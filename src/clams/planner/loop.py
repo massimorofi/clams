@@ -30,7 +30,8 @@ from . import dispatch as dispatch_mod
 from . import github_feedback
 from . import plan as plan_mod
 from . import reaper as reaper_mod
-from .review import apply_event, review_workflow, strand_dependents
+from .review import (apply_event, review_side_effects, review_workflow,
+                     strand_dependents)
 from .watchdog import Watchdog
 
 log = logging.getLogger("clams.loop")
@@ -190,9 +191,14 @@ class PlannerLoop:
             wid = wf["workflow_id"]
             with immediate(self.conn):
                 strand_dependents(self.conn, wid)
+                term = None
                 if repo_tasks.workflow_tasks_all_terminal(self.conn, wid):
-                    review_workflow(self.conn, wid, self.s,
-                                    gh_enabled=self.gh_client is not None)
+                    term = review_workflow(self.conn, wid, self.s,
+                                           gh_enabled=self.gh_client is not None)
+            # the terminal hooks make LLM round-trips: run them after the
+            # review transaction commits, never holding the write lock
+            if term is not None:
+                review_side_effects(self.conn, wid, self.s, term)
             n += 1
         return n
 

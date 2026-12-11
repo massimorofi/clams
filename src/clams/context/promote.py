@@ -24,15 +24,15 @@ already reached its verdict, so :func:`promote_workflow_memory` **never
 raises**: anything that goes wrong is logged and swallowed, never propagated
 to the planner.
 
-Transaction note: the planner calls this from inside ``apply_event``'s
-``BEGIN IMMEDIATE``, where ``learn``'s own ``immediate()`` would raise
-"cannot start a transaction within a transaction". :class:`_ReentrantConn`
-makes the provider's transaction control a no-op while an outer transaction
-is open, so the upsert joins the caller's transaction — the same discipline
-``clams.db.repo_improvements`` documents for writes made from inside the
-planner's transaction (a stray COMMIT there would end it early and break the
-planner's atomicity). Outside any transaction the statements pass through and
-``learn`` owns its own commit, exactly as before.
+Transaction note: the planner's terminal hooks run after the review
+transaction commits (``clams.planner.review.review_side_effects``), so
+``learn`` normally owns its own commit. The hooks are still reentrancy-safe:
+:class:`_ReentrantConn` swallows the provider's transaction control when an
+outer transaction happens to be open, so the upsert joins it instead of
+raising "cannot start a transaction within a transaction" — the same
+discipline ``clams.db.repo_improvements`` documents for writes made from
+inside the planner's transaction (a stray COMMIT there would end it early
+and break the planner's atomicity).
 """
 from __future__ import annotations
 
@@ -54,21 +54,30 @@ _CONVENTION_KINDS = ("convention", "decision")
 class _ReentrantConn:
     """Connection facade making ``immediate()`` reentrancy-safe.
 
-    When the underlying connection already holds a transaction, the
-    transaction-control statements (``BEGIN``/``COMMIT``/``ROLLBACK``) are
-    swallowed so the provider's upsert joins the caller's transaction; every
-    other statement passes through untouched. With no transaction open
+    The mode is decided once, at construction: when the underlying
+    connection already holds a transaction, the transaction-control
+    statements (``BEGIN``/``COMMIT``/``ROLLBACK``) are swallowed so the
+    provider's upsert joins the caller's transaction; every other statement
+    passes through untouched. With no transaction open at construction
     everything passes through and the provider commits as usual.
+
+    Deciding per-statement instead (re-reading ``in_transaction`` on every
+    call) is broken in the outside case: the provider's own ``BEGIN``
+    executes, which flips ``in_transaction`` to True, and its ``COMMIT`` is
+    then swallowed — leaving the transaction open on the caller's
+    connection. The mode must be the one observed before the provider's
+    first statement runs.
     """
 
-    __slots__ = ("_conn",)
+    __slots__ = ("_conn", "_outer_open")
 
     def __init__(self, conn: Any):
         self._conn = conn
+        self._outer_open = bool(conn.in_transaction)
 
     def execute(self, sql: str, parameters: Any = ()):  # noqa: ANN201
         head = (sql or "").strip().upper()
-        if self._conn.in_transaction and head.startswith(
+        if self._outer_open and head.startswith(
                 ("BEGIN", "COMMIT", "ROLLBACK")):
             return None
         return self._conn.execute(sql, parameters)
