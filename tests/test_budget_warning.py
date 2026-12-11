@@ -318,7 +318,12 @@ def test_warning_injected_into_next_prompt_when_near_budget(tmp_path, remote):
     # threshold 1000 chars; task 1's gate prints ~3000 (spilled)
     runner.transcript = TranscriptBudget(budget_chars=2000, warn_fraction=0.5)
 
-    big = _brief(run=[f'"{sys.executable}" -c "print(\'x\' * 3000)"'])
+    # gate commands must FAIL on the base HEAD (``test -f <file>`` before the
+    # real check): the pre-dispatch already-done gate auto-completes a task
+    # whose gate commands already pass on HEAD, which would skip the agent
+    # call this test exists to observe.
+    big = _brief(run=[
+        f'test -f a.py && "{sys.executable}" -c "print(\'x\' * 3000)"'])
     ev1 = _run_one(runner, bus, s, task_id="t1", brief=big)
     res1 = _results(ev1)[0]
     assert res1.outcome == "success", res1.evidence
@@ -329,7 +334,8 @@ def test_warning_injected_into_next_prompt_when_near_budget(tmp_path, remote):
     assert _run_check(res1)["output_chars"] == 3001
     assert runner.transcript.usage("sess-1") >= runner.transcript.threshold
 
-    ev2 = _run_one(runner, bus, s, task_id="t2", brief=_brief())
+    ev2 = _run_one(runner, bus, s, task_id="t2",
+                   brief=_brief(run=["test -f b.py"]))
     assert _results(ev2)[0].outcome == "success"
     prompt2 = fake.calls[1]["message"]
     assert WARNING_HEADER in prompt2, (
@@ -347,15 +353,19 @@ def test_normal_sized_output_never_triggers_the_warning(tmp_path, remote):
     fake = FakeClaudio([Step(action=commit_file("a.py")),
                         Step(action=commit_file("b.py"))])
     runner = ExecutorRunner(s, bus, fake, wt, context=FakeContext())
-    # generous budget: normal prompts + `echo CHECK_OK` stay far under it
+    # generous budget: normal prompts + the tiny `test -f` checks stay far
+    # under it (the checks gate on the agent's commit so the pre-dispatch
+    # already-done gate does not auto-complete the task)
     runner.transcript = TranscriptBudget(budget_chars=100_000,
                                          warn_fraction=0.8)
 
-    ev1 = _run_one(runner, bus, s, task_id="t1", brief=_brief())
+    ev1 = _run_one(runner, bus, s, task_id="t1",
+                   brief=_brief(run=["test -f a.py"]))
     assert _results(ev1)[0].outcome == "success"
     assert "output_chars" not in _run_check(_results(ev1)[0]), (
         "normal output must not spill")
-    ev2 = _run_one(runner, bus, s, task_id="t2", brief=_brief())
+    ev2 = _run_one(runner, bus, s, task_id="t2",
+                   brief=_brief(run=["test -f b.py"]))
     assert _results(ev2)[0].outcome == "success"
     for call in fake.calls:
         assert WARNING_HEADER not in call["message"], (
