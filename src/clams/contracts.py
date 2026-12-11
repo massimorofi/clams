@@ -154,6 +154,12 @@ class TaskCancel(_Base):
     task_id: str
     attempt: int = Field(ge=1)
     lease_token: str
+    # Cancellation carryover (executor.carryover): the runner needs the repo
+    # and workflow to locate the cancelled task's worktree and file its
+    # partial diff under the right scope. Optional with defaults so cancel
+    # messages already in flight before these fields existed still parse.
+    workflow_id: str = ""
+    repo: str = ""
 
 
 def integration_branch(workflow_id: str) -> str:

@@ -12,9 +12,16 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
+from clams import contracts
+from clams.bus import InMemoryBus
+from clams.claudio_client import ChatResponse
+from clams.config import Settings
+from clams.executor.evidence import EvidenceGate
+from clams.executor.runner import ExecutorRunner
 from clams.executor.worktree import WorktreeManager
 
 # Hermetic git: never depend on an ambient global/system gitconfig, nor on
@@ -149,3 +156,189 @@ def test_add_survives_unreachable_remote(origin, tmp_path):
 
     path, _ = wt.add("o/r", "t2", 1, "main")
     assert (path / "hello.txt").exists()
+
+
+# --------------------------------------------------------------------------
+# Regression: the seed is the branch's CURRENT HEAD, never a stale local ref.
+#
+# fetch() fast-forwards only the clone's checked-out branch, and only while
+# its working tree lets it. A dirty checkout whose incoming commits touch the
+# same files (a rogue agent editing the clone directly — the same poisoning
+# class as the abandoned-merge finding) blocks the fast-forward, and a base
+# branch the clone does not have checked out is never fast-forwarded at all.
+# In both cases ``worktree add ... <base_ref>`` used to branch from the stale
+# local ref: commits already on the branch were missing from the worktree,
+# invisible to the gate and to every successor. add() now resolves the seed
+# to the current branch HEAD (resolve_seed).
+# --------------------------------------------------------------------------
+
+
+def _advance_main_touching_tracked(seed, name="hello.txt", text="fixed upstream\n"):
+    """Push a commit that modifies a tracked file — the shape of upstream fix
+    that makes ``merge --ff-only`` refuse on a dirty clone checkout."""
+    (seed / name).write_text(text)
+    _git("add", ".", cwd=seed)
+    _git("commit", "-m", f"fix {name}", cwd=seed)
+    _git("push", "origin", "main", cwd=seed)
+
+
+def test_worktree_base_ref_equals_current_branch_head(origin, tmp_path):
+    """A dirty clone checkout blocks the fast-forward, freezing the local
+    base ref behind origin — the new worktree's base ref must still equal the
+    current branch HEAD, not the stale local ref."""
+    remote, seed = origin
+    wt = WorktreeManager(tmp_path / "work", remote_url_template=str(remote))
+    wt.add("o/r", "t1", 1, "main")
+    clone = wt.repo_dir("o/r")
+    (clone / "hello.txt").write_text("dirty scratch from a rogue agent\n")
+    _advance_main_touching_tracked(seed)
+    head = _git("rev-parse", "main", cwd=seed)  # == origin/main tip
+
+    # the fast-forward was indeed refused: the clone's local ref stayed stale
+    assert _git("rev-parse", "refs/heads/main", cwd=clone) != head
+
+    path, _ = wt.add("o/r", "t2", 1, "main")
+    assert wt.head_commit(path) == head
+    assert (path / "hello.txt").read_text() == "fixed upstream\n"
+
+
+def test_stale_local_branch_not_checked_out_resolves_to_head(origin, tmp_path):
+    """A base branch whose local ref exists but lags origin — and is not the
+    clone's checked-out branch, so fetch's fast-forward never touches it —
+    must still seed from the current branch HEAD."""
+    remote, seed = origin
+    wt = WorktreeManager(tmp_path / "work", remote_url_template=str(remote))
+    wt.add("o/r", "t1", 1, "main")
+    clone = wt.repo_dir("o/r")
+    _git("fetch", "origin", cwd=clone)
+    _git("branch", "release", "origin/main", cwd=clone)  # local ref at C0
+    _git("checkout", "-b", "release2", cwd=seed)
+    (seed / "rel.txt").write_text("release work\n")
+    _git("add", ".", cwd=seed)
+    _git("commit", "-m", "release work", cwd=seed)
+    _git("push", "origin", "release2:release", cwd=seed)
+    head = _git("rev-parse", "release2", cwd=seed)  # == origin/release tip
+
+    path, _ = wt.add("o/r", "t2", 1, "release")
+    assert wt.head_commit(path) == head
+    assert (path / "rel.txt").exists()
+
+
+def test_committed_file_visible_to_commit_gate(origin, tmp_path):
+    """A file committed on the branch is present in the base task's worktree
+    and seen by the commit gate: the gate evaluates against the seed HEAD,
+    so the upstream commit is neither charged to the task's diff nor credited
+    as the task's own commit — only the task's work counts."""
+    remote, seed = origin
+    wt = WorktreeManager(tmp_path / "work", remote_url_template=str(remote))
+    wt.add("o/r", "t1", 1, "main")
+    clone = wt.repo_dir("o/r")
+    (clone / "hello.txt").write_text("dirty scratch\n")  # blocks the ff
+    _advance_main_touching_tracked(seed)
+
+    path, _ = wt.add("o/r", "t2", 1, "main")
+    # the file committed on the branch is present in the worktree
+    assert (path / "hello.txt").read_text() == "fixed upstream\n"
+
+    # the agent does its work on top of the current HEAD
+    (path / "agent.py").write_text("print('work')\n")
+    _git("add", ".", cwd=path)
+    _git("commit", "-m", "task work", cwd=path)
+
+    seed_head = _git("rev-parse", "main", cwd=seed)
+    gate = EvidenceGate(wt)
+    # exactly how the runner now calls the gate for a base task: the baseline
+    # is the seed HEAD the worktree was branched from, not the stale ref name
+    ev = gate.run(path, {"run": ["test -f hello.txt"], "writable": ["*.py"]},
+                  seed_head, scope_base=seed_head)
+    assert ev["passed"], ev["reason"]
+    commits = [c for c in ev["checks"] if c["check"] == "commits"][0]
+    assert commits["count"] == 1  # only the task's own commit, not upstream's
+    assert ev["changed_files"] == ["agent.py"]
+    assert ev["changed_files_vs_base"] == ["agent.py"]
+
+
+# --------------------------------------------------------------------------
+# Regression through the real dispatch path: the RUNNER must hand the commit
+# gate the seed HEAD, not the base ref name. The tests above call
+# EvidenceGate.run directly; this one drives ExecutorRunner end-to-end (fake
+# agent, in-memory bus) so the wiring — worktree seeded from the current
+# branch HEAD, gate baseline = that seed HEAD — is covered, not just the
+# gate's behaviour when handed the right baseline.
+# --------------------------------------------------------------------------
+
+
+class _FakeAgent:
+    """Scripted Claudio: commits one file in the dispatched worktree."""
+
+    def __init__(self, action):
+        self.action = action
+
+    def chat(self, message, session_id=None, approval_mode=None,
+             workspace_dir=None, timeout=None):
+        self.action(Path(workspace_dir))
+        return ChatResponse(run_id="r1", session_id=session_id or "s1",
+                            final_output="done the work", usage={})
+
+
+def test_runner_gates_base_task_against_seed_head(origin, tmp_path):
+    """A base task dispatched while the clone's local base ref lags the branch
+    tip: its worktree is seeded from the current HEAD (the run check sees the
+    file committed on the branch), and the commit gate evaluates against that
+    seed HEAD — the upstream commit is neither charged to the task's diff nor
+    credited as the task's own commit."""
+    remote, seed = origin
+    s = Settings(_env_file=None, heartbeat_interval_s=1,
+                 executor_alive_interval_s=0,
+                 work_root=str(tmp_path / "run"), db_path=str(tmp_path / "c.db"))
+    bus = InMemoryBus()
+    bus.ensure_group(s.stream_tasks, s.group_executors)
+    wt = WorktreeManager(s.work_root, remote_url_template=str(remote))
+    wt.add("o/r", "warm", 1, "main")  # clone exists at the initial commit
+    clone = wt.repo_dir("o/r")
+    (clone / "hello.txt").write_text("dirty scratch\n")  # blocks the ff
+
+    # upstream fix on main: touches the dirtied tracked file (so the clone's
+    # fast-forward is refused and its local ref stays stale) and adds a file
+    # the task's gate command depends on
+    (seed / "hello.txt").write_text("fixed upstream\n")
+    (seed / "fix.txt").write_text("fix on main\n")
+    _git("add", ".", cwd=seed)
+    _git("commit", "-m", "fix: upstream", cwd=seed)
+    _git("push", "origin", "main", cwd=seed)
+    seed_head = _git("rev-parse", "main", cwd=seed)
+    assert _git("rev-parse", "refs/heads/main", cwd=clone) != seed_head
+
+    # the gate demands both the upstream file (proving the seed carried it)
+    # and the task's own deliverable: with only fix.txt the pre-dispatch
+    # already-done detector would auto-complete the task on the seeded tree
+    # and the commit gate would never run
+    brief = contracts.Brief(
+        objective="prove the upstream fix is visible",
+        acceptance="fix.txt present; task commits its own file",
+        run=["test -f fix.txt", "test -f agent.py"],
+        writable=["*.py"], repo="o/r", base_ref="main")
+    msg = contracts.TaskDispatch(task_id="t2", workflow_id="w1", attempt=1,
+                                 lease_token="L1", brief=brief)
+    bus.publish(s.stream_tasks, contracts.dump_message(msg))
+
+    def agent(ws: Path):
+        (ws / "agent.py").write_text("print('work')\n")
+        _git("add", ".", cwd=ws)
+        _git("commit", "-m", "task work", cwd=ws)
+
+    runner = ExecutorRunner(s, bus, _FakeAgent(agent), wt)
+    got = bus.read(s.stream_tasks, s.group_executors, "e1", count=1)
+    runner._handle(got[0])
+
+    bus.ensure_group(s.stream_events, "testgrp")
+    events = [contracts.parse_message(d.payload)
+              for d in bus.read(s.stream_events, "testgrp", "t", count=50)]
+    res = [e for e in events if e.type == "task.result"][-1]
+    assert res.outcome == "success", res.evidence
+    ev = res.evidence
+    assert ev["passed"] is True, ev["reason"]
+    commits = [c for c in ev["checks"] if c["check"] == "commits"][0]
+    assert commits["count"] == 1  # the task's own commit only, not upstream's
+    assert commits["baseline"] == seed_head  # gate measured from the seed HEAD
+    assert ev["changed_files"] == ["agent.py"]

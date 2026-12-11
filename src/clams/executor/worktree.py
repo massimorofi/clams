@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path, PurePosixPath
-from typing import Optional
+from typing import Any, Optional
 
 from ..context.workspace import WORKSPACE_PREFIX
 from .provision import warm_dependency_cache
@@ -208,6 +208,13 @@ def _run(args: list[str], cwd: Optional[Path] = None,
     return proc.stdout
 
 
+def empty_diff_summary() -> dict[str, Any]:
+    """The zero-change diff summary — the shape every consumer can index
+    without None checks (also the fallback when git cannot be read)."""
+    return {"changed_files": [], "added": [], "modified": [], "deleted": [],
+            "file_count": 0}
+
+
 class WorktreeManager:
     def __init__(self, work_root: str | Path,
                  remote_url_template: str = "https://github.com/{repo}.git",
@@ -317,6 +324,32 @@ class WorktreeManager:
             log.warning("fast-forward of %s (%s) failed: %s",
                         head or "HEAD", repo, exc)
 
+    def resolve_seed(self, repo: str, base_ref: str) -> str:
+        """The commit a new worktree must branch from: the *current* HEAD of
+        ``base_ref``, not whatever the clone's local ref happens to hold.
+
+        ``fetch`` fast-forwards only the clone's checked-out branch, and only
+        while its working tree lets it — a dirty checkout whose incoming
+        commits touch the same files, or a base branch the clone does not
+        have checked out, leaves the local ref behind the remote tip. A
+        worktree cut from that stale ref silently starts from an old commit:
+        files already merged to the branch are missing for the agent and its
+        gate, and every successor inherits the gap. When the fetched remote
+        tip is a strict descendant of the local ref, seed from the remote
+        tip; a diverged or local-only ref is left alone (retry seeds,
+        integration refs, and the diverged-clone contract all rely on the
+        local tip winning). Anything that is not a plain branch name (a SHA,
+        a tag, a task branch) falls back to its own resolution, and an
+        unresolvable ref is returned verbatim so ``worktree add`` reports it.
+        """
+        clone = self.repo_dir(repo)
+        local = self._ref_sha(clone, f"refs/heads/{base_ref}")
+        remote = self._ref_sha(clone, f"refs/remotes/origin/{base_ref}")
+        if remote and remote != local and (
+                local is None or self._is_ancestor(clone, local, remote)):
+            return remote
+        return local or self._ref_sha(clone, base_ref) or base_ref
+
     # --------------------------------------------------------------- worktree
     @staticmethod
     def workflow_name(workflow_id: str) -> str:
@@ -365,6 +398,10 @@ class WorktreeManager:
         commits the shared session just made. When the tree is present it is
         returned untouched; only a first-time workspace is branched off
         ``base_ref`` (which is the workflow checkpoint when one is known).
+
+        A new tree is branched from the *resolved* seed — the current HEAD of
+        ``base_ref`` (see :meth:`resolve_seed`) — never from a clone-local ref
+        that has fallen behind the branch tip.
         """
         clone = self.ensure_clone(repo, base_ref)
         path = self.worktree_path(repo, task_id, attempt, name=name)
@@ -390,7 +427,13 @@ class WorktreeManager:
             _run(["git", "branch", "-D", branch], cwd=clone)
         except GitError:
             pass
-        _run(["git", "worktree", "add", str(path), "-b", branch, base_ref],
+        # Branch from the resolved seed: the current HEAD of base_ref. The
+        # clone's local ref can lag the branch tip (dirty checkout blocks the
+        # fast-forward, or base_ref is not the checked-out branch), and a tree
+        # cut from that stale ref hides commits already on the branch from
+        # the agent, its gate, and every successor.
+        seed = self.resolve_seed(repo, base_ref)
+        _run(["git", "worktree", "add", str(path), "-b", branch, seed],
              cwd=clone)
         self._scrub_remote(path)
         # the agent commits into the shared object store and the worktree's
@@ -436,8 +479,14 @@ class WorktreeManager:
         cutoff = time.time() - max_age_hours * 3600
         if not self.work_root.exists():
             return 0
+        from .carryover import CARRYOVER_DIRNAME
         for proj in self.work_root.iterdir():
             if not proj.is_dir():
+                continue
+            if proj.name == CARRYOVER_DIRNAME:
+                # cancellation-carryover patch store (executor.carryover),
+                # not a project dir: its files are consumed by successors,
+                # never aged out here
                 continue
             removed = False
             for wt in proj.iterdir():
@@ -481,6 +530,52 @@ class WorktreeManager:
             base = base_ref
         out = _run(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=path)
         return [l for l in out.splitlines() if l.strip()]
+
+    def diff_summary(self, path: Path, base_ref: str) -> dict[str, Any]:
+        """Per-task diff summary: the files the commits changed, classified
+        added / modified / deleted.
+
+        ``changed_files`` is the flat path list the scope check needs; this
+        is the *what happened to each path* view for the task record. A
+        non-empty commit records its changed paths under the bucket matching
+        git's status (``A`` added, ``D`` deleted, ``M``/``T`` modified); an
+        empty commit (``git commit --allow-empty``) changes nothing, so every
+        list is empty — the emptiness is the evidence, not a gap. A rename
+        accounts for both sides (old path deleted, new path added); a copy
+        adds only the destination (the source survives).
+        """
+        try:
+            base = _run(["git", "merge-base", "HEAD", base_ref],
+                        cwd=path).strip()
+        except GitError:
+            base = base_ref
+        out = _run(["git", "diff", "--name-status", f"{base}...HEAD"],
+                   cwd=path)
+        summary = empty_diff_summary()
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            status, src = parts[0][:1], parts[1]
+            if status == "A":
+                summary["added"].append(src)
+            elif status == "D":
+                summary["deleted"].append(src)
+            elif status == "R" and len(parts) > 2:
+                # rename: the old path is gone, the new one appears
+                summary["deleted"].append(src)
+                summary["added"].append(parts[2])
+            elif status == "C" and len(parts) > 2:
+                # copy: only the destination is new, the source survives
+                summary["added"].append(parts[-1])
+            else:  # M, T and anything unexpected: changed in place
+                summary["modified"].append(src)
+        summary["changed_files"] = (summary["added"] + summary["modified"]
+                                    + summary["deleted"])
+        summary["file_count"] = len(summary["changed_files"])
+        return summary
 
     def commits_ahead(self, path: Path, base_ref: str) -> int:
         try:
@@ -641,6 +736,61 @@ class WorktreeManager:
              cwd=clone)
         return merged
 
+    # ------------------------------------------- pre-landing conflict check
+    def _merge_tree_check(self, clone: Path, ours: str,
+                          theirs: str) -> tuple[list[str], str]:
+        """Dry-run the merge of `theirs` onto `ours` with ``git merge-tree``.
+
+        merge-tree merges entirely in the object store: no worktree is
+        created, no branch moves, nothing is pushed — which is what makes it
+        usable as a check *before* landing. Exit 0 means the merge would be
+        clean; exit 1 means it would conflict and the ``--name-only`` output
+        lists the conflicted paths followed by git's own ``CONFLICT (...)``
+        lines. Anything else — a missing ref, or a git too old for
+        ``--write-tree`` — returns "no conflicts" so callers fall back to
+        attempting the real merge: the check is an early warning, never a
+        new hard dependency.
+        """
+        if not (self._ref_sha(clone, ours) and self._ref_sha(clone, theirs)):
+            return [], ""
+        proc = subprocess.run(
+            ["git", "merge-tree", "--write-tree", "--name-only", ours, theirs],
+            cwd=str(clone), capture_output=True, text=True, env=trust_env())
+        if proc.returncode == 1:
+            files: list[str] = []
+            for line in proc.stdout.splitlines()[1:]:  # line 0: tree oid
+                if not line.strip():
+                    break  # the conflicted-path list ends at the first blank
+                files.append(line.strip())
+            # exit 1 with no parsable paths is inconclusive, not a conflict:
+            # let the real merge be the judge.
+            return (files, proc.stdout) if files else ([], "")
+        if proc.returncode != 0:
+            log.warning("merge-tree dry run in %s (%s vs %s) inconclusive "
+                        "(exit %d): %s", clone, ours, theirs,
+                        proc.returncode,
+                        (proc.stderr or proc.stdout).strip()[:200])
+        return [], ""
+
+    def pre_land_conflicts(self, repo: str, integration_ref: str,
+                           base_ref: str) -> list[str]:
+        """Paths on which landing `integration_ref` onto the current
+        `base_ref` tip would conflict, checked against the clone's refs as
+        they are now (callers that want the live tip fetch first —
+        ``merge_to_base`` does).
+
+        Empty means "would merge cleanly" *or* "could not tell"; callers
+        treat empty as proceed, exactly the pre-check behaviour.
+        """
+        clone = self.repo_dir(repo)
+        if not (clone / ".git").exists():
+            return []
+        start = base_ref
+        if self._ref_sha(clone, f"refs/remotes/origin/{base_ref}"):
+            start = f"origin/{base_ref}"
+        files, _raw = self._merge_tree_check(clone, start, integration_ref)
+        return files
+
     def merge_to_base(self, repo: str, integration_ref: str,
                       base_ref: str) -> str:
         """Merge `integration_ref` into `base_ref` and push it. Returns the sha
@@ -656,6 +806,12 @@ class WorktreeManager:
         branch, because a checked-out local branch is never fast-forwarded by
         ``fetch`` and would silently merge into a stale tip.
 
+        Before anything is checked out, a ``git merge-tree`` dry run against
+        the freshly fetched base tip detects a conflicted landing early: the
+        GitError it raises carries git's own CONFLICT lines, so the planner's
+        conflict path (``_conflict_files`` → question / agent resolution)
+        flags it without a real merge ever being attempted.
+
         Raises GitError on a conflict or a rejected push (a protected base
         branch, for instance). Nothing changes in that case: the merge is
         aborted and nothing is pushed.
@@ -666,6 +822,12 @@ class WorktreeManager:
         start = base_ref
         if self._ref_sha(clone, f"refs/remotes/origin/{base_ref}"):
             start = f"origin/{base_ref}"
+        files, raw = self._merge_tree_check(clone, start, integration_ref)
+        if files:
+            raise GitError(
+                f"git merge-tree pre-land check: merging {integration_ref} "
+                f"into {base_ref} would conflict; nothing was merged or "
+                f"pushed\n{raw.strip()[:500]}")
         path = self.work_root / _slug(repo) / "integrate-base"
         if path.exists():
             shutil.rmtree(path, ignore_errors=True)
