@@ -145,3 +145,36 @@ def test_scope_violations_survive_trimming():
     msg = json.loads(payload)
     dumped = json.dumps(msg["evidence"])
     assert "violations" in dumped and "violation_count" in dumped
+
+
+def test_spill_artifact_path_survives_output_shrinking():
+    """871aa4f's spill guarantee: when the ladder shrinks oversized evidence,
+    it cuts `output_tail` but must keep `output_artifact` and `output_chars`
+    on every check, so the full command output stays recoverable from the
+    durable artifact even in a trimmed transcript. (The last-resort stages
+    that discard checks entirely never carried the artifact path; this pins
+    the shrinking stages, which are what a spilled-output run reaches.)"""
+    r = _runner()
+    artifact = "/work/.clams-output-spill/run0-abc123def456.txt"
+    ev = {"passed": False, "reason": "run: exit 2",
+          "checks": [{"check": "run", "cmd": f"pytest file{i}.py -q",
+                      "exit": 2, "ok": False,
+                      "output_tail": "E collection error line\n" * 200,
+                      "output_chars": 2600,
+                      "output_artifact": f"{artifact}{i}"}
+                     for i in range(30)]}
+    r._emit_result(_dispatch(), "failed", session_ref="s", branch="b",
+                   evidence=ev, log_tail="z" * 50_000)
+    stream, payload = r.bus.published[0]
+    assert len(payload.encode()) <= contracts.MAX_PAYLOAD_BYTES
+    msg = json.loads(payload)
+    assert msg["evidence"].get("trimmed")
+    # checks survived the shrink, so each failing command still points at
+    # its full output
+    checks = msg["evidence"]["checks"]
+    assert len(checks) == 30
+    for i, c in enumerate(checks):
+        assert c["output_artifact"] == f"{artifact}{i}"
+        assert c["output_chars"] == 2600
+        # the excerpt was shrunk (or dropped) but the pointer stayed whole
+        assert len(c.get("output_tail", "")) <= 303
