@@ -1,3 +1,6 @@
+# Clams executor agent config - tracked seed template.
+# Rendered by `clams-admin` into config/agents/generated/executor-N/config.yaml;
+# edit this file and re-render rather than editing the generated output.
 server:
   host: 0.0.0.0
   port: 8100
