@@ -706,10 +706,14 @@ CONFIG_CLASS_ERRORS = ("claudio:auth", "claudio:config", "infra:config",
 #: (or a toolchain-aware replan) can supply it.
 ENV_CLASS_ERRORS = repo_attempts.ENV_CLASS_ERRORS
 
-#: the shell's "command not found" status; mirrors
-#: ``executor.evidence.ENV_EXIT_CODE`` (the repo layer never imports the
-#: executor, which is DB-free by design).
-ENV_EXIT_CODE = 127
+#: the shell's "command not found" status. The value lives in exactly one
+#: module — :mod:`clams.taxonomy`, the shared env/infra-vs-task classification
+#: (#519) — and is imported, not re-declared: a bare ``127`` here would be a
+#: second inline copy of the classification, silently free to drift. The old
+#: "never import the executor" rationale does not apply: ``clams.taxonomy``
+#: is a dependency-free leaf module (stdlib only), so the repo layer can
+#: share the single source without touching the executor.
+from ..taxonomy import ENV_EXIT_CODE
 
 
 def environment_root_cause(result: Optional[dict[str, Any]],
