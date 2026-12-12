@@ -4,19 +4,25 @@ Acceptance surface pinned here:
 * a ``/status`` message executes ``clamsctl status`` directly and its
   output is returned to the chat with the planner/LLM never invoked;
 * ``/help`` lists the available commands;
-* an unknown slash command is answered with the command help list;
-* a plain non-slash message is still routed to the planner unchanged.
+* an unknown slash command (``/foo``) is answered with the command help
+  list and never reaches the planner;
+* a plain non-slash message is still routed to the planner unchanged;
+* every clamsctl subcommand the map references appears in clamsctl's own
+  help output.
 
 Offline by construction: the command runner, the planner forwarder and
 the delivery callback are injectable seams. The two tests that exercise
 the real runner use a trivial ``python3`` argv (and a guaranteed-missing
-program), never clamsctl or Docker. One contract test only *reads* the
-repo-root ``clamsctl`` script to verify every mapped subcommand exists.
+program), never clamsctl or Docker. The two clamsctl contract tests
+verify every mapped subcommand exists: one *reads* the repo-root
+``clamsctl`` script's ``case`` labels, the other runs the script's
+usage/help branch (no Docker needed) and greps its output.
 """
 from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 
 from clams.channels.claudio_telegram import (
     SLASH_COMMANDS,
@@ -114,6 +120,19 @@ def test_telegram_unknown_slash_command_replies_with_the_help_list():
     assert deliver.calls == [(12, command_help_text())]
 
 
+def test_telegram_unknown_foo_gets_help_text_and_never_reaches_planner():
+    """Acceptance (c) literal: '/foo' returns the help text, planner untouched."""
+    runner, planner, deliver = _Recorder(), _Recorder(), _Recorder()
+    ch = _channel(runner=runner, planner=planner, deliver=deliver)
+
+    res = ch.handle_inbound("/foo", chat_id=12)
+
+    assert res["routed"] == "unknown_command"
+    assert res["reply"] == command_help_text()
+    assert planner.calls == [] and runner.calls == []
+    assert deliver.calls == [(12, command_help_text())]
+
+
 # ------------------------------------------------------------ command table
 def test_telegram_slash_table_maps_minimum_commands_to_clamsctl():
     """The table is the allowlist: fixed clamsctl argvs, nothing else."""
@@ -151,6 +170,23 @@ def test_telegram_every_slash_command_maps_to_a_real_clamsctl_subcommand():
         assert argv[1] in implemented, (
             f"{cmd} maps to clamsctl {argv[1]!r}, which clamsctl does not "
             f"implement (has: {sorted(implemented)})")
+
+
+def test_telegram_every_slash_command_appears_in_clamsctl_help_output():
+    """Acceptance (e) literal: every mapped subcommand word appears in the
+    usage/help output the real ``clamsctl`` script itself prints.
+
+    The script's catch-all branch prints the usage line and exits 1 before
+    any Docker check, so this runs the CLI's own help surface offline."""
+    script = pathlib.Path(__file__).resolve().parents[2] / "clamsctl"
+    proc = subprocess.run([str(script), "--help"], capture_output=True,
+                          text=True, timeout=10)
+    usage = proc.stdout + proc.stderr
+    assert "Usage: clamsctl" in usage
+    for cmd, argv in SLASH_COMMANDS.items():
+        assert re.search(rf"\b{re.escape(argv[1])}\b", usage), (
+            f"{cmd} maps to clamsctl {argv[1]!r}, which does not appear in "
+            f"clamsctl's own help output:\n{usage}")
 
 
 def test_telegram_tasks_and_workflows_commands_run_mapped_clamsctl_without_planner():
