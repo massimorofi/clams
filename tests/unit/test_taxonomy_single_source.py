@@ -55,6 +55,7 @@ CLASSIFICATION_SYMBOLS = (
     "register_failure_mode",
     # error-code vocabulary (#519): the strings the classification matches on
     "ERROR_CODE_GATE_MISSING_TOOL",
+    "ERROR_CODE_GATE_INCONCLUSIVE",
     "ERROR_CODE_CLAUDIO_CONFIG",
     "ERROR_CODE_INFRA_CONFIG",
     "ERROR_CODE_BUDGET_LIMIT",
@@ -206,6 +207,64 @@ def test_taxonomy_single_source_no_bare_exit_code_literals_in_gate_modules():
         "gate/postmortem modules must compare exit codes through "
         "taxonomy.ENV_EXIT_CODE / taxonomy.HARNESS_KILL_EXIT, not bare "
         f"literals: {sorted(set(offenders))}"
+    )
+
+
+#: the dispatch DB layer binds ``ENV_EXIT_CODE`` from the taxonomy (#519)
+#: instead of mirroring the value, so its decision sites are held to the
+#: same no-bare-literals rule as the gate path.
+DB_LAYER_MODULES = (
+    SRC / "db" / "repo_tasks.py",
+    SRC / "db" / "repo_attempts.py",
+)
+
+
+def test_taxonomy_single_source_no_bare_exit_code_literals_in_db_layer():
+    """The DB layer compares exit codes through the taxonomy, not bare values.
+
+    ``repo_tasks.py`` used to define ``ENV_EXIT_CODE = 127`` as a
+    hand-maintained mirror of the gate's value; it now imports the symbol
+    from :mod:`clams.taxonomy`. The definition scan above already forbids
+    re-defining the symbol anywhere else — this pin forbids the subtler
+    regression of re-inlining the *value* at a DB decision site, where a
+    taxonomy change would silently fail to propagate.
+    """
+    classification_codes = (taxonomy.ENV_EXIT_CODE, taxonomy.HARNESS_KILL_EXIT)
+    offenders = []
+    for path in DB_LAYER_MODULES:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            for operand in (node.left, *node.comparators):
+                if (isinstance(operand, ast.Constant)
+                        and type(operand.value) is int
+                        and operand.value in classification_codes):
+                    offenders.append(f"{path.name}:{node.lineno}")
+    assert not offenders, (
+        "db-layer modules must compare exit codes through "
+        "taxonomy.ENV_EXIT_CODE / taxonomy.HARNESS_KILL_EXIT, not bare "
+        f"literals: {sorted(set(offenders))}"
+    )
+
+
+def test_taxonomy_single_source_db_layer_imports_the_one_module():
+    """``db/repo_tasks.py`` binds ENV_EXIT_CODE from clams.taxonomy directly.
+
+    Absence of a bare literal is not enough: the module must actually take
+    the value from the single shared source, so the root-cause sentence it
+    renders can never drift from what the gate recorded.
+    """
+    tree = ast.parse((SRC / "db" / "repo_tasks.py").read_text(encoding="utf-8"),
+                     filename=str(SRC / "db" / "repo_tasks.py"))
+    imported: set[str] = set()
+    for node in tree.body:
+        if (isinstance(node, ast.ImportFrom) and node.module == "taxonomy"
+                and node.level == 2):  # ``from ..taxonomy import ...``
+            imported.update(alias.name for alias in node.names)
+    assert "ENV_EXIT_CODE" in imported, (
+        "db/repo_tasks.py must import ENV_EXIT_CODE from ..taxonomy; "
+        f"imports from ..taxonomy: {sorted(imported)}"
     )
 
 
