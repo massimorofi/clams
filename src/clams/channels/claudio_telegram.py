@@ -291,19 +291,31 @@ def is_secret_field(name: str) -> bool:
 #: to. This table *is* the allowlist: message text never reaches argv, so no
 #: free-form input can influence what is executed. Commands outside the table
 #: are answered with :func:`command_help_text`, never forwarded to the planner.
+#:
+#: Every second argv word must be a subcommand the repo-root ``clamsctl``
+#: script actually implements (its ``case`` labels) — clamsctl is outside this
+#: module's writable scope, so the mapping adapts to the CLI, never the
+#: reverse. ``clamsctl`` has no ``tasks``/``workflows`` subcommands; the
+#: task/workflow views come from the two read-only reports that do exist:
+#: ``monitor`` (ready backlog, running/dispatched tasks, gate failures) and
+#: ``status`` (container health plus the planner snapshot with workflow and
+#: task counts by status). The contract is pinned by
+#: tests/unit/test_telegram_slash_commands.py against the real script.
 SLASH_COMMANDS: dict[str, tuple[str, ...]] = {
     "/status": ("clamsctl", "status"),
-    "/tasks": ("clamsctl", "tasks"),
-    "/workflows": ("clamsctl", "workflows"),
+    "/tasks": ("clamsctl", "monitor"),
+    "/workflows": ("clamsctl", "status"),
     "/logs": ("clamsctl", "logs"),
 }
 
 #: One-line descriptions for the in-chat help list (every
-#: :data:`SLASH_COMMANDS` key plus ``/help`` itself).
+#: :data:`SLASH_COMMANDS` key plus ``/help`` itself). ``command_help_text``
+#: appends the actual clamsctl subcommand run, so the help never advertises
+#: a command that does not exist.
 SLASH_COMMAND_HELP = {
     "/status": "container + planner status",
-    "/tasks": "current tasks",
-    "/workflows": "current workflows",
+    "/tasks": "task backlog and running/dispatched tasks",
+    "/workflows": "workflow counts by status",
     "/logs": "recent service logs",
     "/help": "show this command list",
 }

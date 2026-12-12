@@ -10,9 +10,13 @@ Acceptance surface pinned here:
 Offline by construction: the command runner, the planner forwarder and
 the delivery callback are injectable seams. The two tests that exercise
 the real runner use a trivial ``python3`` argv (and a guaranteed-missing
-program), never clamsctl or Docker.
+program), never clamsctl or Docker. One contract test only *reads* the
+repo-root ``clamsctl`` script to verify every mapped subcommand exists.
 """
 from __future__ import annotations
+
+import pathlib
+import re
 
 from clams.channels.claudio_telegram import (
     SLASH_COMMANDS,
@@ -74,6 +78,12 @@ def test_telegram_help_lists_the_available_commands():
 
     for cmd in ("/status", "/tasks", "/workflows", "/logs", "/help"):
         assert cmd in res["reply"]
+    # the help names the clamsctl subcommand actually run — never a word
+    # clamsctl does not implement
+    for shown in ("clamsctl status", "clamsctl monitor", "clamsctl logs"):
+        assert shown in res["reply"]
+    assert "clamsctl tasks" not in res["reply"]
+    assert "clamsctl workflows" not in res["reply"]
     assert res["routed"] == "help"
     assert res["reply"] == command_help_text()
     assert runner.calls == [] and planner.calls == []
@@ -106,10 +116,58 @@ def test_telegram_unknown_slash_command_replies_with_the_help_list():
 
 # ------------------------------------------------------------ command table
 def test_telegram_slash_table_maps_minimum_commands_to_clamsctl():
-    for cmd in ("/status", "/tasks", "/workflows", "/logs"):
-        assert cmd in SLASH_COMMANDS
-        argv = SLASH_COMMANDS[cmd]
-        assert argv[0] == "clamsctl" and argv[1] == cmd[1:]
+    """The table is the allowlist: fixed clamsctl argvs, nothing else."""
+    assert SLASH_COMMANDS == {
+        "/status": ("clamsctl", "status"),
+        "/tasks": ("clamsctl", "monitor"),
+        "/workflows": ("clamsctl", "status"),
+        "/logs": ("clamsctl", "logs"),
+    }
+
+
+def _clamsctl_subcommands() -> set[str]:
+    """The subcommand words the repo-root ``clamsctl`` script implements.
+
+    Parses the ``case`` labels of the real script (``  start)``,
+    ``  pause|resume)``, ...), so the contract is checked against the CLI as
+    it actually is, not against a remembered list.
+    """
+    script = pathlib.Path(__file__).resolve().parents[2] / "clamsctl"
+    words: set[str] = set()
+    for line in script.read_text().splitlines():
+        match = re.match(r"^  ([a-z][a-z_|]+)\)", line)
+        if match:
+            words.update(match.group(1).split("|"))
+    return words
+
+
+def test_telegram_every_slash_command_maps_to_a_real_clamsctl_subcommand():
+    """Regression: no slash command may map to a clamsctl subcommand that
+    ``clamsctl`` does not implement (it has no ``tasks``/``workflows``)."""
+    implemented = _clamsctl_subcommands()
+    assert {"status", "logs", "monitor"} <= implemented  # parser sanity
+    for cmd, argv in SLASH_COMMANDS.items():
+        assert argv[0] == "clamsctl"
+        assert argv[1] in implemented, (
+            f"{cmd} maps to clamsctl {argv[1]!r}, which clamsctl does not "
+            f"implement (has: {sorted(implemented)})")
+
+
+def test_telegram_tasks_and_workflows_commands_run_mapped_clamsctl_without_planner():
+    """/tasks and /workflows execute their fixed clamsctl argv directly and
+    reply with the output; the planner/LLM is never invoked."""
+    for cmd, argv in (("/tasks", ("clamsctl", "monitor")),
+                      ("/workflows", ("clamsctl", "status"))):
+        runner = _Recorder({"output": f"report for {argv[1]}", "exit_code": 0})
+        planner, deliver = _Recorder(), _Recorder()
+        ch = _channel(runner=runner, planner=planner, deliver=deliver)
+
+        res = ch.handle_inbound(cmd, chat_id=12)
+
+        assert runner.calls == [(argv,)]
+        assert planner.calls == []                  # LLM never invoked
+        assert res["routed"] == "command" and res["argv"] == argv
+        assert deliver.calls == [(12, f"report for {argv[1]}")]
 
 
 def test_telegram_parse_slash_command_classifies_messages():
