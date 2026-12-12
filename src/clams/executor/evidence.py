@@ -64,9 +64,10 @@ from ..contracts import is_vacuous_check
 # The names are re-exported here (``from .evidence import ...``) for every
 # existing consumer — gate_verdict, the executor runner, the DB layer mirrors.
 from ..taxonomy import (  # noqa: F401
-    ENV_EXIT_CODE, FAILURE_CLASSES, FAILURE_CODE, FAILURE_ENVIRONMENT,
-    FAILURE_INCONCLUSIVE, HARNESS_KILL_EXIT, classify_gate_failure,
-    classify_harness_kill, is_environment_failure)
+    ENV_EXIT_CODE, ENV_ROOT_CAUSE_PREFIX, ERROR_CODE_GATE_MISSING_TOOL,
+    FAILURE_CLASSES, FAILURE_CODE, FAILURE_ENVIRONMENT, FAILURE_INCONCLUSIVE,
+    HARNESS_KILL_EXIT, classify_gate_failure, classify_harness_kill,
+    is_environment_failure)
 from ..taxonomy import MISSING_TOOL_RE as _MISSING_TOOL_RE
 from ..gate_baseline import annotate_verdict_with_baseline
 from ..gate_env_setup import frontend_gate_commands, setup_gate_environment
@@ -77,14 +78,13 @@ from .scope import check_scope
 from .worktree import (WorktreeManager, empty_diff_summary,
                        filter_regenerated_dirt)
 
-#: error_code the runner reports for an environment gap; mirrors
-#: ``db.repo_tasks.ENV_CLASS_ERRORS`` (the executor never touches the DB, so
-#: the literal is duplicated rather than imported).
-GATE_ENV_ERROR_CODE = "gate:missing_tool"
-
-#: prefix of the root-cause sentence recorded on a task blocked by an
-#: environment gap; mirrors ``db.repo_attempts.ENV_ROOT_CAUSE_PREFIX``.
-ENV_ROOT_CAUSE_PREFIX = "environment prerequisite missing"
+#: error_code the runner reports for an environment gap. The string lives in
+#: exactly one module — :mod:`clams.taxonomy`, the shared classification
+#: (#519) — and is imported, not re-declared: the old "mirrors
+#: db.repo_tasks.ENV_CLASS_ERRORS" duplication was a second inline copy of
+#: the classification vocabulary, free to drift from the taxonomy that
+#: decides with it.
+GATE_ENV_ERROR_CODE = ERROR_CODE_GATE_MISSING_TOOL
 
 #: gate verdicts recorded on the evidence payload
 OUTCOME_PASSED = "passed"

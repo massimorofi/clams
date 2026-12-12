@@ -15,7 +15,11 @@ re-splitting the taxonomy:
   command-not-found classification in code;
 * the gate and postmortem modules never compare an exit code against a
   bare ``127``/``137`` literal — the taxonomy symbols are the only source
-  of those values at a decision site.
+  of those values at a decision site;
+* the error-code vocabulary (``gate:missing_tool``, ``claudio:*``,
+  ``infra:*``, the env root-cause prefix) is inlined in no consumer module —
+  the gate path, the executor runner and the dispatch DB layer import the
+  taxonomy's names instead of re-declaring the strings.
 """
 from __future__ import annotations
 
@@ -45,6 +49,18 @@ CLASSIFICATION_SYMBOLS = (
     "detect_infra_kind",
     "classify_provider_error",
     "register_failure_mode",
+    # error-code vocabulary (#519): the strings the classification matches on
+    "ERROR_CODE_GATE_MISSING_TOOL",
+    "ERROR_CODE_CLAUDIO_CONFIG",
+    "ERROR_CODE_INFRA_CONFIG",
+    "ERROR_CODE_BUDGET_LIMIT",
+    "ERROR_CODE_UNAVAILABLE",
+    "ERROR_CODE_AUTH",
+    "ERROR_CODE_GENERIC",
+    "ENV_ROOT_CAUSE_PREFIX",
+    "CONFIG_CLASS_ERRORS",
+    "INFRA_ERROR_CODES",
+    "ENV_CLASS_ERRORS",
 )
 
 
@@ -183,4 +199,66 @@ def test_taxonomy_single_source_no_bare_exit_code_literals_in_gate_modules():
         "gate/postmortem modules must compare exit codes through "
         "taxonomy.ENV_EXIT_CODE / taxonomy.HARNESS_KILL_EXIT, not bare "
         f"literals: {sorted(set(offenders))}"
+    )
+
+
+#: modules that consume the error-code vocabulary: the gate path, the
+#: executor runner, and the dispatch DB layer. Each must import the
+#: taxonomy's names, never re-inline the strings.
+ERROR_CODE_CONSUMERS = (
+    SRC / "executor" / "evidence.py",
+    SRC / "executor" / "runner.py",
+    SRC / "db" / "repo_attempts.py",
+    SRC / "db" / "repo_tasks.py",
+)
+
+#: the vocabulary strings that must have exactly one definition site
+#: (taxonomy.py) and zero inline copies in the consumer modules
+ERROR_CODE_VOCABULARY = (
+    taxonomy.ERROR_CODE_GATE_MISSING_TOOL,
+    taxonomy.ERROR_CODE_CLAUDIO_CONFIG,
+    taxonomy.ERROR_CODE_INFRA_CONFIG,
+    taxonomy.ERROR_CODE_BUDGET_LIMIT,
+    taxonomy.ERROR_CODE_UNAVAILABLE,
+    taxonomy.ERROR_CODE_AUTH,
+    taxonomy.ERROR_CODE_GENERIC,
+    taxonomy.ENV_ROOT_CAUSE_PREFIX,
+)
+
+
+def test_taxonomy_single_source_error_code_vocabulary_defined_once():
+    """Every error-code string is defined exactly once, in ``taxonomy.py``."""
+    sites = _definition_sites()
+    for name in ("ERROR_CODE_GATE_MISSING_TOOL", "ERROR_CODE_CLAUDIO_CONFIG",
+                 "ERROR_CODE_INFRA_CONFIG", "ERROR_CODE_BUDGET_LIMIT",
+                 "ERROR_CODE_UNAVAILABLE", "ERROR_CODE_AUTH",
+                 "ERROR_CODE_GENERIC", "ENV_ROOT_CAUSE_PREFIX",
+                 "CONFIG_CLASS_ERRORS", "INFRA_ERROR_CODES",
+                 "ENV_CLASS_ERRORS"):
+        assert sites[name] == ["taxonomy.py"], (
+            f"{name} must be defined exactly once, in src/clams/taxonomy.py; "
+            f"found in: {sites[name]}")
+
+
+def test_taxonomy_single_source_no_inline_error_code_strings_in_consumers():
+    """No consumer module re-inlines an error-code vocabulary string.
+
+    A bare ``"gate:missing_tool"`` (or any other vocabulary string) in a
+    consumer is a second inline copy of the classification vocabulary: the
+    taxonomy would silently stop propagating if a code ever changed. Scanned
+    over the AST so prose that *quotes* a code inside a longer sentence does
+    not trip the pin — only a string constant exactly equal to a vocabulary
+    value is an offender.
+    """
+    offenders = []
+    for path in ERROR_CODE_CONSUMERS:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Constant)
+                    and type(node.value) is str
+                    and node.value in ERROR_CODE_VOCABULARY):
+                offenders.append(f"{path.name}:{node.lineno} {node.value!r}")
+    assert not offenders, (
+        "error-code vocabulary must be imported from clams.taxonomy, never "
+        f"re-inlined: {sorted(set(offenders))}"
     )

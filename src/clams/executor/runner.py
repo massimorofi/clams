@@ -22,6 +22,8 @@ from ..bus import Bus, Delivered
 from ..claudio_client import (ChatResponse, ClaudioClient, ClaudioError,
                               ClaudioUnavailable, SessionNotFound)
 from ..context.sessions import EXECUTOR_SCOPE
+from ..taxonomy import (ERROR_CODE_AUTH, ERROR_CODE_GENERIC,
+                        ERROR_CODE_UNAVAILABLE)
 from ..context.workspace import WorkflowLock
 from . import budget as budget_mod
 from . import carryover
@@ -778,13 +780,13 @@ class ExecutorRunner:
                                   branch=str(worktree),
                                   evidence={"reason": f"claudio: {exc}"},
                                   log_tail=str(exc),
-                                  error_code="claudio:unavailable")
+                                  error_code=ERROR_CODE_UNAVAILABLE)
                 self.bus.ack(self.s.stream_tasks, self.s.group_executors, d.id)
                 return
             except ClaudioError as exc:
                 self._stop_heartbeat(hb)
-                code = ("claudio:auth" if getattr(exc, "status", 0) in (401, 403)
-                        else "claudio:error")
+                code = (ERROR_CODE_AUTH if getattr(exc, "status", 0) in (401, 403)
+                        else ERROR_CODE_GENERIC)
                 self._emit_result(msg, "failed", session_ref=session_ref,
                                   branch=str(worktree),
                                   evidence={"reason": f"claudio: {exc}"},

@@ -163,10 +163,55 @@ INFRA_KINDS = (INFRA_KIND_API_TRANSPORT, INFRA_KIND_ENGINE_CRASH,
 #: ``db.repo_attempts._INFRA_ERROR_CODES`` and retryDispatch).
 INFRA_CODE_PREFIXES = ("infra:", "claudio:")
 
+# ---------------------------------------------------------------------------
+# Error-code vocabulary (#519)
+#
+# The complete set of error-code strings the classification decisions match
+# on, defined exactly once. The gate path (``executor.evidence``), the
+# executor runner, and the dispatch DB layer (``db.repo_tasks``,
+# ``db.repo_attempts``) all import these names instead of re-inlining the
+# strings: a second copy of the vocabulary is a second copy of the
+# classification, free to drift from the taxonomy that decides with it.
+# ---------------------------------------------------------------------------
+
+#: the gate's missing-tool environment gap (exit 127 / "command not found").
+ERROR_CODE_GATE_MISSING_TOOL = "gate:missing_tool"
+#: Clams itself is misconfigured (bad credentials, broken config).
+ERROR_CODE_CLAUDIO_CONFIG = "claudio:config"
+ERROR_CODE_INFRA_CONFIG = "infra:config"
+#: provider budget/usage limit marked non-retryable (#409).
+ERROR_CODE_BUDGET_LIMIT = "infra:budget_limit"
+#: the claudio container is down/unreachable — transient infra, requeue free.
+ERROR_CODE_UNAVAILABLE = "claudio:unavailable"
+ERROR_CODE_AUTH = "claudio:auth"
+ERROR_CODE_GENERIC = "claudio:error"
+
+#: prefix of the root-cause sentence recorded on a task blocked by a missing
+#: environment prerequisite; the gate owns the full sentence, this is its
+#: stable head that the DB layer matches back on.
+ENV_ROOT_CAUSE_PREFIX = "environment prerequisite missing"
+
+#: error classes that fail identically on every retry (broken config, bad
+#: credentials, missing tool) — the retry ladder is skipped and the task
+#: goes straight to ``failed`` with an actionable alert.
+CONFIG_CLASS_ERRORS = (ERROR_CODE_AUTH, ERROR_CODE_CLAUDIO_CONFIG,
+                       ERROR_CODE_INFRA_CONFIG, ERROR_CODE_GATE_MISSING_TOOL)
+
+#: transient infrastructure faults (claudio container down/unreachable):
+#: not the agent's fault — requeue WITHOUT burning the attempt.
+INFRA_ERROR_CODES = (ERROR_CODE_UNAVAILABLE,)
+
+#: subset of ``CONFIG_CLASS_ERRORS`` that is an *environment* gap: a
+#: verification command whose binary is absent (exit 127). Like every
+#: config-class error it skips the retry ladder, but parks the task on
+#: 'blocked' with a root cause instead of 'failed' — the work was never
+#: wrong, the prerequisite is missing.
+ENV_CLASS_ERRORS = (ERROR_CODE_GATE_MISSING_TOOL,)
+
 #: error codes of gate/provider env failures fixed at dispatch time (#517):
 #: the gate's missing-tool env gap and the provider budget limit must reach
 #: postmortem reporting as infra, not as task failures.
-ENV_ERROR_CODES = ("gate:missing_tool", "infra:budget_limit")
+ENV_ERROR_CODES = (ERROR_CODE_GATE_MISSING_TOOL, ERROR_CODE_BUDGET_LIMIT)
 
 #: engine crashes: the agent engine (or its child process) died mid-run.
 #: Deliberately specific — a task whose own app crashes is a code defect and
@@ -268,10 +313,9 @@ def classify_postmortem_failure(failure: dict[str, Any]) -> dict[str, Any]:
 # Provider error classification (#409) — the budget-limit case
 # ---------------------------------------------------------------------------
 
-ERROR_CODE_BUDGET_LIMIT = "infra:budget_limit"
-ERROR_CODE_UNAVAILABLE = "claudio:unavailable"
-ERROR_CODE_AUTH = "claudio:auth"
-ERROR_CODE_GENERIC = "claudio:error"
+# The error-code strings this classifier returns are defined once in the
+# error-code vocabulary section above (ERROR_CODE_BUDGET_LIMIT,
+# ERROR_CODE_UNAVAILABLE, ERROR_CODE_AUTH, ERROR_CODE_GENERIC).
 
 
 def classify_provider_error(status: int = 0, code: str = "",

@@ -16,26 +16,18 @@ import json
 import sqlite3
 from typing import Any, Optional
 
-#: mirrors repo_tasks.CONFIG_CLASS_ERRORS / INFRA_ERROR_CODES. Duplicated on
-#: purpose: importing repo_tasks here would create a cycle, and this module's
-#: stdlib-only import surface is a hard constraint.
-_CONFIG_CLASS_ERRORS = ("claudio:auth", "claudio:config", "infra:config",
-                        "gate:missing_tool")
-_INFRA_ERROR_CODES = ("claudio:unavailable",)
-
-#: Subset of the config class that is an *environment* gap rather than a
-#: misconfiguration of Clams itself: a verification command whose binary is
-#: absent (exit 127). Retrying it is pointless, and unlike a bad credential a
-#: human has to provision the missing prerequisite, so the task lands on
-#: 'blocked' (needs attention) rather than 'failed' (the agent's work was
-#: wrong). Mirrors ``executor.evidence.GATE_ENV_ERROR_CODE``: the executor has
-#: no DB access and this module must stay stdlib-only, so the literal is
-#: duplicated rather than imported.
-ENV_CLASS_ERRORS = ("gate:missing_tool",)
-
-#: Prefix of the root-cause sentence recorded on an environment-blocked task.
-#: Mirrors ``executor.evidence.ENV_ROOT_CAUSE_PREFIX`` for the same reason.
-ENV_ROOT_CAUSE_PREFIX = "environment prerequisite missing"
+# The error-code vocabulary this module classifies with lives in exactly one
+# module — :mod:`clams.taxonomy`, the shared env/infra-vs-task classification
+# (#519) — and is imported, not re-declared. The old "duplicated on purpose"
+# rationale (importing repo_tasks would cycle; the stdlib-only surface is a
+# hard constraint) does not apply to the taxonomy: it is a dependency-free
+# leaf (``re`` + ``typing`` only), so sharing its single source keeps this
+# module's import surface stdlib-only without a second inline copy of the
+# classification vocabulary.
+from ..taxonomy import (  # noqa: F401
+    CONFIG_CLASS_ERRORS as _CONFIG_CLASS_ERRORS,
+    ENV_CLASS_ERRORS, ENV_ROOT_CAUSE_PREFIX,
+    INFRA_ERROR_CODES as _INFRA_ERROR_CODES)
 
 #: caps that keep one attempt row (and one summary line) small
 MAX_CHECKS = 4
