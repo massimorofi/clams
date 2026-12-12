@@ -11,6 +11,12 @@ gate produced itself. The fix enumerates untracked paths individually
 source file inside ``pkg/`` nor misclassifies a dir holding only bytecode) and
 drops untracked ``__pycache__/`` / ``*.pyc`` entries. Genuine dirt — tracked
 modifications, real untracked files — still fails.
+
+#501 relocated the filter: ``status_porcelain`` keeps RAW semantics (every
+consumer sees the true tree state) and the gate's ``clean_tree`` check applies
+``filter_regenerated_dirt`` itself. The ``_dirt`` helper below mirrors the
+gate's view — raw porcelain through the filter — and
+``test_status_porcelain_keeps_raw_semantics`` pins the accessor half.
 """
 from __future__ import annotations
 
@@ -50,8 +56,27 @@ def wt_repo(tmp_path):
 
 
 def _dirt(wt, path):
-    """The gate's dirt report as porcelain lines (empty list == clean)."""
-    return [l for l in wt.status_porcelain(path).splitlines() if l.strip()]
+    """The gate's dirt report as porcelain lines (empty list == clean).
+
+    #501: the bytecode filter lives in the gate's ``clean_tree`` check, so
+    the gate's view = raw ``status_porcelain`` through ``filter_regenerated_
+    dirt``.
+    """
+    filtered = filter_regenerated_dirt(wt.status_porcelain(path))
+    return [l for l in filtered.splitlines() if l.strip()]
+
+
+def test_status_porcelain_keeps_raw_semantics(wt_repo):
+    """#501: the shared accessor no longer hides bytecode — every consumer
+    sees the true tree state; only the gate's clean_tree check filters."""
+    wt, path = wt_repo
+    _commit(path, "mod.py", "x = 1\n")
+    (path / "__pycache__").mkdir()
+    (path / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"\x00fake")
+    raw = wt.status_porcelain(path)
+    assert "__pycache__/mod.cpython-312.pyc" in raw
+    # ...while the gate's own view (the filtered dirt report) stays clean
+    assert _dirt(wt, path) == []
 
 
 def _commit(path, name, content):
