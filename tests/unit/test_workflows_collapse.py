@@ -18,8 +18,10 @@ the harness dependencies on first run).
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -59,12 +61,21 @@ def collapse_checks() -> dict[str, dict]:
         pytest.fail("node is required to render the workflow screen for collapse tests")
     assert HARNESS.is_file(), f"missing harness: {HARNESS}"
     _ensure_harness_deps()
+    env = dict(os.environ)
+    build_dir = HARNESS_DIR / ".build"
+    if build_dir.exists() and not os.access(build_dir, os.W_OK):
+        # A prior run as a different user left an unwritable .build behind;
+        # build in a private temp dir instead of failing on permissions.
+        env["WORKFLOWS_COLLAPSE_BUILD_DIR"] = tempfile.mkdtemp(
+            prefix="workflows_collapse_build_"
+        )
     proc = subprocess.run(
         ["node", str(HARNESS)],
         capture_output=True,
         text=True,
         timeout=300,
         cwd=HARNESS_DIR,
+        env=env,
     )
     assert proc.returncode == 0, (
         f"collapse harness exited {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

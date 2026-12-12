@@ -9,7 +9,12 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BUILD_DIR = path.join(HERE, '.build');
+// Default build dir is ./.build; the pytest wrapper overrides it via
+// WORKFLOWS_COLLAPSE_BUILD_DIR when a previous run (as another user) left an
+// unwritable .build behind.
+const BUILD_DIR = process.env.WORKFLOWS_COLLAPSE_BUILD_DIR
+  ? path.resolve(process.env.WORKFLOWS_COLLAPSE_BUILD_DIR)
+  : path.join(HERE, '.build');
 
 const PROJECTS = [
   { name: 'alpha/repo', rows: 2 },
