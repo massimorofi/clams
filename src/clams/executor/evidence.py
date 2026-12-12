@@ -68,6 +68,7 @@ from ..taxonomy import (  # noqa: F401
     FAILURE_INCONCLUSIVE, HARNESS_KILL_EXIT, classify_gate_failure,
     classify_harness_kill, is_environment_failure)
 from ..taxonomy import MISSING_TOOL_RE as _MISSING_TOOL_RE
+from ..gate_baseline import annotate_verdict_with_baseline
 from ..gate_env_setup import frontend_gate_commands
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
 from .provision import preflight_toolchains
@@ -744,7 +745,9 @@ class EvidenceGate:
         return verdict
 
     def annotate_pre_existing(self, evidence: dict[str, Any],
-                              base_worktree: Path) -> dict[str, Any]:
+                              base_worktree: Path,
+                              baseline: Optional[list[str]] = None
+                              ) -> dict[str, Any]:
         """Re-run failing run-checks against a base-ref worktree.
 
         A run check that also fails on the base ref reproduces without this
@@ -756,6 +759,14 @@ class EvidenceGate:
         blame lies instead of charging the work. Mutates and returns
         ``evidence``; a verdict with no re-runnable failing run check (env
         gap, truncated log, scope/commits failure) is left untouched.
+
+        ``baseline`` (#523): the persisted clean-main baseline — failing test
+        ids / check commands recorded once on an untouched main checkout, see
+        :mod:`clams.gate_baseline`. When supplied, the verdict is additionally
+        partitioned against it (``baseline_pre_existing`` /
+        ``baseline_introduced``), so a failure the repo already had is
+        excluded from this attempt's blame even when the live base-ref
+        re-run could not reproduce it.
         """
         checks = evidence.get("checks") or []
         failing = [c for c in checks if isinstance(c, dict) and not c.get("ok")]
@@ -775,6 +786,12 @@ class EvidenceGate:
             base = str(evidence.get("base_ref") or "the base ref")
             evidence["root_cause"] = (
                 PRE_EXISTING_ROOT_CAUSE_TEMPLATE.format(base=base[:80]))
+        if baseline:
+            # #523: subtract the persisted clean-main baseline from the
+            # verdict's blame — the exclusion the baseline module computes
+            # but nothing else could reach. Fail-closed preserved: this only
+            # ever shifts root cause, never flips a failed verdict to pass.
+            annotate_verdict_with_baseline(evidence, baseline)
         return evidence
 
     def _env(self) -> dict[str, str]:

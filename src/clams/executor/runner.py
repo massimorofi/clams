@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from .. import contracts, prompts
+from .. import contracts, gate_baseline, prompts
 from ..bus import Bus, Delivered
 from ..claudio_client import (ChatResponse, ClaudioClient, ClaudioError,
                               ClaudioUnavailable, SessionNotFound)
@@ -966,7 +966,14 @@ class ExecutorRunner:
                         msg.task_id, exc)
             return
         try:
-            gate.annotate_pre_existing(evidence, base_wt)
+            # #523: when a clean-main baseline has been persisted
+            # (CLAMS_GATE_BASELINE_FILE, the JSON that
+            # gate_baseline.baseline_preexisting_failures returns), the
+            # verdict is also partitioned against it — a failure the repo
+            # already had on untouched main is excluded from this attempt's
+            # blame even when the live re-run above could not reproduce it.
+            gate.annotate_pre_existing(evidence, base_wt,
+                                       baseline=gate_baseline.baseline_from_env())
         except Exception:  # noqa: BLE001
             log.exception("task %s: base-ref comparison failed", msg.task_id)
         finally:
