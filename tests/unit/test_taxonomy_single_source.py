@@ -12,7 +12,10 @@ re-splitting the taxonomy:
 * both consumer paths (the gate path and the postmortem path) *import* that
   one module — no consumer imports classification names from anywhere else;
 * no shell script under ``scripts/`` re-derives the exit-137 /
-  command-not-found classification in code.
+  command-not-found classification in code;
+* the gate and postmortem modules never compare an exit code against a
+  bare ``127``/``137`` literal — the taxonomy symbols are the only source
+  of those values at a decision site.
 """
 from __future__ import annotations
 
@@ -137,3 +140,46 @@ def test_taxonomy_single_source_no_scripts_rederive_classification():
         if code_re.search(code):
             offenders.append(sh.name)
     assert not offenders, f"scripts re-deriving exit-137 classification: {offenders}"
+
+
+#: the modules the acceptance-criteria grep covers — the gate path and the
+#: postmortem path. They classify through taxonomy symbols, never bare
+#: exit-code literals.
+GATE_AND_POSTMORTEM_MODULES = (
+    SRC / "executor" / "evidence.py",
+    SRC / "gate_verdict.py",
+    SRC / "gate_env_setup.py",
+    SRC / "gate_baseline.py",
+    SRC / "gate_add_tests.py",
+    SRC / "pre_gate_semantics.py",
+    SRC / "fixgate.py",
+    *sorted((SRC / "postmortem").glob("*.py")),
+)
+
+
+def test_taxonomy_single_source_no_bare_exit_code_literals_in_gate_modules():
+    """Gate/postmortem decision sites use taxonomy symbols, not bare literals.
+
+    A bare ``127``/``137`` comparison in a gate module is a second inline
+    copy of the classification logic: the symbol is defined once, but the
+    value is re-inlined at the decision site, so a taxonomy change would
+    silently fail to propagate. Scanned over the AST so comments and
+    docstrings that quote the numbers as prose do not trip the pin.
+    """
+    classification_codes = (taxonomy.ENV_EXIT_CODE, taxonomy.HARNESS_KILL_EXIT)
+    offenders = []
+    for path in GATE_AND_POSTMORTEM_MODULES:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            for operand in (node.left, *node.comparators):
+                if (isinstance(operand, ast.Constant)
+                        and type(operand.value) is int
+                        and operand.value in classification_codes):
+                    offenders.append(f"{path.name}:{node.lineno}")
+    assert not offenders, (
+        "gate/postmortem modules must compare exit codes through "
+        "taxonomy.ENV_EXIT_CODE / taxonomy.HARNESS_KILL_EXIT, not bare "
+        f"literals: {sorted(set(offenders))}"
+    )
