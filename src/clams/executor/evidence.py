@@ -70,6 +70,7 @@ from ..taxonomy import (  # noqa: F401
 from ..taxonomy import MISSING_TOOL_RE as _MISSING_TOOL_RE
 from ..gate_baseline import annotate_verdict_with_baseline
 from ..gate_env_setup import frontend_gate_commands, setup_gate_environment
+from ..pre_gate_semantics import evaluate_pre_gate_semantics
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
 from .provision import preflight_toolchains
 from .scope import check_scope
@@ -206,6 +207,9 @@ CRITERION_EXPECTED: dict[str, str] = {
     "untracked_or_ignored": ("every file the executor touched is tracked and "
                              "visible to git (untracked/ignored changes are "
                              "invisible to the committed diff)"),
+    "semantics_check": ("the pre-gate behavior-semantics suites pass when "
+                        "the change set touches behavior-semantics paths "
+                        "(#529)"),
 }
 
 #: cap for the observed field: the record must stay small enough to survive
@@ -496,6 +500,21 @@ class EvidenceGate:
             # a clean no-op preflight adds no evidence; a provisioning it
             # performed is audit-relevant, so only that case is recorded
             checks.append(pre_entry)
+
+        # 0b. pre-gate behavior-semantics check (#529): superseded-behavior
+        # assertions must surface BEFORE the gate's run commands, not late
+        # inside them. The trigger logic lives in the worktree's
+        # scripts/pre-gate-semantics.sh (single source — the gate re-implements
+        # none of the path matching); this step only calls it and records the
+        # outcome as a semantics_check entry. A change set that touches no
+        # behavior-semantics path records nothing, so the verdict shape of a
+        # docs/test-only task is unchanged. The suites run read-only; their
+        # bytecode dirt is the class the clean_tree filter already tolerates
+        # (#501), and the script suppresses pytest's cache for the same reason.
+        semantics = evaluate_pre_gate_semantics(worktree, baseline)
+        if semantics is not None:
+            checks.append(semantics)
+            passed = passed and semantics["ok"]
 
         # 1. run: commands
         run_cmds = [str(c) for c in (brief.get("run") or [])]
