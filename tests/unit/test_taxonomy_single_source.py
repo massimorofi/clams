@@ -149,6 +149,60 @@ def test_taxonomy_single_source_gate_and_postmortem_import_the_one_module():
     assert taxonomy.__name__ == "clams.taxonomy"
 
 
+def test_taxonomy_single_source_every_gate_and_postmortem_module_imports_from_the_one_module():
+    """The acceptance grep pinned across *all* gate/postmortem modules.
+
+    ``test_taxonomy_single_source_gate_and_postmortem_import_the_one_module``
+    checks the two primary consumers (``executor/evidence.py``,
+    ``postmortem/report.py``). This pins the same rule for every module the
+    acceptance grep spans: a gate or postmortem module may import
+    classification names only from ``clams.taxonomy`` — or, for
+    ``gate_verdict``, through the documented re-export chain in
+    ``executor/evidence`` (which itself imports from the taxonomy). An
+    import from any other module is a second source of truth the
+    definition-site scan cannot see: the other module would *import* the
+    name, not define it, and pass every other pin while silently becoming
+    the place the classification is routed through.
+    """
+    offenders: list[tuple[str, str, str]] = []
+    gate_importers: set[str] = set()
+    postmortem_importers: set[str] = set()
+    for path in GATE_AND_POSTMORTEM_MODULES:
+        rel = path.relative_to(SRC).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in tree.body:
+            side = (postmortem_importers if rel.startswith("postmortem/")
+                    else gate_importers)
+            if isinstance(node, ast.ImportFrom):
+                module = ("." * node.level) + (node.module or "")
+                for alias in node.names:
+                    if alias.name == "taxonomy" and module in (".", ".."):
+                        # ``from .. import taxonomy`` — the module object
+                        side.add(rel)
+                    elif alias.name in CLASSIFICATION_SYMBOLS:
+                        from_taxonomy = module in (
+                            "..taxonomy", ".taxonomy", "clams.taxonomy")
+                        via_evidence = (rel == "gate_verdict.py"
+                                        and module == ".executor.evidence")
+                        if not (from_taxonomy or via_evidence):
+                            offenders.append((rel, alias.name, module))
+                        elif not via_evidence:
+                            side.add(rel)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "clams.taxonomy" or alias.name.endswith(".taxonomy"):
+                        (postmortem_importers if rel.startswith("postmortem/")
+                         else gate_importers).add(rel)
+    assert not offenders, (
+        "gate/postmortem modules importing classification names from a "
+        f"module other than clams.taxonomy: {offenders}"
+    )
+    # the acceptance half that names both sides: each path imports the one
+    # module (directly or through the documented evidence re-export)
+    assert gate_importers, "no gate-path module imports clams.taxonomy"
+    assert postmortem_importers, "no postmortem-path module imports clams.taxonomy"
+
+
 def test_taxonomy_single_source_no_scripts_rederive_classification():
     """No shell script re-derives the exit-137 / missing-tool classification.
 
