@@ -40,7 +40,8 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from .contracts import is_vacuous_check
+from .contracts import (FOCUSED_TEST_DIR, focused_test_path,
+                        is_focused_test_location, is_vacuous_check)
 
 #: criterion identifier for this check (#312 record shape, like
 #: ``CRITERION_STRUCTURED_EVIDENCE`` in :mod:`clams.gate_verdict`)
@@ -239,6 +240,32 @@ def check_add_tests_task(task: Any) -> dict[str, Any]:
         return {"accepted": True, "reason": "", "rejections": []}
 
     run = [str(r) for r in (_field(task, "run") or []) if str(r).strip()]
+    # #494: the task contract requires focused tests at exactly one location
+    # (FOCUSED_TEST_DIR). A declared test_file elsewhere — the tests/ root
+    # especially — is invisible to the gate's default run, so the gate says
+    # where it expects the file instead of letting the task fail on a test
+    # nobody collects (6b12b4f5 attempt 1: focused tests at
+    # tests/test_budget_warning.py, gate looked elsewhere).
+    declared_test = str(_field(task, "test_file") or "").strip()
+    if declared_test and not is_focused_test_location(declared_test):
+        expected = focused_test_path(declared_test)
+        reason = (
+            f"task declares its focused test at {declared_test!r}, outside "
+            f"the single required focused-test location. Expected path: "
+            f"{expected}. Move the test there and point the run command at "
+            f"it.")
+        return {
+            "accepted": False,
+            "reason": reason,
+            "rejections": [{
+                "criterion": "focused_test_location",
+                "expected": (f"the task's focused test lives under "
+                             f"{FOCUSED_TEST_DIR}/ (the single required "
+                             f"location stated in the task contract)"),
+                "observed": f"declared test_file: {declared_test}",
+                "evaluated_commit": "",
+            }],
+        }
     if run_list_executes_tests(run):
         return {"accepted": True, "reason": "", "rejections": []}
 
@@ -251,7 +278,9 @@ def check_add_tests_task(task: Any) -> dict[str, Any]:
         "test fails). A test file that is only compiled, listed or grepped "
         "has never been executed. Add a run command that executes the new "
         "tests with a real test runner, e.g. "
-        "`python3 -m pytest tests/test_new.py -q`, and make sure its exit "
+        f"`python3 -m pytest {FOCUSED_TEST_DIR}/test_new.py -q` (focused "
+        f"tests live under {FOCUSED_TEST_DIR}/ — the single required "
+        "location), and make sure its exit "
         "status is not swallowed (`|| true`, a bare pipe without "
         "`set -o pipefail`, or a trailing `; echo` mask a failing run).")
     return {

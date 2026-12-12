@@ -1,22 +1,29 @@
 #!/bin/sh
-# pre-gate-semantics.sh - pre-gate check for analysis-semantics changes.
+# pre-gate-semantics.sh - pre-gate check for behavior-semantics changes.
 #
-# Why: when a change set redefines what the improvement analysis pass means
-# (its selection scope, its stamping, its determinism contract), the tests
-# that pin the OLD semantics fail at the gate — the executor discovers the
+# Why: when a change set redefines what the code means (selection scope,
+# stamping, determinism contracts, gate/scope rules), the tests that pin the
+# OLD semantics fail at the gate — the executor discovers the
 # superseded-behavior assertions only when the gate re-runs the suites.
-# This script surfaces those failures BEFORE the gate: it detects whether the
-# change set touches analysis-semantics paths and, if it does, prints and
-# actually runs the repo's existing scope and behavior suites, failing fast
-# with their output. When semantics are unchanged it exits 0 without running
-# them, so the pre-gate stays free on every unrelated change.
+# This script surfaces those failures BEFORE the gate.
 #
-# The two suites (the repo's existing scope and behavior test suites for the
-# analysis pass, src/clams/improvements/analysis.py):
-#   scope    -> tests/test_analysis_scope.py
-#               "which improvements a pass selects, and what it stamps"
-#   behavior -> tests/test_analysis_determinism.py
-#               "byte-identical repeated runs; stable lineage/hash values"
+# #529 generalized the trigger: originally only analysis-semantics paths
+# (src/clams/improvements/**) fired. Now ANY change that alters behavior
+# semantics — shipped code under src/clams/, the executor agent config, or
+# the gate scripts themselves — runs the relevant existing scope/behavior
+# suites early, so late gate failures are caught pre-gate across the board.
+# Docs, frontend, and test-only changes do not fire the check.
+#
+# Two tiers of suites:
+#   analysis-semantics (the original #326 case):
+#     tests/test_analysis_scope.py        "what a pass selects and stamps"
+#     tests/test_analysis_determinism.py  "byte-identical repeated runs"
+#   general behavior-semantics (#529):
+#     tests/unit/test_scope_evidence.py       "what the scope gate allows"
+#     tests/test_gate_changed_since_421.py    "changed-since scope rules"
+#   Both lists are overridable (PRE_GATE_ANALYSIS_SUITES /
+#   PRE_GATE_BEHAVIOR_SUITES, space-separated) so the trigger logic is
+#   testable on synthetic repos.
 #
 # Behaviour (non-interactive; never reads stdin, safe for CI):
 #   * change set = uncommitted tracked changes (git diff HEAD) + untracked
@@ -24,9 +31,12 @@
 #   * base ref = $PRE_GATE_BASE_REF if resolvable, else origin/main, else
 #     main; if none resolve, only the working-tree change set is considered.
 #   * if any changed path matches an analysis-semantics prefix below, the
-#     scope suite runs first, then the behavior suite; the first failure
-#     aborts with that suite's exit status and its output on stdout/stderr.
-#   * PRE_GATE_FORCE_SEMANTICS=1 forces the semantics-changed path (so the
+#     analysis scope/behavior suites run; else if any changed path matches
+#     the general behavior-semantics prefixes (#529), the general scope/
+#     behavior suites run; the first failure aborts with that suite's exit
+#     status and its output on stdout/stderr.
+#   * PRE_GATE_FORCE_SEMANTICS=1 forces the analysis-semantics path and
+#     PRE_GATE_FORCE_BEHAVIOR=1 the general behavior-semantics path (so the
 #     behaviour is testable on a clean tree).
 #   * PRE_GATE_PYTHON overrides the interpreter; otherwise .venv/bin/python
 #     is used when present (the Makefile's PY), else python3.
@@ -50,13 +60,25 @@ log() {
 # semantics change: that is where the superseded-behavior assertions live.
 SEMANTICS_RE='^(src/clams/improvements/|src/clams/api/improvements_api\.py|src/clams/db/repo_improvements\.py|tests/test_analysis_scope\.py|tests/test_analysis_determinism\.py)'
 
-SCOPE_SUITE="tests/test_analysis_scope.py"
-BEHAVIOR_SUITE="tests/test_analysis_determinism.py"
+# --- general behavior-semantics paths (#529) --------------------------------
+# Any change to shipped behavior: the Python package, the executor agent
+# config, or the gate scripts themselves. Docs, frontend and test-only
+# changes cannot supersede behavior assertions, so they do not fire.
+BEHAVIOR_RE='^(src/clams/|config/agents/|scripts/)'
+
+# Space-separated suite lists; overridable for testing on synthetic repos.
+ANALYSIS_SUITES="${PRE_GATE_ANALYSIS_SUITES:-tests/test_analysis_scope.py tests/test_analysis_determinism.py}"
+BEHAVIOR_SUITES="${PRE_GATE_BEHAVIOR_SUITES:-tests/unit/test_scope_evidence.py tests/test_gate_changed_since_421.py}"
 
 # --- decide whether semantics changed ---------------------------------------
 if [ "${PRE_GATE_FORCE_SEMANTICS:-0}" = "1" ]; then
     semantics_changed=1
+    SUITES=$ANALYSIS_SUITES
     log "semantics-changed path forced by PRE_GATE_FORCE_SEMANTICS=1"
+elif [ "${PRE_GATE_FORCE_BEHAVIOR:-0}" = "1" ]; then
+    semantics_changed=1
+    SUITES=$BEHAVIOR_SUITES
+    log "behavior-semantics path forced by PRE_GATE_FORCE_BEHAVIOR=1"
 else
     if ! command -v git >/dev/null 2>&1; then
         log "FAIL: git is required to detect the change set"
@@ -85,13 +107,21 @@ else
     )
 
     matched=$(printf '%s\n' "$changed" | grep -E "$SEMANTICS_RE" || true)
+    behavior_matched=$(printf '%s\n' "$changed" | grep -E "$BEHAVIOR_RE" || true)
     if [ -n "$matched" ]; then
         semantics_changed=1
+        SUITES=$ANALYSIS_SUITES
         log "change set touches analysis-semantics paths:"
         printf '%s\n' "$matched" | sed 's/^/  /'
+    elif [ -n "$behavior_matched" ]; then
+        # #529: any behavior-semantics change, not only the analysis case
+        semantics_changed=1
+        SUITES=$BEHAVIOR_SUITES
+        log "change set touches behavior-semantics paths:"
+        printf '%s\n' "$behavior_matched" | sed 's/^/  /'
     else
         semantics_changed=0
-        log "analysis semantics unchanged; skipping the scope/behavior suites"
+        log "behavior semantics unchanged; skipping the scope/behavior suites"
         exit 0
     fi
 fi
@@ -125,7 +155,8 @@ run_suite() {
     log "ok: $label suite passed"
 }
 
-run_suite "scope" "$SCOPE_SUITE"
-run_suite "behavior" "$BEHAVIOR_SUITE"
+for suite in $SUITES; do
+    run_suite "scope/behavior" "$suite"
+done
 log "semantics suites passed"
 exit 0

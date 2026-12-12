@@ -1,0 +1,138 @@
+"""Clean-main baseline: pre-existing failures never cost an attempt (#523).
+
+The attempt-1 gate failure on #434 was caused by tests (``test_bus``,
+``test_workflows_collapse``) that the agent could only confirm were
+pre-existing by re-running them on a clean main checkout with an identical
+failure set — an attempt spent rediscovering that the repo was already red.
+This module computes that baseline **once** and subtracts it from gate
+verdicts:
+
+* :func:`collect_failing_tests` — the failing test ids of a suite run,
+  parsed from pytest's short summary (``FAILED <nodeid> - ...``);
+* :func:`baseline_preexisting_failures` — run the suite on a clean-main
+  checkout and record its failing ids (the baseline);
+* :func:`partition_failures` — split a task's failures into
+  ``pre_existing`` (in the baseline) and ``introduced`` (the task's own);
+* :func:`annotate_verdict_with_baseline` — mark a gate verdict's failing
+  checks with the split, so the retry context says *which* failures the
+  change actually caused; when every failure is pre-existing the verdict is
+  reported ``pre_existing`` (the gate still fails fail-closed, but the blame
+  record is correct and the attempt is not charged to the work);
+* :func:`circuit_break_allowed` — #401's breaker stops a task that repeats
+  the identical failed check across attempts; before it fires, the repeated
+  checks are compared against the baseline: failures that reproduce
+  identically on clean main are a repo/environment condition the task
+  cannot fix, so the breaker must not kill the task over them (route them
+  to the existing env_blocked/pre-existing handling instead).
+
+The suite runner is injectable (``run``) so the logic is testable without
+paying for a real pytest run; the default runner shells out.
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+#: default suite command — the gate's own unit suite
+DEFAULT_SUITE_COMMAND = "python -m pytest tests/unit"
+
+_FAILED_LINE_RE = re.compile(r"^FAILED\s+(\S+?)(?:\s+-|$)", re.M)
+_ERROR_LINE_RE = re.compile(r"^ERROR\s+(\S+?)(?:\s+-|$)", re.M)
+
+
+def collect_failing_tests(output: str) -> list[str]:
+    """Failing test ids from pytest output's short summary section.
+
+    Picks up both ``FAILED path::test - reason`` and collection ``ERROR``
+    lines; order preserved, duplicates removed.
+    """
+    seen: dict[str, None] = {}
+    for m in _FAILED_LINE_RE.finditer(output or ""):
+        seen.setdefault(m.group(1), None)
+    for m in _ERROR_LINE_RE.finditer(output or ""):
+        seen.setdefault(m.group(1), None)
+    return list(seen)
+
+
+def _default_runner(command: str, cwd: Path) -> str:
+    try:
+        proc = subprocess.run(command, shell=True, cwd=str(cwd),
+                              capture_output=True, text=True, timeout=3600)
+        return (proc.stdout or "") + (proc.stderr or "")
+    except Exception as exc:  # noqa: BLE001
+        return f"baseline run failed: {exc}"
+
+
+def baseline_preexisting_failures(
+        clean_main_dir: Path | str,
+        command: str = DEFAULT_SUITE_COMMAND,
+        run: Optional[Callable[[str, Path], str]] = None) -> dict[str, Any]:
+    """The failing-test-id baseline of a clean main checkout.
+
+    ``clean_main_dir`` is a checkout of the base ref with no task changes —
+    exactly the re-run the #434 agent had to do by hand. Returns
+    ``{"failing": [...], "command": ..., "dir": ...}``; the caller persists
+    it (e.g. as JSON) and reuses it until the base ref moves.
+    """
+    runner = run or _default_runner
+    directory = Path(clean_main_dir)
+    output = runner(command, directory)
+    return {"failing": collect_failing_tests(output),
+            "command": command, "dir": str(directory)}
+
+
+def partition_failures(failing: list[str],
+                       baseline: list[str] | set[str]) -> dict[str, list[str]]:
+    """Split failures into pre-existing (in the baseline) and introduced."""
+    base = set(baseline or [])
+    pre_existing = [f for f in failing if f in base]
+    introduced = [f for f in failing if f not in base]
+    return {"pre_existing": pre_existing, "introduced": introduced}
+
+
+def annotate_verdict_with_baseline(evidence: dict[str, Any],
+                                   baseline: list[str] | set[str]) -> dict[str, Any]:
+    """Classify a failed verdict's failures against the clean-main baseline.
+
+    Adds ``baseline_pre_existing`` / ``baseline_introduced`` lists and, when
+    every failure is pre-existing, marks the verdict ``pre_existing`` with a
+    root cause naming the baseline — the attempt is never charged for a red
+    the repo already had. A verdict with no failures is returned untouched.
+    Mutates and returns ``evidence``.
+    """
+    if not isinstance(evidence, dict) or evidence.get("passed"):
+        return evidence
+    failing = [str(c.get("cmd") or c.get("check") or "")
+               for c in (evidence.get("checks") or [])
+               if isinstance(c, dict) and not c.get("ok")]
+    split = partition_failures(failing, baseline)
+    evidence["baseline_pre_existing"] = split["pre_existing"]
+    evidence["baseline_introduced"] = split["introduced"]
+    if split["pre_existing"] and not split["introduced"]:
+        evidence["pre_existing"] = True
+        evidence["root_cause"] = (
+            "pre-existing failure: every failing check also fails on the "
+            "clean-main baseline; not caused by this change")
+    return evidence
+
+
+def circuit_break_allowed(repeated_checks: list[str],
+                          baseline: list[str] | set[str]) -> bool:
+    """May #401's identical-repeat circuit breaker fire?
+
+    False when the repeated failing checks are all in the clean-main
+    baseline: an identical failure that reproduces on untouched main is a
+    repo/environment condition, not a task looping on its own mistake —
+    breaking the task over it kills work the agent can never fix. True when
+    at least one repeated check is NOT pre-existing (the task is genuinely
+    stuck) or the baseline is unknown (fail-open to the breaker's original
+    behavior: an empty baseline must not silently disable protection).
+    """
+    if not repeated_checks:
+        return True
+    base = set(baseline or [])
+    if not base:
+        return True
+    return any(c not in base for c in repeated_checks)

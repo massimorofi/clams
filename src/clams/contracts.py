@@ -118,7 +118,9 @@ class Brief(BaseModel):
     deliverables: list[str] = Field(default_factory=list)
     # the test file the task is required to produce (#435). Counts as a
     # required deliverable for the writable-glob gate even when the spec did
-    # not also list it under ``deliverables``.
+    # not also list it under ``deliverables``. The task contract requires it
+    # at the single focused-test location, ``tests/unit/`` (#494) — see
+    # :data:`FOCUSED_TEST_DIR`; the gate prints the expected path on failure.
     test_file: Optional[str] = None
     # rendered "Recorded Learnings" section the planner ships at dispatch time,
     # so the bus-only executor never reads the learnings store itself
@@ -137,6 +139,62 @@ class Brief(BaseModel):
         # a spec that names one deliverable may write it bare; the gate and
         # the wire contract both see a list either way
         return [v] if isinstance(v, str) else v
+
+
+# --------------------------------------------------- focused tests (#494, #506)
+
+#: The single required location for task-focused tests (#494). The gate's
+#: default run collects ``tests/unit`` (pytest ``testpaths``); a focused
+#: test dropped anywhere else — the ``tests/`` root especially — is invisible
+#: to the verdict that is supposed to prove it, which is exactly how
+#: 6b12b4f5 attempt 1 failed: the focused tests lived at
+#: ``tests/test_budget_warning.py`` while the gate looked elsewhere. The
+#: task contract states this location, the gate prints the expected path on
+#: failure, and duplicate basenames across locations (the
+#: ``test_budget_warning.py`` collection collision) cannot arise when there
+#: is only one location.
+FOCUSED_TEST_DIR = "tests/unit"
+
+
+def focused_test_path(filename: str) -> str:
+    """The required path for a focused test file: ``tests/unit/<name>.py``.
+
+    Accepts a bare filename or a path and returns the canonical focused-test
+    location for it — what the gate prints when a task's focused test is
+    not where the contract requires it (#494).
+    """
+    name = str(filename or "").strip().replace("\\", "/")
+    name = name.rsplit("/", 1)[-1]
+    if not name:
+        return FOCUSED_TEST_DIR + "/"
+    if not name.endswith(".py"):
+        name += ".py"
+    return f"{FOCUSED_TEST_DIR}/{name}"
+
+
+def is_focused_test_location(path: str) -> bool:
+    """True when ``path`` is inside the single required focused-test dir."""
+    p = str(path or "").strip().replace("\\", "/").lstrip("./")
+    return p.startswith(FOCUSED_TEST_DIR + "/")
+
+
+def python_test_filename(slug: str) -> str:
+    """A valid Python test module filename derived from a task slug (#506).
+
+    Slug-to-filename conversion sanitizes ``-`` to ``_`` (hyphens are illegal
+    in Python module names: hyphenated files cannot be imported and are
+    silently skipped by unittest discovery) plus any other character that is
+    not ``[A-Za-z0-9_]``, collapses runs of underscores, and guarantees the
+    ``test_`` prefix and ``.py`` suffix:
+    ``"task-prompt-requirements"`` -> ``"test_task_prompt_requirements.py"``.
+    """
+    s = re.sub(r"[^A-Za-z0-9_]", "_", str(slug or "").strip())
+    s = re.sub(r"_{2,}", "_", s).strip("_")
+    if not s:
+        return ""
+    if not s.startswith("test_"):
+        s = "test_" + s
+    return s + ".py"
 
 
 # ------------------------------------------------------------------ clams:tasks

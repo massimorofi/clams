@@ -25,6 +25,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
+from .. import taxonomy
 from .snapshot import Snapshot, ref_attempt, ref_event, ref_task, ref_workflow
 
 #: bump the minor version for additive changes, the major for breaking ones
@@ -391,8 +392,17 @@ def derive_findings(snapshot: Snapshot) -> list[dict]:
                              f"by the evidence gate"),
                     evidence_refs=[t_ref] +
                     [ref_attempt(tid, a.get("attempt_no")) for a in gate]))
+            # #517: the class stored on the attempt row is only a fallback.
+            # Gate/provider env failures (missing tool, budget limit, engine
+            # or transport drop) are re-derived from the shared taxonomy
+            # (:mod:`clams.taxonomy`) so postmortem reporting can never
+            # attribute an env failure to the task — the epic invariant
+            # holds in reporting, not only at dispatch.
             infra = [a for a in atts
-                     if a.get("failure_class") in ("infra", "config")]
+                     if a.get("failure_class") in ("infra", "config")
+                     or taxonomy.detect_infra_kind(
+                         message=str(a.get("error_excerpt") or ""))
+                     is not None]
             if infra:
                 findings.append(new_finding(
                     finding_id=fid(), ftype="infra_failure", severity="warn",

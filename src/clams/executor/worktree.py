@@ -28,12 +28,11 @@ class GitError(Exception):
 
 # ---------------------------------------------------------------- gate dirt
 # Issue #405: the gate's dirty-worktree check (the evidence gate's
-# ``clean_tree`` check, which reads ``status_porcelain``) failed checkouts
-# whose only dirt was bytecode the gate's *own verification re-runs*
-# regenerate — ``__pycache__/`` dirs and ``*.pyc`` files written *after* the
-# agent committed (``python3 -m py_compile``, pytest importing modules, any
-# test run). That dirt is the gate measuring itself, not the work, so it
-# must not fail the verdict.
+# ``clean_tree`` check) failed checkouts whose only dirt was bytecode the
+# gate's *own verification re-runs* regenerate — ``__pycache__/`` dirs and
+# ``*.pyc`` files written *after* the agent committed (``python3 -m
+# py_compile``, pytest importing modules, any test run). That dirt is the
+# gate measuring itself, not the work, so it must not fail the verdict.
 #
 # Two halves, both needed:
 #  * ``status_porcelain`` enumerates untracked paths individually
@@ -44,9 +43,14 @@ class GitError(Exception):
 #    entry). With every untracked file on its own line, each path is judged
 #    on its own name.
 #  * untracked bytecode artifacts — a path with a ``__pycache__`` segment
-#    or a ``*.pyc`` file — are dropped. Tracked statuses (`` M``, staged,
-#    renames, conflicts...) always pass through: the ignore covers
-#    regeneration, not edits.
+#    or a ``*.pyc`` file — are dropped by ``filter_regenerated_dirt``.
+#    Tracked statuses (`` M``, staged, renames, conflicts...) always pass
+#    through: the ignore covers regeneration, not edits.
+#
+# Issue #501: the filter is applied by the gate's ``clean_tree`` check
+# (``clams.executor.evidence``), NOT by ``status_porcelain`` — the shared
+# accessor keeps raw semantics so no other consumer silently loses
+# regenerated-dirt information it never asked to ignore.
 
 _REGENERATED_ARTIFACT_DIRS = frozenset({"__pycache__"})
 _REGENERATED_ARTIFACT_SUFFIXES = (".pyc",)
@@ -120,8 +124,10 @@ def porcelain_paths(porcelain: str) -> list[str]:
     Renames (``R  old -> new``) report the *new* path — that is the file as
     it stands now. git's C-style quoting is undone so callers see real
     paths; blank lines are ignored. Bytecode filtering is not this
-    function's job: feed it :meth:`WorktreeManager.status_porcelain`
-    output (already #405-filtered) to get the gate's view of the dirt.
+    function's job: the gate's ``clean_tree`` check applies
+    :func:`filter_regenerated_dirt` itself (#501); feed this function raw
+    :meth:`WorktreeManager.status_porcelain` output to enumerate every
+    changed path.
     """
     out: list[str] = []
     for line in porcelain.splitlines():
@@ -631,21 +637,20 @@ class WorktreeManager:
         return list(dict.fromkeys(committed + dirt))
 
     def status_porcelain(self, path: Path) -> str:
-        """Working-tree dirt as ``git status --porcelain``, minus regenerated
-        bytecode caches (#405).
+        """Working-tree dirt as raw ``git status --porcelain`` output.
 
-        Untracked paths are enumerated individually (``--untracked-files=all``)
-        so a collapsed ``?? pkg/`` entry neither hides a real new source file
-        nor misclassifies a dir that holds only bytecode — every untracked
-        file is judged on its own path. Untracked ``__pycache__/`` / ``*.pyc``
-        entries, which the gate's own verification re-runs write after the
-        agent committed, are filtered out; genuine dirt (tracked
-        modifications, real untracked files) passes through. This is the
-        single hook every ``clean_tree`` consumer reads through.
+        Raw semantics (#501): nothing is filtered here. Untracked paths are
+        enumerated individually (``--untracked-files=all``) so a collapsed
+        ``?? pkg/`` entry neither hides a real new source file nor
+        misclassifies a dir that holds only bytecode — every untracked file
+        is judged on its own path. The #405 regenerated-bytecode filter
+        (:func:`filter_regenerated_dirt`) is NOT applied: it belongs to the
+        gate's ``clean_tree`` check, which is the only consumer allowed to
+        ignore dirt its own verification re-runs created. Every other
+        consumer sees the true tree state.
         """
-        out = _run(["git", "status", "--porcelain", "--untracked-files=all"],
-                   cwd=path)
-        return filter_regenerated_dirt(out)
+        return _run(["git", "status", "--porcelain", "--untracked-files=all"],
+                    cwd=path)
 
     def push(self, path: Path, branch: str) -> None:
         _run(["git", "push", "-u", "origin", branch], cwd=path)

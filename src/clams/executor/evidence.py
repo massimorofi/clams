@@ -58,24 +58,22 @@ from typing import Any, Optional
 log = logging.getLogger("clams.executor.evidence")
 
 from ..contracts import is_vacuous_check
+# The gate-failure taxonomy lives in exactly one module (#519): the gate path
+# and the postmortem path both classify through :mod:`clams.taxonomy`, so the
+# gate can never disagree with reporting about "is this the agent's fault?".
+# The names are re-exported here (``from .evidence import ...``) for every
+# existing consumer — gate_verdict, the executor runner, the DB layer mirrors.
+from ..taxonomy import (  # noqa: F401
+    ENV_EXIT_CODE, FAILURE_CLASSES, FAILURE_CODE, FAILURE_ENVIRONMENT,
+    FAILURE_INCONCLUSIVE, HARNESS_KILL_EXIT, classify_gate_failure,
+    classify_harness_kill, is_environment_failure)
+from ..taxonomy import MISSING_TOOL_RE as _MISSING_TOOL_RE
+from ..gate_env_setup import frontend_gate_commands
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
 from .provision import preflight_toolchains
 from .scope import check_scope
-from .worktree import WorktreeManager, empty_diff_summary
-
-#: `/bin/sh: 1: npm: not found` / `bash: npm: command not found`.
-#: End-of-line anchored and last-match-wins: a script may echo informational
-#: "X: not found" text mid-run (an optional-dependency probe), but the shell's
-#: own error for the command that produced exit 127 is the last such line.
-_MISSING_TOOL_RE = re.compile(
-    r"([\w.+-]+): (?:not found|command not found)[ \t]*$", re.M)
-
-#: the shell's "command not found" status. A check that dies this way is an
-#: environment gap, not bad work: no retry of the identical command can pass.
-ENV_EXIT_CODE = 127
-
-#: some shells and wrappers print the phrase without setting 127.
-_COMMAND_NOT_FOUND_RE = re.compile(r"command not found", re.I)
+from .worktree import (WorktreeManager, empty_diff_summary,
+                       filter_regenerated_dirt)
 
 #: error_code the runner reports for an environment gap; mirrors
 #: ``db.repo_tasks.ENV_CLASS_ERRORS`` (the executor never touches the DB, so
@@ -85,32 +83,6 @@ GATE_ENV_ERROR_CODE = "gate:missing_tool"
 #: prefix of the root-cause sentence recorded on a task blocked by an
 #: environment gap; mirrors ``db.repo_attempts.ENV_ROOT_CAUSE_PREFIX``.
 ENV_ROOT_CAUSE_PREFIX = "environment prerequisite missing"
-
-# --------------------------------------------------------------------------
-# Gate-failure taxonomy
-#
-# One consistent class per failed verdict, so every consumer (retry ladder,
-# attempt history, UI) branches on the same three values instead of each
-# re-deriving "is this the agent's fault?" from prose. The classes are
-# exhaustive and mutually exclusive over failing verdicts:
-# :func:`classify_gate_failure` returns exactly one of them for any evidence
-# dict whose ``passed`` is false ('' when it passed — a pass is not a failure
-# and gets no failure class).
-# --------------------------------------------------------------------------
-
-#: the work is wrong — complete failing evidence the agent must fix
-#: (the retry ladder applies: the budget is consumed)
-FAILURE_CODE = "code"
-#: a prerequisite is missing from the gate environment (or the gate could not
-#: run at all) — retrying cannot help; the remaining budget is never spent
-FAILURE_ENVIRONMENT = "environment"
-#: the gate never observed a complete verdict (truncated/partial output, no
-#: exit code) — rerun the check before treating it as a code defect; never
-#: charged as a code failure and never charged against the attempt budget
-FAILURE_INCONCLUSIVE = "inconclusive"
-
-#: the three failure classes; precedence runs in this order
-FAILURE_CLASSES = (FAILURE_ENVIRONMENT, FAILURE_INCONCLUSIVE, FAILURE_CODE)
 
 #: gate verdicts recorded on the evidence payload
 OUTCOME_PASSED = "passed"
@@ -149,29 +121,6 @@ def output_is_truncated(output: str) -> bool:
     return bool(output) and not output.endswith("\n")
 
 
-def classify_gate_failure(evidence: Optional[dict[str, Any]]) -> str:
-    """The one failure class of a gate verdict: code | environment |
-    inconclusive ('' when the verdict passed).
-
-    Precedence is fixed so the classes stay mutually exclusive: an environment
-    gap outranks everything (the missing binary can be what cut the log
-    short), and only a verdict whose *every* failing check was cut off
-    (``incomplete``: no exit code at all, or ``truncated``: output killed
-    mid-stream) is inconclusive — one complete failing check proves the work
-    wrong and makes it a code failure.
-    """
-    if (evidence or {}).get("passed"):
-        return ""
-    checks = [c for c in ((evidence or {}).get("checks") or [])
-              if isinstance(c, dict)]
-    if any(c.get("missing_tool") or c.get("env_failure") for c in checks):
-        return FAILURE_ENVIRONMENT
-    failing = [c for c in checks if not c.get("ok")]
-    if failing and all(c.get("incomplete") or c.get("truncated")
-                       for c in failing):
-        return FAILURE_INCONCLUSIVE
-    return FAILURE_CODE
-
 #: Max characters of a ``run:`` command's output kept in the evidence entry
 #: (the transcript). Output over this limit used to be silently cut away; now
 #: the full text is spilled to a durable artifact file and the entry keeps a
@@ -185,28 +134,25 @@ OUTPUT_TAIL_LIMIT = 2000
 SPILL_SUBDIR = ".clams-output-spill"
 
 
-def is_environment_failure(exit_code: Optional[int], output: str = "") -> bool:
-    """True when a failed check failed because the environment lacks a tool.
-
-    Exit 127 is the shell's "command not found" status; the phrase alone also
-    counts, because a wrapper (``set -o pipefail``, a make recipe) can surface
-    it under a different exit code.
-    """
-    if exit_code == ENV_EXIT_CODE:
-        return True
-    return bool(_COMMAND_NOT_FOUND_RE.search(output or ""))
-
-
 def environment_root_cause(checks: Optional[list[dict[str, Any]]]) -> str:
     """The root cause naming the missing command and its exit code, or ''.
 
     ``'environment prerequisite missing: npm not found (exit 127)'`` — the
     sentence a human needs on the task record: which binary, which exit code.
     Falls back to the command's own program name when the shell did not print
-    one (``sh -c`` on a bare path exits 127 silently).
+    one (``sh -c`` on a bare path exits 127 silently). A harness kill (#495)
+    gets its own sentence naming why the suite was SIGKILLed, so the record
+    says "harness kill", not "test failure".
     """
     for c in checks or []:
-        if not isinstance(c, dict) or c.get("ok") or not c.get("env_failure"):
+        if not isinstance(c, dict) or c.get("ok"):
+            continue
+        if c.get("harness_kill"):
+            reason = str(c.get("kill_reason") or "the suite was SIGKILLed")
+            return (f"harness kill: {reason} "
+                    f"(exit {c.get('exit', HARNESS_KILL_EXIT)}); not a test "
+                    f"failure and not charged to the work")
+        if not c.get("env_failure"):
             continue
         program = str(c.get("missing_tool") or "").strip()
         if not program:
@@ -256,6 +202,9 @@ CRITERION_EXPECTED: dict[str, str] = {
     "scope": ("changed files stay inside the writable globs and outside "
               "forbidden paths"),
     "clean_tree": "git status --porcelain is empty (everything committed)",
+    "untracked_or_ignored": ("every file the executor touched is tracked and "
+                             "visible to git (untracked/ignored changes are "
+                             "invisible to the committed diff)"),
 }
 
 #: cap for the observed field: the record must stay small enough to survive
@@ -331,6 +280,39 @@ def rejection_records(checks: Optional[list[dict[str, Any]]],
 def _missing_tool_name(output: str) -> str:
     ms = _MISSING_TOOL_RE.findall(output or "")
     return ms[-1] if ms else ""
+
+
+def detect_untracked_or_ignored(worktree: Path,
+                                touched_files: list[str]) -> list[dict[str, str]]:
+    """Touched files git cannot see (#522): untracked or gitignored.
+
+    The gate commits and evaluates what git tracks. A file the executor
+    modified that is *untracked* (never added) or *ignored* (matched by
+    .gitignore) is invisible to that diff, so its change silently drops out
+    of the verdict — the #434 attempt-1 root package.json case. Returns one
+    record ``{"file": path, "reason": "untracked"|"ignored"}`` per offender,
+    in input order; [] when every touched file is tracked and visible.
+    """
+    offenders: list[dict[str, str]] = []
+    for f in touched_files:
+        if not f:
+            continue
+        try:
+            tracked = subprocess.run(
+                ["git", "ls-files", "--error-unmatch", "--", f],
+                cwd=str(worktree), capture_output=True, text=True,
+                check=False).returncode == 0
+            if not tracked:
+                ignored = subprocess.run(
+                    ["git", "check-ignore", "-q", "--", f],
+                    cwd=str(worktree), check=False).returncode == 0
+                offenders.append({"file": f,
+                                  "reason": "ignored" if ignored
+                                  else "untracked"})
+        except OSError:
+            # git unreadable: fail-closed — an unverifiable file is reported
+            offenders.append({"file": f, "reason": "untracked"})
+    return offenders
 
 
 class EvidenceGate:
@@ -515,7 +497,20 @@ class EvidenceGate:
             checks.append(pre_entry)
 
         # 1. run: commands
-        run_cmds = brief.get("run") or []
+        run_cmds = [str(c) for c in (brief.get("run") or [])]
+        # #530: a task that touches frontend/ gets the repo's own frontend
+        # suite appended to the gate checks even when the brief's run list
+        # omitted it — the vitest runner was added precisely because
+        # executors could not verify frontend component work, and coverage
+        # that nothing invokes prevents nothing. Detection is shared with
+        # the executor (clams.gate_env_setup), so both sides agree.
+        try:
+            _early_changed = self.wt.changed_files(worktree, scope_base)
+        except Exception:  # noqa: BLE001
+            _early_changed = []
+        for fe_cmd in frontend_gate_commands(worktree, _early_changed):
+            if fe_cmd not in run_cmds:
+                run_cmds.append(fe_cmd)
         if not run_cmds:
             checks.append({"check": "run_commands", "ok": False,
                            "detail": "no run commands in brief"})
@@ -572,6 +567,14 @@ class EvidenceGate:
                     tool = _missing_tool_name(output)
                     if tool:
                         entry["missing_tool"] = tool
+            if not err and rc == HARNESS_KILL_EXIT:
+                # #495: exit 137 is SIGKILL — the suite never rendered a
+                # verdict of its own. Capture WHY (timeout limit, OOM, bare
+                # external kill) so the gate report says "harness kill" and
+                # the taxonomy classes it environment: a kill is not a test
+                # failure and must not consume executor attempts.
+                entry["harness_kill"] = True
+                entry["kill_reason"] = classify_harness_kill(rc, output)
             if err:
                 # No exit code at all (timeout / unrunnable): the gate never
                 # saw a verdict, so the failure cannot be charged to the code.
@@ -594,7 +597,9 @@ class EvidenceGate:
                 # Emptiness is recorded as a flag for the planner, never fatal.
                 entry["ok"] = rc == 0
                 if rc != 0:
-                    entry["detail"] = f"exit {rc}"
+                    entry["detail"] = (
+                        f"exit {rc}: {entry['kill_reason']}"
+                        if entry.get("harness_kill") else f"exit {rc}")
                 elif not output.strip():
                     entry["empty_output"] = True
             checks.append(entry)
@@ -638,9 +643,15 @@ class EvidenceGate:
                            "detail": f"unparseable: {exc}"})
             passed = False
 
-        # 4. clean tree
+        # 4. clean tree. The #405 bytecode-dirt filter lives HERE, at the
+        # gate check (#501) — not in the shared status_porcelain accessor:
+        # the gate's own verification re-runs regenerate __pycache__/*.pyc
+        # after the agent committed, and that dirt is the gate measuring
+        # itself, so only the gate may ignore it. status_porcelain keeps raw
+        # semantics for every other consumer.
         try:
-            dirty = self.wt.status_porcelain(worktree).strip()
+            dirty = filter_regenerated_dirt(
+                self.wt.status_porcelain(worktree)).strip()
             ok = not dirty
             checks.append({"check": "clean_tree", "ok": ok,
                            **({"detail": dirty[:500]} if not ok else {})})
@@ -649,6 +660,24 @@ class EvidenceGate:
             checks.append({"check": "clean_tree", "ok": False,
                            "detail": f"unparseable: {exc}"})
             passed = False
+
+        # 5. touched files visible to git (#522): a file the executor touched
+        # that is untracked or gitignored is invisible to the committed diff
+        # the gate evaluates — the #434 attempt-1 root package.json case,
+        # where a modified file silently dropped out of the gate's view.
+        # Fail the gate with an explicit reason naming each offender instead
+        # of letting the change vanish.
+        touched = [str(f) for f in (brief.get("touched_files") or [])]
+        offenders = detect_untracked_or_ignored(worktree, touched)
+        if touched:
+            ok = not offenders
+            checks.append({
+                "check": "untracked_or_ignored", "ok": ok,
+                **({"offenders": offenders,
+                    "detail": "; ".join(
+                        f"{o['file']} is {o['reason']}" for o in offenders)}
+                   if offenders else {})})
+            passed = passed and ok
 
         # Provenance: name the exact commit evaluated and the changed-file set
         # against the workflow's base ref. `changed_files` above is the SCOPE
