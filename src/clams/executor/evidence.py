@@ -69,7 +69,7 @@ from ..taxonomy import (  # noqa: F401
     classify_harness_kill, is_environment_failure)
 from ..taxonomy import MISSING_TOOL_RE as _MISSING_TOOL_RE
 from ..gate_baseline import annotate_verdict_with_baseline
-from ..gate_env_setup import frontend_gate_commands
+from ..gate_env_setup import frontend_gate_commands, setup_gate_environment
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
 from .provision import preflight_toolchains
 from .scope import check_scope
@@ -512,6 +512,37 @@ class EvidenceGate:
         for fe_cmd in frontend_gate_commands(worktree, _early_changed):
             if fe_cmd not in run_cmds:
                 run_cmds.append(fe_cmd)
+
+        # 1a. gate environment setup (#518): the merged detection+install
+        # pipeline is consulted on every gate evaluation whose own diff
+        # touches a dependency manifest, and its plan is recorded as gate
+        # evidence. Detection and install share ONE package-manager choice
+        # (select_package_manager), so the runner the gate reports and the
+        # installs the branch-added manifests need can no longer disagree —
+        # the exact #518 failure mode. The plan is recorded, not executed:
+        # running installs inside the gate would dirty the worktree (npm's
+        # lockfile, pip's egg-info) and collide with the clean_tree check
+        # the gate itself owns (#501); execution stays with the
+        # provision/auto-install paths. A task that touches no manifest
+        # records nothing — the verdict shape of a pure-code task is
+        # unchanged.
+        try:
+            _ds = self.wt.diff_summary(worktree, baseline)
+            _manifest_changed = (
+                [(p, "added") for p in _ds.get("added") or []]
+                + [(p, "modified") for p in _ds.get("modified") or []])
+        except Exception:  # noqa: BLE001
+            _manifest_changed = []
+        _setup = setup_gate_environment(worktree, _manifest_changed,
+                                        execute=False)
+        if _setup["install_steps"]:
+            checks.append({
+                "check": "gate_env_setup", "ok": True,
+                "runner": _setup["runner"], "command": _setup["command"],
+                "detected": _setup["detected"], "signals": _setup["signals"],
+                "install_steps": _setup["install_steps"],
+                "commands_log": _setup["commands_log"]})
+
         if not run_cmds:
             checks.append({"check": "run_commands", "ok": False,
                            "detail": "no run commands in brief"})
