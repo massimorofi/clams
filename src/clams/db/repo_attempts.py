@@ -27,6 +27,7 @@ from typing import Any, Optional
 from ..taxonomy import (  # noqa: F401
     CONFIG_CLASS_ERRORS as _CONFIG_CLASS_ERRORS,
     ENV_CLASS_ERRORS, ENV_ROOT_CAUSE_PREFIX,
+    FAILURE_CLASS_CONFIG, FAILURE_CLASS_INFRA,
     INFRA_ERROR_CODES as _INFRA_ERROR_CODES)
 
 #: caps that keep one attempt row (and one summary line) small
@@ -54,9 +55,9 @@ def classify_failure(outcome: str, gate_passed: bool,
     if outcome == "success" and gate_passed:
         return ""
     if ec.startswith(_CONFIG_CLASS_ERRORS):
-        return "config"
+        return FAILURE_CLASS_CONFIG
     if ec.startswith(_INFRA_ERROR_CODES):
-        return "infra"
+        return FAILURE_CLASS_INFRA
     if outcome == "needs_input":
         return "needs_input"
     if not gate_passed:

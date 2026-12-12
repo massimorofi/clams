@@ -159,6 +159,18 @@ INFRA_KIND_OTHER = "other"
 INFRA_KINDS = (INFRA_KIND_API_TRANSPORT, INFRA_KIND_ENGINE_CRASH,
                INFRA_KIND_CONNECTION_TIMEOUT, INFRA_KIND_OTHER)
 
+#: coarse attempt-row failure classes that mean env/infra. The producer is
+#: ``db.repo_attempts.classify_failure`` (which stores them on the row);
+#: the consumers are ``detect_infra_kind``'s fallback and the postmortem
+#: report's attempt scan. A bare ``("infra", "config")`` re-inlined at a
+#: consumer is a second copy of this classification — the tuple below is
+#: the one source both sides test against.
+FAILURE_CLASS_INFRA = "infra"
+FAILURE_CLASS_CONFIG = "config"
+
+#: the recorded classes the postmortem lumps into ``infra_failure`` findings
+POSTMORTEM_INFRA_FAILURE_CLASSES = (FAILURE_CLASS_INFRA, FAILURE_CLASS_CONFIG)
+
 #: error-code prefixes that always mean infra (mirrors
 #: ``db.repo_attempts._INFRA_ERROR_CODES`` and retryDispatch).
 INFRA_CODE_PREFIXES = ("infra:", "claudio:")
@@ -273,7 +285,7 @@ def detect_infra_kind(error_code: str = "", message: str = "",
         return INFRA_KIND_OTHER
     # Fallback: trust the recorded class only when it already says
     # infra/config (the postmortem lumps both into infra_failure findings).
-    if failure_class in ("infra", "config"):
+    if failure_class in POSTMORTEM_INFRA_FAILURE_CLASSES:
         return INFRA_KIND_OTHER
     return None
 

@@ -399,7 +399,8 @@ def derive_findings(snapshot: Snapshot) -> list[dict]:
             # attribute an env failure to the task — the epic invariant
             # holds in reporting, not only at dispatch.
             infra = [a for a in atts
-                     if a.get("failure_class") in ("infra", "config")
+                     if a.get("failure_class")
+                     in taxonomy.POSTMORTEM_INFRA_FAILURE_CLASSES
                      or taxonomy.detect_infra_kind(
                          message=str(a.get("error_excerpt") or ""))
                      is not None]

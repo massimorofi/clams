@@ -19,7 +19,11 @@ re-splitting the taxonomy:
 * the error-code vocabulary (``gate:missing_tool``, ``claudio:*``,
   ``infra:*``, the env root-cause prefix) is inlined in no consumer module —
   the gate path, the executor runner and the dispatch DB layer import the
-  taxonomy's names instead of re-declaring the strings.
+  taxonomy's names instead of re-declaring the strings;
+* the coarse infra/config failure-class names (``"infra"``, ``"config"``)
+  are inlined at no decision site — the postmortem's attempt scan and the
+  dispatch-time producer both use the taxonomy's
+  ``POSTMORTEM_INFRA_FAILURE_CLASSES`` / ``FAILURE_CLASS_*`` constants.
 """
 from __future__ import annotations
 
@@ -61,6 +65,9 @@ CLASSIFICATION_SYMBOLS = (
     "CONFIG_CLASS_ERRORS",
     "INFRA_ERROR_CODES",
     "ENV_CLASS_ERRORS",
+    "FAILURE_CLASS_INFRA",
+    "FAILURE_CLASS_CONFIG",
+    "POSTMORTEM_INFRA_FAILURE_CLASSES",
 )
 
 
@@ -262,3 +269,62 @@ def test_taxonomy_single_source_no_inline_error_code_strings_in_consumers():
         "error-code vocabulary must be imported from clams.taxonomy, never "
         f"re-inlined: {sorted(set(offenders))}"
     )
+
+
+#: the modules that store or match the coarse infra/config failure classes:
+#: the gate and postmortem paths plus the dispatch-time producer. None may
+#: re-inline the class names — the taxonomy's constants are the one source.
+FAILURE_CLASS_CONSUMERS = (
+    *GATE_AND_POSTMORTEM_MODULES,
+    SRC / "db" / "repo_attempts.py",
+)
+
+
+def test_taxonomy_single_source_no_inline_failure_class_literals():
+    """No decision site re-inlines the bare ``"infra"``/``"config"`` names.
+
+    ``("infra", "config")`` is the env/infra half of the classification:
+    the postmortem's attempt scan matched it inline while ``detect_infra_kind``
+    matched it again inside the taxonomy — two copies of one decision, free
+    to drift. Both now use ``taxonomy.POSTMORTEM_INFRA_FAILURE_CLASSES``,
+    and ``repo_attempts.classify_failure`` (the producer of the stored
+    values) returns the taxonomy's ``FAILURE_CLASS_*`` constants. Scanned
+    over the AST: only a string constant *exactly* equal to a class name is
+    an offender, so prose and longer codes (``"infra:config"``) pass.
+    """
+    class_names = {taxonomy.FAILURE_CLASS_INFRA, taxonomy.FAILURE_CLASS_CONFIG}
+    offenders = []
+    for path in FAILURE_CLASS_CONSUMERS:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Constant)
+                    and type(node.value) is str
+                    and node.value in class_names):
+                offenders.append(f"{path.name}:{node.lineno} {node.value!r}")
+    assert not offenders, (
+        "infra/config failure-class names must come from clams.taxonomy "
+        "(POSTMORTEM_INFRA_FAILURE_CLASSES / FAILURE_CLASS_*), never be "
+        f"re-inlined: {sorted(set(offenders))}"
+    )
+
+
+def test_taxonomy_postmortem_infra_classes_value_and_consumers():
+    """Runtime half: the tuple's value and the postmortem scan agree with it.
+
+    ``detect_infra_kind``'s fallback and the postmortem report's attempt scan
+    must classify a row whose stored class is ``infra`` or ``config`` as
+    infra, and nothing else by class alone — the behavior both sites relied
+    on when the tuple was inlined, pinned against the shared constant.
+    """
+    assert taxonomy.POSTMORTEM_INFRA_FAILURE_CLASSES == ("infra", "config")
+    for cls in taxonomy.POSTMORTEM_INFRA_FAILURE_CLASSES:
+        assert taxonomy.detect_infra_kind(failure_class=cls) \
+            == taxonomy.INFRA_KIND_OTHER
+    for cls in ("gate", "exec", "needs_input", "code", ""):
+        assert taxonomy.detect_infra_kind(failure_class=cls) is None
+    # the producer returns exactly the names the consumers match
+    from clams.db.repo_attempts import classify_failure
+    assert classify_failure("failed", True, "claudio:config") \
+        == taxonomy.FAILURE_CLASS_CONFIG
+    assert classify_failure("failed", True, "claudio:unavailable") \
+        == taxonomy.FAILURE_CLASS_INFRA
