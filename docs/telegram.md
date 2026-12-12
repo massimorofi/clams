@@ -14,21 +14,27 @@ Telegram polling, authorization and delivery live in the separate
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its
    token.
-2. In the host `.env` next to `docker-compose.yml`, set the `TELEGRAM_*`
-   variables. The commented block in `.env.example` lists them with their
-   safe defaults (disabled, deny-by-default, no secrets):
+2. Give the gateway its TOML config file (allowlists, retry, store —
+   see the claudio repo's `claudio-gateway/` docs) and set the two
+   secrets in the host `.env` next to `docker-compose.yml`. The
+   commented `CLAUDIO_GATEWAY_*` block in `.env.example` lists every
+   variable with its default:
 
    | Variable | Default | Meaning |
    |---|---|---|
-   | `TELEGRAM_ENABLED` | `false` | master switch — set `true` to turn the adapter on |
-   | `TELEGRAM_BOT_TOKEN` | empty | bot token from @BotFather; never committed |
-   | `TELEGRAM_ALLOWED_CHAT_IDS` | empty | chats allowed to talk to Clams |
-   | `TELEGRAM_ALLOWED_USER_IDS` | empty | sender allowlist — senders must be listed even inside an allowed group |
-   | `TELEGRAM_QUESTION_CHAT_ID` | `0` | chat that receives pending-question pushes (`0` = off) |
-   | `TELEGRAM_ADAPTER_TOKEN` | empty | shared bearer token between the adapter and Clams' connector |
-   | `TELEGRAM_SLASH_COMMANDS` | `/status,/tasks,/workflows,/logs` | in-chat command allowlist |
+   | `CLAUDIO_GATEWAY_TELEGRAM_TOKEN` | empty | bot token from @BotFather; never committed |
+   | `CLAUDIO_GATEWAY_CLAUDIO_TOKEN` | empty | bearer token the gateway uses against the Claudio Planner |
+   | `CLAUDIO_GATEWAY_CONFIG` | `/etc/claudio-gateway/gateway.toml` | in-container path of the TOML config |
+   | `CLAUDIO_GATEWAY_DATA_DIR` | `/var/lib/claudio-gateway` | in-container store and Telegram-offset dir |
+   | `CLAUDIO_GATEWAY_CONFIG_FILE` | `./config/claudio-gateway.toml` | host path of the TOML, mounted read-only |
+   | `CLAUDIO_GATEWAY_IMAGE` | `claudio-gateway:local` | locally built gateway image |
+   | `CLAUDIO_GATEWAY_SRC` | `../claudio` | claudio repo used to build that image |
 
-3. Start the service:
+   The environment overrides the TOML for the two tokens; the chat and
+   sender allowlists live in the TOML's `[access]` table.
+
+3. Start the service — or let `clamsctl rebuild` build the image from
+   `CLAUDIO_GATEWAY_SRC` and bring the whole stack up:
 
    ```bash
    docker compose up -d claudio-gateway
@@ -42,10 +48,10 @@ Telegram polling, authorization and delivery live in the separate
    pushes questions runs as `clams claudio-telegram`; its own settings and
    boot guards are documented in [claudio-telegram.md](claudio-telegram.md).
 
-Access is deny-by-default: a chat must be listed in
-`TELEGRAM_ALLOWED_CHAT_IDS`, and inside an allowlisted group each sender
-must also be listed in `TELEGRAM_ALLOWED_USER_IDS`. Anything not
-allowlisted is dropped before it reaches Clams.
+Access is deny-by-default: a chat must be listed in the gateway TOML's
+`[access]` allowlist, and inside an allowlisted group each sender must
+also be listed. Anything not allowlisted is dropped before it reaches
+Clams.
 
 ## Fast slash commands
 
@@ -71,7 +77,7 @@ secret-redacted, and killed if it runs longer than 30 seconds.
 ## Answering a question from the chat
 
 When a workflow's executor asks a question, the connector pushes it to the
-`TELEGRAM_QUESTION_CHAT_ID` chat: the question text with its options
+chat configured by `CLAMS_CLAUDIO_TELEGRAM_QUESTION_CHAT_ID`: the question text with its options
 rendered as numbered choices, plus matching inline buttons:
 
 ```
