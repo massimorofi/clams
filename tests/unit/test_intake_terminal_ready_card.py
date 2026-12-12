@@ -51,7 +51,7 @@ def _set_status(db, pid, number, status):
     return wf["workflow_id"]
 
 
-def test_closed_issue_with_done_workflow_moved_to_done(db):
+def test_terminal_ready_signal_closed_issue_moved_to_done(db):
     pid = _board_project(db)
     repo_workflows.create_workflow(db, pid, "github", "g", 56)
     _set_status(db, pid, 56, "done")

@@ -129,6 +129,14 @@ def test_stale_env_prefix_is_drift():
     assert any("prefix" in d for d in check_docs_consistency(text))
 
 
+def test_changed_command_name_is_drift():
+    """Renaming the documented `clams claudio-telegram` subcommand without
+    touching the code must fail the consistency check."""
+    text = DOC_PATH.read_text().replace("clams claudio-telegram",
+                                        "clams telegrambot")
+    assert any("subcommand" in d for d in check_docs_consistency(text))
+
+
 def test_ci_wires_the_telegram_script():
     """#492: scripts/test_claudio_telegram.sh must be invoked from CI."""
     workflows = list((ROOT / ".github" / "workflows").glob("*.yml")) + \

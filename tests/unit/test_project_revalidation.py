@@ -73,7 +73,7 @@ def test_healthy_registered_project_has_no_findings(db):
     assert _warnings(db) == []
 
 
-def test_drifted_repo_is_flagged(db):
+def test_revalidate_registered_projects_flags_drift(db):
     """Repo deleted/renamed after registration: the same check that rejects
     a typo at registration now flags the existing row."""
     _register(db)

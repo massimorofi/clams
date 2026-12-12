@@ -46,7 +46,7 @@ def _project_alerts(db):
             if r["scope"] == "project"]
 
 
-def test_single_bad_card_fetch_does_not_abort_sweep(db):
+def test_board_sweep_fetch_error_isolation_does_not_abort_sweep(db):
     _board_project(db)
     gh = FetchFailGH({"PVT_1": {1: "Ready", 2: "Ready", 3: "Ready"}},
                      {1: _issue(1), 2: _issue(2), 3: _issue(3)},
