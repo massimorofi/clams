@@ -20,7 +20,13 @@ module is the thin Clams-side connector that:
 * queues operator answers through the sanctioned command-intake path —
   ``INSERT INTO commands`` via :mod:`clams.db.repo_commands`, applied by
   the planner — never a direct domain-table write. This preserves Clams'
-  invariant that the planner is the sole domain-state writer.
+  invariant that the planner is the sole domain-state writer;
+* intercepts operator slash commands *before* the planner agent
+  (:meth:`ClaudioTelegramChannel.handle_inbound`): a recognized command
+  (``/status``, ``/tasks``, ``/workflows``, ``/logs``) maps to a fixed
+  ``clamsctl`` argv executed directly — the LLM is never invoked — and its
+  output is returned to the chat; ``/help`` and unknown slash commands are
+  answered with the command list; free text flows to the planner unchanged.
 
 Every field maps to an env var ``CLAMS_CLAUDIO_TELEGRAM_<FIELD_UPPER>``.
 Like the deleted bespoke channel's settings this is a deliberately
@@ -43,6 +49,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import signal
 import time
 from datetime import datetime, timezone
@@ -279,12 +286,128 @@ def is_secret_field(name: str) -> bool:
     return name in SECRET_FIELDS
 
 
+# ------------------------------------------------------------- slash commands
+#: Recognized in-chat slash commands and the fixed ``clamsctl`` argv each maps
+#: to. This table *is* the allowlist: message text never reaches argv, so no
+#: free-form input can influence what is executed. Commands outside the table
+#: are answered with :func:`command_help_text`, never forwarded to the planner.
+SLASH_COMMANDS: dict[str, tuple[str, ...]] = {
+    "/status": ("clamsctl", "status"),
+    "/tasks": ("clamsctl", "tasks"),
+    "/workflows": ("clamsctl", "workflows"),
+    "/logs": ("clamsctl", "logs"),
+}
+
+#: One-line descriptions for the in-chat help list (every
+#: :data:`SLASH_COMMANDS` key plus ``/help`` itself).
+SLASH_COMMAND_HELP = {
+    "/status": "container + planner status",
+    "/tasks": "current tasks",
+    "/workflows": "current workflows",
+    "/logs": "recent service logs",
+    "/help": "show this command list",
+}
+
+#: Wall-clock budget for one clamsctl run before the child is killed.
+COMMAND_TIMEOUT_S = 30.0
+
+#: Raw command output is capped at this many bytes before formatting; the
+#: reply is separately bounded to :data:`TELEGRAM_MAX_MESSAGE_LENGTH` chars.
+COMMAND_MAX_OUTPUT_BYTES = 65536
+
+
+def command_help_text() -> str:
+    """The command list returned for ``/help`` and unknown slash commands."""
+    lines = ["Available commands:"]
+    for name in list(SLASH_COMMANDS) + ["/help"]:
+        argv = SLASH_COMMANDS.get(name)
+        suffix = f" (clamsctl {argv[1]})" if argv else ""
+        lines.append(f"{name} — {SLASH_COMMAND_HELP[name]}{suffix}")
+    return "\n".join(lines)
+
+
+#: A Telegram command word: ``/`` + letters/digits/underscore, optionally
+#: followed by an ``@botname`` mention (how bots receive commands in groups).
+_SLASH_COMMAND_RE = re.compile(r"^/([a-z0-9_]+)(?:@[a-z0-9_]+)?")
+
+
+def parse_slash_command(text: Optional[str]):
+    """Classify one inbound message as a slash command or free text.
+
+    Returns ``None`` when the message is not a slash command (it must flow
+    to the planner unchanged). Otherwise returns ``(name, argv)`` where
+    ``name`` is the normalized command word (leading ``/word`` extracted
+    Telegram-style — lower-cased, ``@botname`` mention suffix stripped —
+    so trailing argument text can never steer it) and ``argv`` is the
+    fixed clamsctl argv from :data:`SLASH_COMMANDS`, or ``None`` for
+    ``/help`` and for commands outside the table. A message that starts
+    with ``/`` but carries no command word parses as ``("/", None)``.
+    """
+    stripped = (text or "").strip().lower()
+    if not stripped.startswith("/"):
+        return None
+    match = _SLASH_COMMAND_RE.match(stripped)
+    if match is None:
+        return ("/", None)
+    name = "/" + match.group(1)
+    if name == "/help":
+        return ("/help", None)
+    return (name, SLASH_COMMANDS.get(name))
+
+
+def run_clamsctl_command(argv, *, timeout: float = COMMAND_TIMEOUT_S,
+                         max_output_bytes: int = COMMAND_MAX_OUTPUT_BYTES) -> dict:
+    """Execute one fixed clamsctl argv directly — no shell, bounded output.
+
+    Mirrors the sanctioned ops-runner contract (:mod:`clams.ops_runner`):
+    argv always comes from the fixed :data:`SLASH_COMMANDS` table, the
+    process is launched with ``shell=False``, output is capped and
+    secret-redacted, and the child is killed past ``timeout``. Returns
+    ``{"output": str, "exit_code": Optional[int]}`` and never raises.
+    """
+    import subprocess
+
+    from ..ops_runner import redact_secrets
+    note = ""
+    exit_code: Optional[int]
+    try:
+        proc = subprocess.run(
+            list(argv), shell=False,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, timeout=timeout)
+        raw = (proc.stdout or b"")[:max_output_bytes]
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        raw = (exc.output or b"")[:max_output_bytes]
+        exit_code = None
+        note = f"[command timed out after {timeout:g}s]\n"
+    except FileNotFoundError:
+        return {"output": f"program not found: {argv[0]}", "exit_code": None}
+    except OSError as exc:
+        return {"output": f"could not run command: {exc.strerror or exc}",
+                "exit_code": None}
+    return {"output": note + redact_secrets(
+        raw.decode("utf-8", "replace")), "exit_code": exit_code}
+
+
+def _format_command_reply(result: dict) -> str:
+    """Render one runner result as a chat reply, bounded to the Telegram limit."""
+    output = ((result.get("output") or "").strip()) or "(no output)"
+    exit_code = result.get("exit_code")
+    if exit_code not in (None, 0):
+        output = f"{output}\n[exit {exit_code}]"
+    if len(output) > TELEGRAM_MAX_MESSAGE_LENGTH:
+        output = output[:TELEGRAM_MAX_MESSAGE_LENGTH - 1] + "…"
+    return output
+
+
 class ClaudioTelegramChannel:
     """Clams' connector to the Claudio Telegram channel.
 
-    All runtime seams (the HTTP client, the clock, the sleeper) are
-    injectable so the connector is testable offline; nothing here opens a
-    network connection at import or construction time.
+    All runtime seams (the HTTP client, the clock, the sleeper, the command
+    runner, the planner forwarder and the delivery callback) are injectable
+    so the connector is testable offline; nothing here opens a network
+    connection at import or construction time.
     """
 
     name = CHANNEL_NAME
@@ -293,10 +416,17 @@ class ClaudioTelegramChannel:
                  settings: Optional[ClaudioTelegramSettings] = None,
                  *,
                  client: Any = None,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 command_runner: Optional[Callable[[tuple], dict]] = None,
+                 planner: Optional[Callable[[str], Any]] = None,
+                 deliver: Optional[Callable[[Optional[int], str], Any]] = None,
+                 ) -> None:
         self._settings = settings
         self._client = client
         self._clock = clock
+        self._command_runner = command_runner
+        self._planner = planner
+        self._deliver = deliver
         self.consecutive_errors = 0
 
     @property
@@ -479,6 +609,66 @@ class ClaudioTelegramChannel:
             return True
         age = self._clock() - dt.replace(tzinfo=timezone.utc).timestamp()
         return age <= self.settings.answer_expiry_s
+
+    # ------------------------------------------------------- inbound routing
+    def handle_inbound(self, text: str, *, chat_id: Optional[int] = None,
+                       user_id: Optional[int] = None) -> dict[str, Any]:
+        """Route one inbound operator message, intercepting slash commands.
+
+        This is the fast path that runs *before* the planner agent:
+
+        * a recognized slash command (:data:`SLASH_COMMANDS`: ``/status``,
+          ``/tasks``, ``/workflows``, ``/logs``) executes its fixed
+          clamsctl argv directly — the LLM is never invoked — and the
+          captured output is returned to the chat;
+        * ``/help`` and unknown slash commands are answered with the
+          command list;
+        * anything else is forwarded to the planner unchanged.
+
+        When ``chat_id`` is given the message must first pass the channel's
+        deny-by-default admission (:meth:`
+        ClaudioTelegramSettings.is_allowed`) — the gateway authorizes
+        upstream, this is the connector's own second layer. Returns the
+        routing decision ``{routed, command, argv, reply, exit_code}``
+        where ``routed`` is one of ``command``, ``help``,
+        ``unknown_command``, ``planner`` or ``denied``.
+        """
+        if chat_id is not None and not self.settings.is_allowed(chat_id,
+                                                                user_id):
+            log.warning("claudio-telegram: inbound from unlisted chat %s "
+                        "dropped", chat_id)
+            return {"routed": "denied", "command": None, "argv": None,
+                    "reply": None, "exit_code": None}
+        parsed = parse_slash_command(text)
+        if parsed is None:
+            # free text: unchanged pass-through to the planner agent
+            if self._planner is not None:
+                self._planner(text)
+            return {"routed": "planner", "command": None, "argv": None,
+                    "reply": None, "exit_code": None}
+        name, argv = parsed
+        if argv is None:
+            # /help and unknown slash commands both get the command list
+            reply = command_help_text()
+            self._deliver_reply(chat_id, reply)
+            kind = "help" if name == "/help" else "unknown_command"
+            return {"routed": kind, "command": name, "argv": None,
+                    "reply": reply, "exit_code": None}
+        runner = self._command_runner or run_clamsctl_command
+        result = runner(argv)
+        reply = _format_command_reply(result)
+        self._deliver_reply(chat_id, reply)
+        return {"routed": "command", "command": name, "argv": argv,
+                "reply": reply, "exit_code": result.get("exit_code")}
+
+    def _deliver_reply(self, chat_id: Optional[int], text: str) -> None:
+        """Return a command reply to the chat (delivery seam is injectable)."""
+        if self._deliver is not None:
+            self._deliver(chat_id, text)
+        elif chat_id:
+            resp = self._http().post("/notify/message",
+                                      json={"chat_id": chat_id, "text": text})
+            resp.raise_for_status()
 
     # ------------------------------------------------------------------ loop
     def run_once(self, conn=None) -> dict[str, Any]:
