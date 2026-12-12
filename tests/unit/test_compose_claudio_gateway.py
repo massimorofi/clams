@@ -11,7 +11,8 @@ parsed documents so the drift cases (service removed, env var dropped,
 adapter stranded on an unshared network, command allowlist drifting from
 the connector's fixed ``SLASH_COMMANDS`` table, a gateway var left
 undocumented, a documented default drifting from the interpolation
-default) are directly testable.
+default, a documented var left without its own short comment line) are
+directly testable.
 
 The env vars on the service are the *adapter-side* contract
 (``TELEGRAM_*``); the Clams-side connector reads its own
@@ -238,6 +239,51 @@ def check_documentation(compose_defaults: dict[str, str],
     return drift
 
 
+_SECTION_HEADER_RE = re.compile(r"^#\s*-{3,}")
+
+#: a "short comment" gets generous headroom, but a paragraph is not a comment
+_MAX_COMMENT_LEN = 100
+
+
+def env_example_comment_pairs(lines: list[str] | None = None
+                              ) -> dict[str, str | None]:
+    """Each documented TELEGRAM_* var -> the dedicated comment line sitting
+    directly above it in .env.example (None when there is none). A section
+    header or another documented var line does not count as the comment."""
+    if lines is None:
+        lines = ENV_EXAMPLE_PATH.read_text().splitlines()
+    pairs: dict[str, str | None] = {}
+    for i, line in enumerate(lines):
+        match = _DOC_LINE_RE.match(line.strip().lstrip("#").strip())
+        if match is None:
+            continue
+        comment: str | None = None
+        if i > 0:
+            prev = lines[i - 1].strip()
+            is_own_comment = (prev.startswith("# ")
+                              and not _SECTION_HEADER_RE.match(prev)
+                              and _DOC_LINE_RE.match(prev.lstrip("#").strip()) is None)
+            if is_own_comment:
+                comment = prev
+        pairs[match.group("var")] = comment
+    return pairs
+
+
+def check_documented_comments(pairs: dict[str, str | None]) -> list[str]:
+    """The task requires a short comment per variable: every documented
+    TELEGRAM_* var must carry its own comment line directly above it."""
+    drift: list[str] = []
+    for var, comment in pairs.items():
+        if not comment:
+            drift.append(f".env.example documents {var} without a dedicated "
+                         f"comment line directly above it")
+        elif len(comment) > _MAX_COMMENT_LEN:
+            drift.append(f".env.example comment for {var} is "
+                         f"{len(comment)} chars, not short "
+                         f"(max {_MAX_COMMENT_LEN})")
+    return drift
+
+
 # ------------------------------------------------------------------- tests
 def test_compose_parses_and_ships_the_claudio_telegram_adapter():
     compose = load_compose()
@@ -278,6 +324,12 @@ def test_documented_defaults_match_compose_interpolation_defaults():
         assert var in documented, f"{var} undocumented"
         assert documented[var] == default, (
             f"{var}: example={documented[var]!r} compose default={default!r}")
+
+
+def test_env_example_gives_every_telegram_var_its_own_short_comment():
+    pairs = env_example_comment_pairs()
+    assert set(pairs) >= set(REQUIRED_TELEGRAM_ENV)
+    assert check_documented_comments(pairs) == []
 
 
 # ------------------------------------------------------------------- drift
@@ -347,3 +399,22 @@ def test_drifted_documented_default_is_drift():
     drift = check_documentation(compose_gateway_env_defaults(load_compose()),
                                 documented)
     assert any("TELEGRAM_ENABLED" in d for d in drift)
+
+
+def test_documented_var_without_comment_is_drift():
+    lines = ENV_EXAMPLE_PATH.read_text().splitlines()
+    idx = next(i for i, line in enumerate(lines)
+               if line.strip() == "# TELEGRAM_BOT_TOKEN=")
+    del lines[idx - 1]  # drop the dedicated comment above the var
+    assert any("TELEGRAM_BOT_TOKEN" in d
+               for d in check_documented_comments(env_example_comment_pairs(lines)))
+
+
+def test_paragraph_is_not_a_var_comment():
+    # a section header directly above a var is not its own short comment
+    lines = ENV_EXAMPLE_PATH.read_text().splitlines()
+    idx = next(i for i, line in enumerate(lines)
+               if line.strip() == "# TELEGRAM_ADAPTER_TOKEN=")
+    lines[idx - 1] = "# --- not a real comment -------------------------------"
+    assert any("TELEGRAM_ADAPTER_TOKEN" in d
+               for d in check_documented_comments(env_example_comment_pairs(lines)))
