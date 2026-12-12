@@ -161,7 +161,7 @@ def test_surplus_state_entries_do_not_linger(tmp_path: Path) -> None:
     one = state_of(root)["files"]
     assert not any("executor-2" in name or "executor-3" in name for name in one)
     assert any("executor-1" in name for name in one)
-    assert (root / ".env.claudio-executor-1").is_file()
+    assert (root / ".env.claudio-executor").is_file()
 
 
 # --------------------------------------------------------------------------
