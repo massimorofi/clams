@@ -8,3 +8,13 @@
 # image's git rejects or mangles the single-quoted form.
 [credential "https://github.com"]
 	helper = "!f() { [ \"$1\" = get ] || exit 0; echo username=x-access-token; echo \"password=$CLAMS_GITHUB_TOKEN\"; }; f"
+[user]
+	# Deterministic committer identity for gate/executor git operations.
+	# Without this, any test that shells out to `git commit` in a fresh
+	# worktree fails with exit 128 "Author identity unknown".
+	name = Clams Executor
+	email = clams-executor@users.noreply.github.com
+[safe]
+	# Worktrees are created under /work by uid 1000 while the runner runs
+	# as root; without this every git call emits "dubious ownership".
+	directory = *

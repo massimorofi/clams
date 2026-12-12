@@ -97,11 +97,6 @@ def default_config_path(root: Path | str) -> Path:
 _EXECUTOR_LABEL_RE = re.compile(r"^executor-(\d+) env$")
 
 
-def _executor_env_name(index: int) -> str:
-    """Every executor gets an explicit ``-N`` suffix (``.env.claudio-executor-1``)."""
-    return f"{render_env.EXECUTOR_ENV_NAME}-{index}"
-
-
 def state_document(
     deployment: Deployment,
     root: Path,
@@ -167,10 +162,14 @@ def build_plan(
 
     items: list[writer.WriteItem] = []
     for item in env_plan.items:
-        match = _EXECUTOR_LABEL_RE.match(item.label or "")
-        if match:
+        if _EXECUTOR_LABEL_RE.match(item.label or ""):
+            # render_env already chose the file name (instance 1 keeps the
+            # unsuffixed name that compose_gen's env_file_for references);
+            # only rebase it onto the deployment root. Renaming here with a
+            # different convention makes `docker compose config` reject the
+            # generated Compose for a missing env file.
             item = writer.WriteItem(
-                path=root / _executor_env_name(int(match.group(1))),
+                path=root / Path(item.path).name,
                 text=item.text,
                 secret=item.secret,
                 label=item.label,

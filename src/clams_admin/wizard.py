@@ -113,7 +113,7 @@ SECTIONS: tuple[tuple[str, tuple[Question, ...]], ...] = (
         Question("admin.enabled_profiles", "Enabled profiles (comma separated)",
                  kind="list", example="github_issue, code_review", optional=True),
         Question("admin.executor_env_file", "Executor env file name", optional=True,
-                 example=".env.claudio-executor-1"),
+                 example=".env.claudio-executor"),
         Question("clams.data_dir", "Data directory (inside the container)", optional=True,
                  example="/var/lib/clams"),
         Question("clams.retention_events_days", "Event retention (days)", kind="int",
