@@ -21,6 +21,13 @@ exposing ``get_repo`` / ``get_project_v2``):
 :func:`validate_project_registration` runs all three;
 :func:`register_project` is the single write path: validate, then upsert.
 
+The same checks re-run over *already-registered* rows:
+:func:`revalidate_projects` flags drift (repo renamed/deleted, board
+deleted, Status options renamed after registration) and legacy rows (rows
+inserted before validation existed, so the board ids were never resolved),
+each as a persistent warning event. :func:`revalidate_projects_if_due`
+is the throttled sweep-start entry point the intake poller calls.
+
 Policy on a missing client: when the planner runs without a GitHub client
 (no CLAMS_GITHUB_TOKEN) — or with a minimal client that does not expose the
 validation API — there is no transport to validate against and the GitHub
@@ -30,10 +37,16 @@ is deliberately not validated.
 """
 from __future__ import annotations
 
+import logging
+import os
+import time
 from typing import Any, Optional
 
-from .db import repo_projects
+from .db import repo_events, repo_projects
+from .db.conn import get_runtime_state, set_runtime_state
 from .github.client import GitHubError
+
+log = logging.getLogger("clams.registration")
 
 #: Status option names every registered board must provide; the projection
 #: and intake move cards between exactly these.
@@ -154,3 +167,122 @@ def register_project(conn, repo: str, *, gh: Any = None,
         status_field_id=status_field_id,
         ready_option_id=ready_option_id,
         enabled=enabled)
+
+
+# ---------------------------------------------------------------------------
+# Re-validation of already-registered projects (issue #407)
+# ---------------------------------------------------------------------------
+
+#: runtime_state key holding the epoch-seconds of the last re-validation pass.
+REVALIDATION_TS_KEY = "project_revalidation_last_ts"
+
+#: Minimum seconds between sweep-start re-validation passes. Override via the
+#: ``project_revalidate_interval_s`` attribute on ``settings`` (when present)
+#: or the CLAMS_PROJECT_REVALIDATE_INTERVAL_S environment variable; ``0``
+#: means re-validate on every sweep.
+DEFAULT_REVALIDATE_INTERVAL_S = 3600
+REVALIDATE_INTERVAL_ENV = "CLAMS_PROJECT_REVALIDATE_INTERVAL_S"
+
+
+def _revalidate_interval(settings) -> int:
+    """Resolve the re-validation interval: settings attr > env > default.
+    Non-numeric or negative values fall back to the default."""
+    value = getattr(settings, "project_revalidate_interval_s", None)
+    if value is None:
+        raw = (os.environ.get(REVALIDATE_INTERVAL_ENV) or "").strip()
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError:
+                log.warning("invalid %s=%r; using default %d",
+                            REVALIDATE_INTERVAL_ENV, raw,
+                            DEFAULT_REVALIDATE_INTERVAL_S)
+    if value is None:
+        return DEFAULT_REVALIDATE_INTERVAL_S
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_REVALIDATE_INTERVAL_S
+    return value if value >= 0 else DEFAULT_REVALIDATE_INTERVAL_S
+
+
+def revalidate_project(gh, proj) -> list[dict]:
+    """Re-run the registration checks for one registered project row.
+
+    Returns a list of findings (empty when the row is healthy). Two kinds:
+
+    * ``legacy`` — the row predates registration validation: it is
+      board-linked but the board ids (``status_field_id`` /
+      ``ready_option_id``) were never resolved at insert time.
+    * ``drift`` — the repo or board no longer passes the registration
+      checks (repo renamed/deleted, board deleted or invisible, Status
+      options renamed).
+
+    Read-only: findings are reported, never repaired, and no row is
+    disabled here — that stays the board-sweep failure path's job.
+    """
+    findings: list[dict] = []
+    repo = proj["repo"]
+    node = proj["gh_project_node_id"]
+    if node:
+        missing = [name for name in ("status_field_id", "ready_option_id")
+                   if not proj[name]]
+        if missing:
+            findings.append({
+                "repo": repo, "kind": "legacy",
+                "error": "row predates registration validation: board-linked "
+                         f"but missing {', '.join(missing)}"})
+    if supports_registration_validation(gh):
+        try:
+            check_repo_access(gh, repo)
+            if node:
+                info = resolve_project_v2(gh, repo, node)
+                check_status_field(repo, node, info)
+        except (ProjectRegistrationError, GitHubError) as exc:
+            findings.append({"repo": repo, "kind": "drift",
+                             "error": str(exc)})
+    return findings
+
+
+def revalidate_projects(conn, gh, *, enabled_only: bool = True) -> list[dict]:
+    """Re-validate every registered project row and flag the unhealthy ones.
+
+    Each finding is appended to the persistent events log (scope
+    ``project``, level ``warning``) so drift and legacy rows surface the
+    same way registration-time typos do. Returns the findings.
+    """
+    findings: list[dict] = []
+    for proj in repo_projects.list_projects(conn, enabled_only=enabled_only):
+        findings.extend(revalidate_project(gh, proj))
+    for f in findings:
+        repo_events.append_event(
+            conn, "project", f["repo"], "warning",
+            f"project re-validation flagged {f['repo']} ({f['kind']}): "
+            f"{f['error']}",
+            data={"repo": f["repo"], "kind": f["kind"], "error": f["error"]})
+    return findings
+
+
+def revalidate_projects_if_due(conn, gh, settings=None, *,
+                               now: Optional[float] = None) -> Optional[list]:
+    """Throttled re-validation pass for the intake sweep start.
+
+    Returns the findings when a pass ran, or ``None`` when it is not due
+    yet (or ``gh`` cannot perform the checks — the same policy as
+    registration). The timestamp of the last pass persists in
+    runtime_state, so planner restarts do not re-probe early.
+    """
+    if not supports_registration_validation(gh):
+        return None
+    interval = _revalidate_interval(settings)
+    if now is None:
+        now = time.time()
+    raw = get_runtime_state(conn, REVALIDATION_TS_KEY)
+    try:
+        last = float(raw) if raw else 0.0
+    except ValueError:
+        last = 0.0
+    if raw and (now - last) < interval:
+        return None
+    set_runtime_state(conn, REVALIDATION_TS_KEY, str(int(now)))
+    return revalidate_projects(conn, gh)
