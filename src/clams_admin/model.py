@@ -68,6 +68,8 @@ def _kind_of(annotation: Any) -> str:
     text = annotation if isinstance(annotation, str) else getattr(annotation, "__name__", str(annotation))
     if "SecretStr" in text:
         return "secret"
+    if "bool" in text:
+        return "bool"
     if "int" in text and "float" not in text:
         return "int"
     if "float" in text:
@@ -83,6 +85,15 @@ def _coerce(kind: str, value: Any) -> Any:
         return None
     if kind == "secret":
         return value if isinstance(value, SecretStr) else SecretStr(str(value))
+    if kind == "bool":
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"expected a boolean, got {value!r}")
     if kind == "int":
         if isinstance(value, bool):
             raise ValueError(f"expected an integer, got {value!r}")
@@ -180,6 +191,7 @@ class ClamsSettings:
     group_planner: Optional[str] = None
     msg_max_bytes: Optional[int] = None
     dlq_max_deliveries: Optional[int] = None
+    pause_flag_key: Optional[str] = None
     # --- claudio agents --------------------------------------------------------
     claudio_planner_url: Optional[str] = None
     claudio_planner_token: Optional[SecretStr] = None
@@ -197,12 +209,33 @@ class ClamsSettings:
     api_port: Optional[int] = None
     api_token: Optional[SecretStr] = None
     spa_dir: Optional[str] = None
+    claudio_ui_url: Optional[str] = None
     # --- executor -----------------------------------------------------------------
     executor_id: Optional[str] = None
     executor_capacity: Optional[int] = None
     heartbeat_interval_s: Optional[int] = None
     executor_alive_interval_s: Optional[int] = None
     keep_failed_worktree_hours: Optional[int] = None
+    merge_to_base_on_done: Optional[bool] = None
+    cleanup_merged_branches: Optional[bool] = None
+    merge_conflict_policy: Optional[str] = None
+    # --- improvements analysis --------------------------------------------------------
+    improvements_analysis_enabled: Optional[bool] = None
+    improvements_analysis_timeout_s: Optional[int] = None
+    # --- workflow context -----------------------------------------------------------
+    workflow_session_mode: Optional[str] = None
+    context_provider: Optional[str] = None
+    context_budget_tokens: Optional[int] = None
+    context_max_wire_bytes: Optional[int] = None
+    context_retention_days: Optional[int] = None
+    session_soft_msgs: Optional[int] = None
+    session_soft_tokens: Optional[int] = None
+    session_max_tokens: Optional[int] = None
+    retry_keep_dirty: Optional[bool] = None
+    workspace_lock_timeout_s: Optional[int] = None
+    memory_promote: Optional[bool] = None
+    mem0_url: Optional[str] = None
+    graphiti_url: Optional[str] = None
     # --- planner loop ---------------------------------------------------------------
     planner_cycle_s: Optional[float] = None
     intake_every_n_cycles: Optional[int] = None
@@ -225,6 +258,7 @@ class ClamsSettings:
     retention_events_days: Optional[int] = None
     retention_processed_days: Optional[int] = None
     retention_sent_outbox_days: Optional[int] = None
+    retention_executors_idle_days: Optional[int] = None
     # --- watchdog ----------------------------------------------------------------------
     watchdog_probe_interval_s: Optional[int] = None
     watchdog_healthy_probes_to_resume: Optional[int] = None
