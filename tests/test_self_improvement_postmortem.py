@@ -290,3 +290,18 @@ def test_analyzer_exposes_the_completed_status_gate():
     assert analyzer._is_completed_workflow({"status": "COMPLETED"})
     assert not analyzer._is_completed_workflow({"status": "failed"})
     assert not analyzer._is_completed_workflow(None)
+
+
+def test_existing_sections_intact_with_pattern_summary(db):
+    """The new failure-pattern section is additive: a failure-rich workflow
+    still renders the original outcome and files sections unchanged."""
+    conn = db
+    wf, t1, t2, t3 = _rich_workflow(conn)
+
+    text = workflow_postmortem.generate_postmortem(conn, wf)
+
+    assert "### Task outcomes" in text
+    assert "### Files touched" in text
+    assert "src/clams/improvements/analyzer.py" in text
+    assert "### Failure pattern summary" in text
+    assert "### Failures encountered" in text

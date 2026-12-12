@@ -120,6 +120,21 @@ def validate_report(report: Any, *, max_bytes: int = MAX_REPORT_BYTES,
             if dangling:
                 errors.append(f"{where} cites unknown evidence reference(s): "
                               f"{', '.join(sorted(dangling)[:5])}")
+        if "error_excerpts" in f:
+            ee = f["error_excerpts"]
+            if not isinstance(ee, list) or not all(
+                    isinstance(x, str) and x.strip() for x in ee):
+                errors.append(f"{where} error_excerpts must be a list of "
+                              f"non-empty strings")
+        if "error_excerpts_truncated" in f and not isinstance(
+                f["error_excerpts_truncated"], bool):
+            errors.append(f"{where} error_excerpts_truncated must be a bool")
+        if "failure_summary" in f and not isinstance(f["failure_summary"], dict):
+            errors.append(f"{where} failure_summary must be an object")
+
+    fs = report.get("failure_summaries")
+    if fs is not None and not isinstance(fs, list):
+        errors.append("failure_summaries must be a list")
 
     recs = report.get("recommendations")
     if recs is not None and not isinstance(recs, list):

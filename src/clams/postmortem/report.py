@@ -35,7 +35,13 @@ from .snapshot import Snapshot, ref_attempt, ref_event, ref_task, ref_workflow
 #: 1.2.0: each task section lists one evidence entry per acceptance criterion
 #: (criterion text, pass/fail outcome, backing gate/command evidence) instead
 #: of leaving an analyst to map criteria to evidence by hand (#426).
-REPORT_SCHEMA_VERSION = "1.2.0"
+#: 1.3.0: failed attempts outside the gate/infra classes now produce an
+#: ``attempt_failure`` finding carrying the attempt's recorded error excerpts,
+#: and every workflow with failure evidence gets a consolidated
+#: ``workflow_failure_summary`` finding plus a top-level ``failure_summaries``
+#: section (counts by class, retried tasks, recovered-vs-terminal failures) so
+#: a workflow that *succeeded* still shows the failures it burned through.
+REPORT_SCHEMA_VERSION = "1.3.0"
 
 REPORT_TYPE = "postmortem"
 
@@ -49,6 +55,8 @@ FINDING_TYPES = (
     "repeated_attempts",
     "gate_rejected",
     "infra_failure",
+    "attempt_failure",
+    "workflow_failure_summary",
     "excessive_replans",
     "no_attempt_history",
     "evidence_truncated",
@@ -69,6 +77,24 @@ CRITERION_PASS = "pass"
 CRITERION_FAIL = "fail"
 CRITERION_NO_EVIDENCE = "no evidence"
 
+#: Attempt statuses that record a failure (mirrors
+#: clams.improvements.postmortem.FAILED_ATTEMPT_STATUSES; duplicated on
+#: purpose, same no-import rule as repo_attempts._CONFIG_CLASS_ERRORS).
+FAILED_ATTEMPT_STATUSES = ("failed", "ready")
+#: Classes that already have their own finding type (gate_rejected /
+#: infra_failure); attempt_failure is the catch-all for everything else.
+GATE_CLASSES = ("gate",)
+INFRA_CLASSES = ("infra", "config")
+#: label for a failed attempt whose failure_class is empty (older rows, or a
+#: classifier case not yet written).
+UNCLASSIFIED = "unclassified"
+#: prefix of repo_attempts.circuit_break_reason's error_log sentence; mirrored
+#: literal, keep in sync with that function.
+CIRCUIT_BREAK_PREFIX = "circuit break:"
+#: bounds for the new failure-analysis content
+MAX_EXCERPTS_PER_FINDING = 3
+MAX_SUMMARY_REFS = 20
+
 
 class ReportContractError(ValueError):
     """Raised when a caller tries to build something off-contract."""
@@ -84,7 +110,10 @@ def utc_stamp(dt: Optional[datetime] = None) -> str:
 def new_finding(*, finding_id: str, ftype: str, severity: str,
                 summary: str, evidence_refs: Iterable[str],
                 workflow_id: str = "",
-                cancellation_reason: str = "") -> dict:
+                cancellation_reason: str = "",
+                error_excerpts: Optional[Iterable[str]] = None,
+                failure_summary: Optional[dict] = None,
+                error_excerpts_truncated: bool = False) -> dict:
     """A finding that cites nothing is not a finding: it is a guess."""
     if ftype not in FINDING_TYPES:
         raise ReportContractError(f"unknown finding type {ftype!r}")
@@ -104,6 +133,13 @@ def new_finding(*, finding_id: str, ftype: str, severity: str,
     }
     if cancellation_reason:
         finding["cancellation_reason"] = cancellation_reason
+    excerpts = [str(e) for e in (error_excerpts or []) if str(e).strip()]
+    if excerpts:
+        finding["error_excerpts"] = excerpts
+    if error_excerpts_truncated:
+        finding["error_excerpts_truncated"] = True
+    if failure_summary:
+        finding["failure_summary"] = failure_summary
     return finding
 
 
@@ -168,6 +204,88 @@ def _tasks_for(snapshot: Snapshot, workflow_id: str) -> list[dict]:
             out.append(rec)
     return sorted(out, key=lambda r: (r.get("sequence_index", 0),
                                       str(r.get("task_id"))))
+
+
+def _failure_class(rec: dict) -> str:
+    return str(rec.get("failure_class") or "").strip() or UNCLASSIFIED
+
+
+def _is_failed_attempt(rec: dict) -> bool:
+    return str(rec.get("status") or "") in FAILED_ATTEMPT_STATUSES
+
+
+def _circuit_broken(task_rec: dict) -> bool:
+    return str(task_rec.get("error_log") or "").lstrip().startswith(
+        CIRCUIT_BREAK_PREFIX)
+
+
+def derive_failure_summary(snapshot: Snapshot, workflow_id: str) -> dict:
+    """Roll one workflow's failure evidence into a bounded, deterministic
+    summary: failed-attempt counts by class, retried tasks and the
+    recovered-vs-terminal split.
+
+    Pure over the snapshot (no DB, no wall-clock): a workflow that *succeeded*
+    still reports the failures it burned through, which is the gap the operator
+    asked to close. ``by_class`` keys are inserted in ascending alphabetical
+    order so ``json.dumps`` without ``sort_keys`` is stable. A workflow with no
+    failure evidence returns the all-zero dict; the caller decides whether to
+    emit a finding.
+    """
+    wf_rec = snapshot.evidence.get(ref_workflow(workflow_id)) or {}
+    tasks = _tasks_for(snapshot, workflow_id)
+    task_ids = {str(t.get("task_id")) for t in tasks}
+
+    failed_attempts = 0
+    counts: dict[str, int] = {}
+    retried_tasks = 0
+    recovered_tasks = 0
+    terminal_failed_tasks = 0
+    cancelled_attempts = 0
+    for t in tasks:
+        tid = str(t.get("task_id"))
+        status = str(t.get("status") or "")
+        if status in ("failed", "blocked"):
+            terminal_failed_tasks += 1
+        task_failed = 0
+        for a in _attempts_for(snapshot, tid):
+            if str(a.get("status") or "") == "cancelled":
+                cancelled_attempts += 1
+            if not _is_failed_attempt(a):
+                continue
+            failed_attempts += 1
+            task_failed += 1
+            cls = _failure_class(a)
+            counts[cls] = counts.get(cls, 0) + 1
+        if task_failed:
+            retried_tasks += 1
+            if status == "success":
+                recovered_tasks += 1
+
+    by_class = dict(sorted(counts.items()))
+    dominant_class = ""
+    if by_class:
+        best = max(by_class.values())
+        for cls in by_class:  # already alphabetical: first max wins ties
+            if by_class[cls] == best:
+                dominant_class = cls
+                break
+
+    truncated = any(
+        str(tr.get("scope")) == workflow_id or str(tr.get("scope")) in task_ids
+        for tr in snapshot.truncations)
+
+    return {
+        "workflow_id": workflow_id,
+        "workflow_status": str(wf_rec.get("status") or ""),
+        "failed_attempts": failed_attempts,
+        "by_class": by_class,
+        "dominant_class": dominant_class,
+        "retried_tasks": retried_tasks,
+        "recovered_tasks": recovered_tasks,
+        "terminal_failed_tasks": terminal_failed_tasks,
+        "cancelled_attempts": cancelled_attempts,
+        "truncated": truncated,
+    }
 
 
 # ------------------------------------------------- per-criterion evidence (#426)
@@ -355,12 +473,15 @@ def derive_findings(snapshot: Snapshot) -> list[dict]:
             a_refs = [ref_attempt(tid, a.get("attempt_no")) for a in atts]
 
             if t.get("status") == "failed":
+                tf_summary = (f"task {tid} ('{str(t.get('title'))[:60]}') "
+                              f"ended 'failed' after {t.get('attempt')} "
+                              f"attempt(s)")
+                if _circuit_broken(t):
+                    tf_summary += " — circuit-broken on identical failures"
                 findings.append(new_finding(
                     finding_id=fid(), ftype="task_failed", severity="error",
                     workflow_id=wid,
-                    summary=(f"task {tid} ('{str(t.get('title'))[:60]}') "
-                             f"ended 'failed' after {t.get('attempt')} "
-                             f"attempt(s)"),
+                    summary=tf_summary,
                     evidence_refs=[t_ref] + a_refs))
             if t.get("status") == "cancelled":
                 # #416: a cancelled task must say *why* in the postmortem,
@@ -412,12 +533,60 @@ def derive_findings(snapshot: Snapshot) -> list[dict]:
                              f"failure class(es)"),
                     evidence_refs=[t_ref] +
                     [ref_attempt(tid, a.get("attempt_no")) for a in infra]))
+            other = [a for a in atts
+                     if _is_failed_attempt(a)
+                     and _failure_class(a) not in GATE_CLASSES + INFRA_CLASSES]
+            if other:
+                classes = sorted({_failure_class(a) for a in other})
+                excerpts = [str(a.get("error_excerpt") or "").strip()
+                            for a in other]
+                excerpts = [e for e in excerpts if e]
+                finding_kwargs = {}
+                kept = excerpts[:MAX_EXCERPTS_PER_FINDING]
+                if kept:
+                    finding_kwargs["error_excerpts"] = kept
+                    if len(excerpts) > MAX_EXCERPTS_PER_FINDING:
+                        finding_kwargs["error_excerpts_truncated"] = True
+                findings.append(new_finding(
+                    finding_id=fid(), ftype="attempt_failure", severity="warn",
+                    workflow_id=wid,
+                    summary=(f"task {tid} had {len(other)} failed attempt(s) "
+                             f"of class(es) {', '.join(classes)}"),
+                    evidence_refs=[t_ref] +
+                    [ref_attempt(tid, a.get("attempt_no")) for a in other],
+                    **finding_kwargs))
             if not atts and t.get("status") in ("failed", "success"):
                 findings.append(new_finding(
                     finding_id=fid(), ftype="no_attempt_history",
                     severity="info", workflow_id=wid,
                     summary=(f"no task_attempts rows recorded for task {tid}"),
                     evidence_refs=[t_ref]))
+
+        summary = derive_failure_summary(snapshot, wid)
+        if summary["failed_attempts"] + summary["terminal_failed_tasks"] > 0:
+            by_class_txt = ", ".join(f"{c} x{n}"
+                                     for c, n in summary["by_class"].items())
+            sev = ("info" if str(wf.get("status")) in ("done", "completed", "success")
+                   and summary["terminal_failed_tasks"] == 0 else "warn")
+            att_refs = []
+            for t in tasks:
+                for a in _attempts_for(snapshot, str(t["task_id"])):
+                    if _is_failed_attempt(a):
+                        att_refs.append(ref_attempt(str(t["task_id"]),
+                                                    a.get("attempt_no")))
+            findings.append(new_finding(
+                finding_id=fid(), ftype="workflow_failure_summary",
+                severity=sev, workflow_id=wid,
+                summary=(f"workflow {wid} ended "
+                         f"'{summary['workflow_status']}' with "
+                         f"{summary['failed_attempts']} failed attempt(s) "
+                         f"across {summary['retried_tasks']} task(s)"
+                         + (f" [{by_class_txt}]" if by_class_txt else "")
+                         + f"; {summary['recovered_tasks']} recovered, "
+                           f"{summary['terminal_failed_tasks']} ended "
+                           f"failed/blocked"),
+                evidence_refs=([wf_ref] + att_refs)[:1 + MAX_SUMMARY_REFS],
+                failure_summary=summary))
 
     if snapshot.truncated:
         refs = [ref_workflow(str(w["workflow_id"])) for w in wf_recs]
@@ -463,6 +632,15 @@ def derive_recommendations(findings: list[dict]) -> list[dict]:
         "infra_failure": (
             "Check executor/model-server health before retrying",
             "Infra-class failures are not the agent's fault."),
+        "attempt_failure": (
+            "Inspect the non-gate attempt failures named in the finding",
+            "Attempts failing outside the gate/infra classes carry the raw "
+            "error; a class reading 'unclassified' means the failure "
+            "classifier is missing a case."),
+        "workflow_failure_summary": (
+            "Read the workflow's failure pattern before judging the outcome",
+            "A clean 'done' that burned several attempts hides a reliability "
+            "problem only visible in aggregate."),
         "excessive_replans": (
             "Tighten the intake prompt so the first plan holds",
             "Replanning is a symptom of an under-specified goal."),
@@ -503,6 +681,9 @@ def build_report(snapshot: Snapshot, *,
                        ("workflow_id", "status", "goal", "replans",
                         "created_at", "updated_at")} for w in wf_recs],
         "tasks": derive_acceptance_sections(snapshot),
+        "failure_summaries": [
+            derive_failure_summary(snapshot, str(w["workflow_id"]))
+            for w in wf_recs],
         "findings": findings,
         "recommendations": recommendations,
         "recommendations_are_proposals": True,
