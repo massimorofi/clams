@@ -523,7 +523,7 @@ class EvidenceGate:
             if is_vacuous_check(cmd):
                 entry["vacuous"] = True
             rc, output, err = self._exec(cmd, worktree)
-            if rc == 127 and not err:
+            if rc == ENV_EXIT_CODE and not err:
                 # A missing binary is an environment gap, not the agent's
                 # fault: the gate container is root with network, so it
                 # installs allowlisted tools and reruns the check. Bounded at
@@ -544,11 +544,11 @@ class EvidenceGate:
                     self._installed.add(tool)
                     installed_here.append(tool)
                     rc, output, err = self._exec(cmd, worktree)
-                    if rc != 127 or err:
+                    if rc != ENV_EXIT_CODE or err:
                         break
                 if installed_here:
                     entry["auto_installed"] = ",".join(installed_here)
-                if rc == 127 and not err:
+                if rc == ENV_EXIT_CODE and not err:
                     tool = _missing_tool_name(output)
                     if tool:
                         # still missing (not allowlisted, install failed, or a

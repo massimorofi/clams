@@ -19,6 +19,7 @@ import sqlite3
 import uuid
 from typing import Any, Optional
 
+from ..taxonomy import ENV_EXIT_CODE
 from .conn import plus_s, utcnow_s, epoch_to_iso
 from . import repo_attempts
 
@@ -706,10 +707,10 @@ CONFIG_CLASS_ERRORS = ("claudio:auth", "claudio:config", "infra:config",
 #: (or a toolchain-aware replan) can supply it.
 ENV_CLASS_ERRORS = repo_attempts.ENV_CLASS_ERRORS
 
-#: the shell's "command not found" status; mirrors
-#: ``executor.evidence.ENV_EXIT_CODE`` (the repo layer never imports the
-#: executor, which is DB-free by design).
-ENV_EXIT_CODE = 127
+# ``ENV_EXIT_CODE`` (the shell's "command not found" status) is imported from
+# ``clams.taxonomy`` at the top of this module — the repo layer never imports
+# the executor (DB-free by design), but the taxonomy is a leaf module, so
+# this is the one shared source rather than a mirror (#519).
 
 
 def environment_root_cause(result: Optional[dict[str, Any]],

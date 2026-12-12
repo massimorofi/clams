@@ -12,7 +12,9 @@ re-splitting the taxonomy:
 * both consumer paths (the gate path and the postmortem path) *import* that
   one module — no consumer imports classification names from anywhere else;
 * no shell script under ``scripts/`` re-derives the exit-137 /
-  command-not-found classification in code.
+  command-not-found classification in code;
+* no gate/postmortem module compares against a bare ``127``/``137`` literal —
+  decision sites must name the taxonomy constants, not re-type their values.
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ CLASSIFICATION_SYMBOLS = (
     "FAILURE_ENVIRONMENT",
     "FAILURE_INCONCLUSIVE",
     "FAILURE_CLASSES",
+    "ENV_EXIT_CODE",
     "HARNESS_KILL_EXIT",
     "MISSING_TOOL_RE",
     "is_environment_failure",
@@ -137,3 +140,39 @@ def test_taxonomy_single_source_no_scripts_rederive_classification():
         if code_re.search(code):
             offenders.append(sh.name)
     assert not offenders, f"scripts re-deriving exit-137 classification: {offenders}"
+
+
+#: the gate and postmortem paths — the acceptance-criteria grep scope. A bare
+#: exit-127/137 comparison here is a second inline copy of the taxonomy even
+#: when it names no classification symbol, so decision sites must import
+#: ``ENV_EXIT_CODE`` / ``HARNESS_KILL_EXIT`` instead of re-typing the values.
+CLASSIFICATION_CONSUMERS = (
+    "executor/evidence.py",
+    "executor/runner.py",
+    "gate_verdict.py",
+    "gate_env_setup.py",
+    "gate_add_tests.py",
+    "gate_baseline.py",
+    "gate_changed_since.py",
+    "postmortem/report.py",
+    "db/repo_tasks.py",
+    "db/repo_attempts.py",
+)
+
+
+def test_taxonomy_single_source_no_bare_exit_literals_at_decision_sites():
+    offenders: list[str] = []
+    for rel in CLASSIFICATION_CONSUMERS:
+        path = SRC / rel
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Compare):
+                operands = [node.left, *node.comparators]
+                if any(isinstance(o, ast.Constant) and o.value in (127, 137)
+                       for o in operands):
+                    offenders.append(f"{rel}:{node.lineno}")
+    assert not offenders, (
+        "bare exit-127/137 literals at decision sites are a second inline "
+        "copy of the taxonomy; import ENV_EXIT_CODE/HARNESS_KILL_EXIT from "
+        f"clams.taxonomy instead; offenders: {offenders}"
+    )
