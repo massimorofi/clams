@@ -64,10 +64,10 @@ from ..contracts import is_vacuous_check
 # The names are re-exported here (``from .evidence import ...``) for every
 # existing consumer — gate_verdict, the executor runner, the DB layer mirrors.
 from ..taxonomy import (  # noqa: F401
-    ENV_EXIT_CODE, ENV_ROOT_CAUSE_PREFIX, ERROR_CODE_GATE_MISSING_TOOL,
-    FAILURE_CLASSES, FAILURE_CODE, FAILURE_ENVIRONMENT, FAILURE_INCONCLUSIVE,
-    HARNESS_KILL_EXIT, classify_gate_failure, classify_harness_kill,
-    is_environment_failure)
+    ENV_EXIT_CODE, ENV_ROOT_CAUSE_PREFIX, ERROR_CODE_GATE_INCONCLUSIVE,
+    ERROR_CODE_GATE_MISSING_TOOL, FAILURE_CLASSES, FAILURE_CODE,
+    FAILURE_ENVIRONMENT, FAILURE_INCONCLUSIVE, HARNESS_KILL_EXIT,
+    classify_gate_failure, classify_harness_kill, is_environment_failure)
 from ..taxonomy import MISSING_TOOL_RE as _MISSING_TOOL_RE
 from ..gate_baseline import annotate_verdict_with_baseline
 from ..gate_env_setup import frontend_gate_commands, setup_gate_environment
@@ -93,8 +93,9 @@ OUTCOME_INCONCLUSIVE = "inconclusive"
 
 #: error_code the runner reports for an inconclusive verdict: distinct from
 #: the generic ``gate:<reason>`` code so the planner can tell "rerun the
-#: check for free" apart from "the code is wrong, spend an attempt".
-GATE_INCONCLUSIVE_ERROR_CODE = "gate:inconclusive"
+#: check for free" apart from "the code is wrong, spend an attempt". The
+#: string lives in the shared taxonomy (#519); this is the re-export alias.
+GATE_INCONCLUSIVE_ERROR_CODE = ERROR_CODE_GATE_INCONCLUSIVE
 
 #: error_code for a failure that reproduces on the base ref: the gate still
 #: fails (fail-closed), but the record says the change did not cause it.

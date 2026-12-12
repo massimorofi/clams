@@ -282,6 +282,7 @@ ERROR_CODE_CONSUMERS = (
 #: (taxonomy.py) and zero inline copies in the consumer modules
 ERROR_CODE_VOCABULARY = (
     taxonomy.ERROR_CODE_GATE_MISSING_TOOL,
+    taxonomy.ERROR_CODE_GATE_INCONCLUSIVE,
     taxonomy.ERROR_CODE_CLAUDIO_CONFIG,
     taxonomy.ERROR_CODE_INFRA_CONFIG,
     taxonomy.ERROR_CODE_BUDGET_LIMIT,
@@ -295,7 +296,8 @@ ERROR_CODE_VOCABULARY = (
 def test_taxonomy_single_source_error_code_vocabulary_defined_once():
     """Every error-code string is defined exactly once, in ``taxonomy.py``."""
     sites = _definition_sites()
-    for name in ("ERROR_CODE_GATE_MISSING_TOOL", "ERROR_CODE_CLAUDIO_CONFIG",
+    for name in ("ERROR_CODE_GATE_MISSING_TOOL",
+                 "ERROR_CODE_GATE_INCONCLUSIVE", "ERROR_CODE_CLAUDIO_CONFIG",
                  "ERROR_CODE_INFRA_CONFIG", "ERROR_CODE_BUDGET_LIMIT",
                  "ERROR_CODE_UNAVAILABLE", "ERROR_CODE_AUTH",
                  "ERROR_CODE_GENERIC", "ENV_ROOT_CAUSE_PREFIX",

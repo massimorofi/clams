@@ -706,7 +706,8 @@ def clear_session(conn: sqlite3.Connection, task_id: str) -> None:
 #: is a dependency-free leaf module (stdlib only), so the repo layer can
 #: share the single source without touching the executor.
 from ..taxonomy import (CONFIG_CLASS_ERRORS, ENV_CLASS_ERRORS,
-                        ENV_EXIT_CODE, INFRA_ERROR_CODES)
+                        ENV_EXIT_CODE, ERROR_CODE_GATE_INCONCLUSIVE,
+                        INFRA_ERROR_CODES)
 
 
 def environment_root_cause(result: Optional[dict[str, Any]],
@@ -762,9 +763,10 @@ def is_environment_blocked(row: Any) -> bool:
 #: a complete verdict). Like an infra fault this is not the agent's fault, so
 #: the rerun is free: the attempt is handed back and the next dispatch reuses
 #: the number — the budget is spent only on complete failing evidence (code
-#: failures). Mirrors ``executor.evidence.GATE_INCONCLUSIVE_ERROR_CODE``; the
-#: executor never touches the DB, so the literal is duplicated, not imported.
-INCONCLUSIVE_ERROR_CODES = ("gate:inconclusive",)
+#: failures). The code string comes from :mod:`clams.taxonomy` (#519) —
+#: imported above — so the gate and the DB branch on one vocabulary with no
+#: second inline copy.
+INCONCLUSIVE_ERROR_CODES = (ERROR_CODE_GATE_INCONCLUSIVE,)
 
 
 def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,

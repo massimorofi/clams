@@ -188,6 +188,10 @@ INFRA_CODE_PREFIXES = ("infra:", "claudio:")
 
 #: the gate's missing-tool environment gap (exit 127 / "command not found").
 ERROR_CODE_GATE_MISSING_TOOL = "gate:missing_tool"
+#: the gate's inconclusive verdict (truncated/partial output: it never saw a
+#: complete verdict) — rerun the check for free; never charged as a code
+#: failure and never against the attempt budget.
+ERROR_CODE_GATE_INCONCLUSIVE = "gate:inconclusive"
 #: Clams itself is misconfigured (bad credentials, broken config).
 ERROR_CODE_CLAUDIO_CONFIG = "claudio:config"
 ERROR_CODE_INFRA_CONFIG = "infra:config"
