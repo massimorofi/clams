@@ -251,5 +251,45 @@ services:
     networks: [clams]
     restart: unless-stopped
 
+  # Claudio's Telegram adapter service (docs/claudio-telegram.md): owns
+  # Telegram polling, authorization, update receipts and outbound delivery
+  # — Clams never talks to Telegram itself. The Clams-side connector
+  # (`clams claudio-telegram`) reaches it over the shared network with the
+  # bearer token below, and the adapter grounds operational answers
+  # through the Claudio Planner. Internal only: no published port — the
+  # operator faces Telegram, not the host.
+  #
+  # Every TELEGRAM_* value is interpolated from the host .env at compose
+  # time (secrets are never committed) and the defaults are safe: disabled,
+  # deny-by-default allowlists, no token. TELEGRAM_SLASH_COMMANDS is the
+  # in-chat command allowlist the connector intercepts before the planner;
+  # its default mirrors the fixed SLASH_COMMANDS table in
+  # src/clams/channels/claudio_telegram.py (pinned by
+  # tests/unit/test_compose_claudio_gateway.py).
+  claudio-gateway:
+    image: ${CLAUDIO_GATEWAY_IMAGE:-claudio/gateway:latest}
+    # locally built from the claudio repo — not on any registry, so
+    # `clamsctl rebuild`'s pull step must skip it (same convention as every
+    # other claudio/* image service in this file).
+    pull_policy: never
+    # the adapter grounds operational answers through the Claudio Planner
+    # (docs/claudio-telegram.md diagram) — same startup ordering claudio-ui
+    # uses for its backend, so the adapter never boots against a dead planner.
+    depends_on:
+      claudio-planner: {condition: service_healthy}
+    environment:
+      TELEGRAM_ENABLED: ${TELEGRAM_ENABLED:-false}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_ALLOWED_CHAT_IDS: ${TELEGRAM_ALLOWED_CHAT_IDS:-}
+      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
+      TELEGRAM_QUESTION_CHAT_ID: ${TELEGRAM_QUESTION_CHAT_ID:-0}
+      TELEGRAM_ADAPTER_TOKEN: ${TELEGRAM_ADAPTER_TOKEN:-}
+      TELEGRAM_SLASH_COMMANDS: ${TELEGRAM_SLASH_COMMANDS:-/status,/tasks,/workflows,/logs}
+    # clams carries every clams service plus both claudio agents; claudio-ui
+    # publishes itself only on ui-planner, so joining both networks is what
+    # puts this adapter on a shared network with every service in the stack.
+    networks: [clams, ui-planner]
+    restart: unless-stopped
+
 networks: {clams: {}, ui-planner: {}}
 volumes: {clams-db: {}, redis-data: {}, claudio-sessions: {}, claudio-planner-data: {}, claudio-executor-data: {}, worktrees: {}, gortex-data: {}}
