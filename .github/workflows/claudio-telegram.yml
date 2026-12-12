@@ -1,0 +1,27 @@
+# Issue #492: wire scripts/test_claudio_telegram.sh into automated CI.
+# The script is the focused end-to-end check for the Claudio Telegram
+# channel (it runs tests/unit/test_claudio_telegram_channel.py under
+# pytest). Outside the pytest suite it only ran when someone remembered to
+# invoke it; this workflow keeps that guarantee durable.
+name: claudio-telegram
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  claudio-telegram-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run the Claudio Telegram channel tests
+        run: bash scripts/test_claudio_telegram.sh
