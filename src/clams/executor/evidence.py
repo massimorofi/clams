@@ -64,25 +64,27 @@ from ..contracts import is_vacuous_check
 # The names are re-exported here (``from .evidence import ...``) for every
 # existing consumer — gate_verdict, the executor runner, the DB layer mirrors.
 from ..taxonomy import (  # noqa: F401
-    ENV_EXIT_CODE, FAILURE_CLASSES, FAILURE_CODE, FAILURE_ENVIRONMENT,
-    FAILURE_INCONCLUSIVE, HARNESS_KILL_EXIT, classify_gate_failure,
-    classify_harness_kill, is_environment_failure)
+    ENV_EXIT_CODE, ENV_ROOT_CAUSE_PREFIX, ERROR_CODE_GATE_INCONCLUSIVE,
+    ERROR_CODE_GATE_MISSING_TOOL, FAILURE_CLASSES, FAILURE_CODE,
+    FAILURE_ENVIRONMENT, FAILURE_INCONCLUSIVE, HARNESS_KILL_EXIT,
+    classify_gate_failure, classify_harness_kill, is_environment_failure)
 from ..taxonomy import MISSING_TOOL_RE as _MISSING_TOOL_RE
-from ..gate_env_setup import frontend_gate_commands
+from ..gate_baseline import annotate_verdict_with_baseline
+from ..gate_env_setup import frontend_gate_commands, setup_gate_environment
+from ..pre_gate_semantics import evaluate_pre_gate_semantics
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
 from .provision import preflight_toolchains
 from .scope import check_scope
 from .worktree import (WorktreeManager, empty_diff_summary,
                        filter_regenerated_dirt)
 
-#: error_code the runner reports for an environment gap; mirrors
-#: ``db.repo_tasks.ENV_CLASS_ERRORS`` (the executor never touches the DB, so
-#: the literal is duplicated rather than imported).
-GATE_ENV_ERROR_CODE = "gate:missing_tool"
-
-#: prefix of the root-cause sentence recorded on a task blocked by an
-#: environment gap; mirrors ``db.repo_attempts.ENV_ROOT_CAUSE_PREFIX``.
-ENV_ROOT_CAUSE_PREFIX = "environment prerequisite missing"
+#: error_code the runner reports for an environment gap. The string lives in
+#: exactly one module — :mod:`clams.taxonomy`, the shared classification
+#: (#519) — and is imported, not re-declared: the old "mirrors
+#: db.repo_tasks.ENV_CLASS_ERRORS" duplication was a second inline copy of
+#: the classification vocabulary, free to drift from the taxonomy that
+#: decides with it.
+GATE_ENV_ERROR_CODE = ERROR_CODE_GATE_MISSING_TOOL
 
 #: gate verdicts recorded on the evidence payload
 OUTCOME_PASSED = "passed"
@@ -91,8 +93,9 @@ OUTCOME_INCONCLUSIVE = "inconclusive"
 
 #: error_code the runner reports for an inconclusive verdict: distinct from
 #: the generic ``gate:<reason>`` code so the planner can tell "rerun the
-#: check for free" apart from "the code is wrong, spend an attempt".
-GATE_INCONCLUSIVE_ERROR_CODE = "gate:inconclusive"
+#: check for free" apart from "the code is wrong, spend an attempt". The
+#: string lives in the shared taxonomy (#519); this is the re-export alias.
+GATE_INCONCLUSIVE_ERROR_CODE = ERROR_CODE_GATE_INCONCLUSIVE
 
 #: error_code for a failure that reproduces on the base ref: the gate still
 #: fails (fail-closed), but the record says the change did not cause it.
@@ -205,6 +208,9 @@ CRITERION_EXPECTED: dict[str, str] = {
     "untracked_or_ignored": ("every file the executor touched is tracked and "
                              "visible to git (untracked/ignored changes are "
                              "invisible to the committed diff)"),
+    "semantics_check": ("the pre-gate behavior-semantics suites pass when "
+                        "the change set touches behavior-semantics paths "
+                        "(#529)"),
 }
 
 #: cap for the observed field: the record must stay small enough to survive
@@ -496,6 +502,21 @@ class EvidenceGate:
             # performed is audit-relevant, so only that case is recorded
             checks.append(pre_entry)
 
+        # 0b. pre-gate behavior-semantics check (#529): superseded-behavior
+        # assertions must surface BEFORE the gate's run commands, not late
+        # inside them. The trigger logic lives in the worktree's
+        # scripts/pre-gate-semantics.sh (single source — the gate re-implements
+        # none of the path matching); this step only calls it and records the
+        # outcome as a semantics_check entry. A change set that touches no
+        # behavior-semantics path records nothing, so the verdict shape of a
+        # docs/test-only task is unchanged. The suites run read-only; their
+        # bytecode dirt is the class the clean_tree filter already tolerates
+        # (#501), and the script suppresses pytest's cache for the same reason.
+        semantics = evaluate_pre_gate_semantics(worktree, baseline)
+        if semantics is not None:
+            checks.append(semantics)
+            passed = passed and semantics["ok"]
+
         # 1. run: commands
         run_cmds = [str(c) for c in (brief.get("run") or [])]
         # #530: a task that touches frontend/ gets the repo's own frontend
@@ -511,6 +532,37 @@ class EvidenceGate:
         for fe_cmd in frontend_gate_commands(worktree, _early_changed):
             if fe_cmd not in run_cmds:
                 run_cmds.append(fe_cmd)
+
+        # 1a. gate environment setup (#518): the merged detection+install
+        # pipeline is consulted on every gate evaluation whose own diff
+        # touches a dependency manifest, and its plan is recorded as gate
+        # evidence. Detection and install share ONE package-manager choice
+        # (select_package_manager), so the runner the gate reports and the
+        # installs the branch-added manifests need can no longer disagree —
+        # the exact #518 failure mode. The plan is recorded, not executed:
+        # running installs inside the gate would dirty the worktree (npm's
+        # lockfile, pip's egg-info) and collide with the clean_tree check
+        # the gate itself owns (#501); execution stays with the
+        # provision/auto-install paths. A task that touches no manifest
+        # records nothing — the verdict shape of a pure-code task is
+        # unchanged.
+        try:
+            _ds = self.wt.diff_summary(worktree, baseline)
+            _manifest_changed = (
+                [(p, "added") for p in _ds.get("added") or []]
+                + [(p, "modified") for p in _ds.get("modified") or []])
+        except Exception:  # noqa: BLE001
+            _manifest_changed = []
+        _setup = setup_gate_environment(worktree, _manifest_changed,
+                                        execute=False)
+        if _setup["install_steps"]:
+            checks.append({
+                "check": "gate_env_setup", "ok": True,
+                "runner": _setup["runner"], "command": _setup["command"],
+                "detected": _setup["detected"], "signals": _setup["signals"],
+                "install_steps": _setup["install_steps"],
+                "commands_log": _setup["commands_log"]})
+
         if not run_cmds:
             checks.append({"check": "run_commands", "ok": False,
                            "detail": "no run commands in brief"})
@@ -744,7 +796,9 @@ class EvidenceGate:
         return verdict
 
     def annotate_pre_existing(self, evidence: dict[str, Any],
-                              base_worktree: Path) -> dict[str, Any]:
+                              base_worktree: Path,
+                              baseline: Optional[list[str]] = None
+                              ) -> dict[str, Any]:
         """Re-run failing run-checks against a base-ref worktree.
 
         A run check that also fails on the base ref reproduces without this
@@ -756,6 +810,14 @@ class EvidenceGate:
         blame lies instead of charging the work. Mutates and returns
         ``evidence``; a verdict with no re-runnable failing run check (env
         gap, truncated log, scope/commits failure) is left untouched.
+
+        ``baseline`` (#523): the persisted clean-main baseline — failing test
+        ids / check commands recorded once on an untouched main checkout, see
+        :mod:`clams.gate_baseline`. When supplied, the verdict is additionally
+        partitioned against it (``baseline_pre_existing`` /
+        ``baseline_introduced``), so a failure the repo already had is
+        excluded from this attempt's blame even when the live base-ref
+        re-run could not reproduce it.
         """
         checks = evidence.get("checks") or []
         failing = [c for c in checks if isinstance(c, dict) and not c.get("ok")]
@@ -775,6 +837,12 @@ class EvidenceGate:
             base = str(evidence.get("base_ref") or "the base ref")
             evidence["root_cause"] = (
                 PRE_EXISTING_ROOT_CAUSE_TEMPLATE.format(base=base[:80]))
+        if baseline:
+            # #523: subtract the persisted clean-main baseline from the
+            # verdict's blame — the exclusion the baseline module computes
+            # but nothing else could reach. Fail-closed preserved: this only
+            # ever shifts root cause, never flips a failed verdict to pass.
+            annotate_verdict_with_baseline(evidence, baseline)
         return evidence
 
     def _env(self) -> dict[str, str]:

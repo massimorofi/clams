@@ -19,7 +19,6 @@ import sqlite3
 import uuid
 from typing import Any, Optional
 
-from ..taxonomy import ENV_EXIT_CODE
 from .conn import plus_s, utcnow_s, epoch_to_iso
 from . import repo_attempts
 
@@ -693,24 +692,22 @@ def clear_session(conn: sqlite3.Connection, task_id: str) -> None:
     set_brief_field(conn, task_id, {"session_ref": None, "session_gen": 0})
 
 
-#: error classes that will fail identically on every retry (broken config,
-#: bad credentials, missing repo) — retrying only burns attempts and time.
-#: The task goes straight to `failed` with an actionable alert instead.
-CONFIG_CLASS_ERRORS = ("claudio:auth", "claudio:config", "infra:config",
-                       "gate:missing_tool")
+# The error-code vocabulary (CONFIG_CLASS_ERRORS: classes that fail
+# identically on every retry and go straight to `failed`; ENV_CLASS_ERRORS:
+# the environment-gap subset that parks the task on 'blocked' with a root
+# cause) lives in exactly one module — :mod:`clams.taxonomy` (#519) — and is
+# imported below with ENV_EXIT_CODE, not re-declared here.
 
-#: Subset of ``CONFIG_CLASS_ERRORS`` that is an *environment* gap: a
-#: verification command whose binary is absent (exit 127 / "command not
-#: found"). Like every config-class error it skips the retry ladder, but it
-#: parks the task on 'blocked' with a root cause instead of 'failed', because
-#: the work was never wrong — the prerequisite is missing and only a human
-#: (or a toolchain-aware replan) can supply it.
-ENV_CLASS_ERRORS = repo_attempts.ENV_CLASS_ERRORS
-
-# ``ENV_EXIT_CODE`` (the shell's "command not found" status) is imported from
-# ``clams.taxonomy`` at the top of this module — the repo layer never imports
-# the executor (DB-free by design), but the taxonomy is a leaf module, so
-# this is the one shared source rather than a mirror (#519).
+#: the shell's "command not found" status. The value lives in exactly one
+#: module — :mod:`clams.taxonomy`, the shared env/infra-vs-task classification
+#: (#519) — and is imported, not re-declared: a bare ``127`` here would be a
+#: second inline copy of the classification, silently free to drift. The old
+#: "never import the executor" rationale does not apply: ``clams.taxonomy``
+#: is a dependency-free leaf module (stdlib only), so the repo layer can
+#: share the single source without touching the executor.
+from ..taxonomy import (CONFIG_CLASS_ERRORS, ENV_CLASS_ERRORS,
+                        ENV_EXIT_CODE, ERROR_CODE_GATE_INCONCLUSIVE,
+                        INFRA_ERROR_CODES)
 
 
 def environment_root_cause(result: Optional[dict[str, Any]],
@@ -756,19 +753,20 @@ def is_environment_blocked(row: Any) -> bool:
     return rc.startswith(repo_attempts.ENV_ROOT_CAUSE_PREFIX)
 
 
-#: transient infrastructure faults (claudio container down/unreachable):
-#: not the agent's fault — requeue WITHOUT burning the attempt. Infinite
-#: retry is safe because the watchdog pauses dispatch while claudio is
-#: critically failing its health probe.
-INFRA_ERROR_CODES = ("claudio:unavailable",)
+# INFRA_ERROR_CODES (transient infrastructure faults — claudio container
+# down/unreachable: not the agent's fault, requeue WITHOUT burning the
+# attempt; infinite retry is safe because the watchdog pauses dispatch while
+# claudio is critically failing its health probe) is imported from
+# :mod:`clams.taxonomy` above — one vocabulary, one definition (#519).
 
 #: inconclusive gate verdicts (truncated/partial output: the gate never saw
 #: a complete verdict). Like an infra fault this is not the agent's fault, so
 #: the rerun is free: the attempt is handed back and the next dispatch reuses
 #: the number — the budget is spent only on complete failing evidence (code
-#: failures). Mirrors ``executor.evidence.GATE_INCONCLUSIVE_ERROR_CODE``; the
-#: executor never touches the DB, so the literal is duplicated, not imported.
-INCONCLUSIVE_ERROR_CODES = ("gate:inconclusive",)
+#: failures). The code string comes from :mod:`clams.taxonomy` (#519) —
+#: imported above — so the gate and the DB branch on one vocabulary with no
+#: second inline copy.
+INCONCLUSIVE_ERROR_CODES = (ERROR_CODE_GATE_INCONCLUSIVE,)
 
 
 def on_result(conn: sqlite3.Connection, task_id: str, attempt: int,

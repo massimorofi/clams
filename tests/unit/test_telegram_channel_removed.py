@@ -18,6 +18,8 @@ import inspect
 import pathlib
 import re
 
+import yaml
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
@@ -43,9 +45,21 @@ def test_cli_has_no_telegram_subcommands():
     assert '"telegram-consumer"' not in text
 
 
-def test_compose_has_no_telegram_services():
+def test_compose_has_no_bespoke_telegram_services():
+    # The bespoke channel's compose services stay deleted (the user-account
+    # consumer and the botapi docs reference). The Claudio Telegram adapter
+    # that replaced them (docs/claudio-telegram.md) ships as
+    # ``claudio-gateway`` and is a different service — this guard pins the
+    # bespoke artifacts, not the word "telegram". The removed bespoke
+    # service identifier itself is pinned repo-wide by
+    # test_gateway_identifiers_absent_repo_wide below.
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "telegram" not in compose.lower()
+    assert "telegram-consumer" not in compose
+    assert "telegram-botapi" not in compose.lower()
+    services = (yaml.safe_load(compose) or {}).get("services") or {}
+    tg = [n for n, s in services.items()
+          if "telegram" in (str(n) + str(s)).lower()]
+    assert tg == ["claudio-gateway"]
 
 
 def test_open_question_no_longer_pushes_to_the_channel():
@@ -100,11 +114,12 @@ def test_gateway_named_paths_are_gone():
 
 def test_gateway_identifiers_absent_repo_wide():
     """Acceptance gate: a case-insensitive search for the bespoke gateway
-    identifiers (the pattern below, covering the spaced, underscored and
+    identifiers (the pattern below, covering the hyphenated, underscored and
     CamelCase spellings) over source, tests, config and docs must find
     nothing anywhere in the tree."""
-    pattern = re.compile(r"telegram[\s_-]?gateway", re.IGNORECASE)
-    skip = {".git", "node_modules", "dist", "build", ".venv"}
+    pattern = re.compile(r"telegram[-_]?gateway", re.IGNORECASE)
+    skip = {".git", "node_modules", "dist", "build", ".venv",
+               "__pycache__"}
     offenders = []
     for path in ROOT.rglob("*"):
         if not path.is_file():

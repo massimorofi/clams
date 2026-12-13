@@ -44,6 +44,16 @@
 # Exits: 0 when semantics are unchanged or both suites pass; non-zero when a
 # suite fails or the check cannot run (no git / no pytest on the forced path)
 # — a silent skip would hide exactly the superseded assertions this guards.
+#
+# Machine-readable contract (consumed by clams.pre_gate_semantics, the gate
+# wiring added for #529): exactly one final line
+#   pre-gate-semantics: status=skipped|passed|failed
+# is printed on every exit path — skipped = change set touches no
+# behavior-semantics path, passed = the triggered suites ran and passed
+# (with a suites_run=<n> line before it), failed = a suite or the check
+# itself failed. The exit code stays the primary signal; the marker lets
+# the gate distinguish "skipped" from "ran and passed" without parsing
+# prose.
 
 set -u
 
@@ -53,6 +63,15 @@ cd "$ROOT" || exit 1
 log() {
     printf 'pre-gate-semantics: %s\n' "$1"
 }
+
+# The status marker rides on every exit path, including the early failure
+# exits below; `failed` is the default so an unexpected death still prints
+# a status line (fail-loud, same philosophy as the exit codes).
+STATUS=failed
+print_status() {
+    printf 'pre-gate-semantics: status=%s\n' "$STATUS"
+}
+trap print_status EXIT
 
 # --- analysis-semantics paths -----------------------------------------------
 # Prefix/whole-path matches against the change set; grep -E alternation, so
@@ -121,6 +140,7 @@ else
         printf '%s\n' "$behavior_matched" | sed 's/^/  /'
     else
         semantics_changed=0
+        STATUS=skipped
         log "behavior semantics unchanged; skipping the scope/behavior suites"
         exit 0
     fi
@@ -146,17 +166,25 @@ run_suite() {
     log "running $label suite: $PY -m pytest $suite"
     # Output is streamed, not captured: on failure the suite's own report is
     # the evidence, and it must reach the caller verbatim (fail fast).
-    "$PY" -m pytest "$suite"
+    # -p no:cacheprovider: this check runs INSIDE the gate (the #529 wiring),
+    # and a .pytest_cache/ it left behind would be untracked dirt the gate's
+    # own clean_tree check (#501) would charge to the task. The pre-gate
+    # check must not dirty the tree it guards.
+    "$PY" -m pytest -p no:cacheprovider "$suite"
     status=$?
     if [ "$status" -ne 0 ]; then
         log "FAIL: $label suite failed (exit $status): $PY -m pytest $suite"
         exit "$status"
     fi
     log "ok: $label suite passed"
+    SUITES_RUN=$((SUITES_RUN + 1))
 }
 
+SUITES_RUN=0
 for suite in $SUITES; do
     run_suite "scope/behavior" "$suite"
 done
+STATUS=passed
+log "suites_run=$SUITES_RUN"
 log "semantics suites passed"
 exit 0

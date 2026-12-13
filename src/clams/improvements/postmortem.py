@@ -45,6 +45,10 @@ MAX_FAILURES = 12
 MAX_FILES = 40
 MAX_TITLE_CHARS = 80
 MAX_ERROR_CHARS = 300
+#: how many distinct failure classes the pattern summary names before
+#: collapsing the tail into a "+k more" note (the list is bounded, the counts
+#: are not).
+MAX_PATTERN_CLASSES = 12
 
 
 # ------------------------------------------------------------------ collectors
@@ -91,19 +95,26 @@ def collect_task_outcomes(conn: Any, workflow_id: str) -> list[dict[str, str]]:
             for row in _tasks(conn, workflow_id)]
 
 
-def collect_failures(conn: Any, workflow_id: str) -> list[dict[str, str]]:
-    """Failures encountered, as ``{task_id, title, label, error}`` records.
+def collect_failures(conn: Any, workflow_id: str) -> list[dict[str, Any]]:
+    """Failures encountered, as ``{task_id, title, label, error, fclass,
+    recovered}`` records.
 
     Two sources, without double-counting:
 
     * every task that ended ``failed``/``blocked`` becomes one record whose
       error is ``tasks.error_log``, falling back to the newest attempt's
-      ``error_excerpt`` (a lease-expiry failure has no attempt rows);
+      ``error_excerpt`` (a lease-expiry failure has no attempt rows); these
+      carry ``fclass='task'`` and ``recovered=False``;
     * the failed/retried attempts of tasks that did NOT end failed/blocked
       (a task that failed attempt 1 and succeeded on attempt 2) become one
-      record per attempt, so a recovered failure stays visible.
+      record per attempt, so a recovered failure stays visible; these carry
+      the attempt's normalized failure class and ``recovered=True``.
+
+    An attempt that recorded neither an excerpt nor a class is kept (not
+    dropped): its error reads ``no failure detail recorded`` so the gap is
+    visible to the analyst instead of silently vanishing.
     """
-    failures: list[dict[str, str]] = []
+    failures: list[dict[str, Any]] = []
     tasks = _tasks(conn, workflow_id)
     ended_bad: set[str] = set()
     for row in tasks:
@@ -118,7 +129,9 @@ def collect_failures(conn: Any, workflow_id: str) -> list[dict[str, str]]:
         failures.append({"task_id": tid,
                          "title": str(_field(row, "title", "")),
                          "label": f"task {status}",
-                         "error": error})
+                         "error": error,
+                         "fclass": "task",
+                         "recovered": False})
     for row in tasks:
         tid = str(_field(row, "task_id", ""))
         if tid in ended_bad:
@@ -128,17 +141,46 @@ def collect_failures(conn: Any, workflow_id: str) -> list[dict[str, str]]:
             if attempt_status not in FAILED_ATTEMPT_STATUSES:
                 continue
             excerpt = str(_field(attempt, "error_excerpt", "")).strip()
-            fclass = str(_field(attempt, "failure_class", "")).strip()
-            if not excerpt and not fclass:
-                continue
-            label = f"attempt {_field(attempt, 'attempt_no', 0)}"
-            if fclass:
-                label += f"/{fclass}"
+            raw_class = str(_field(attempt, "failure_class", "")).strip()
+            fclass = raw_class or "unclassified"
+            n = _field(attempt, "attempt_no", 0)
             failures.append({"task_id": tid,
                              "title": str(_field(row, "title", "")),
-                             "label": label,
-                             "error": excerpt or fclass})
+                             "label": f"attempt {n}/{fclass}",
+                             "error": excerpt or raw_class or "no failure detail recorded",
+                             "fclass": fclass,
+                             "recovered": True})
     return failures
+
+
+def summarize_failures(failures: list[dict]) -> dict:
+    """Roll a failures list into {total, by_class, recovered, terminal, retried_tasks}.
+
+    by_class counts attempt-level records (fclass != "task") keyed by fclass,
+    keys inserted in ascending alphabetical order. terminal = task-level count,
+    recovered = attempt-level count, retried_tasks = distinct task_ids of
+    attempt-level records. Pure; deterministic; no DB.
+    """
+    counts: dict[str, int] = {}
+    recovered = 0
+    terminal = 0
+    retried: set[str] = set()
+    for failure in failures:
+        fclass = str(failure.get("fclass") or "")
+        if fclass == "task":
+            terminal += 1
+            continue
+        recovered += 1
+        retried.add(str(failure.get("task_id") or ""))
+        key = fclass or "unclassified"
+        counts[key] = counts.get(key, 0) + 1
+    return {
+        "total": len(failures),
+        "by_class": dict(sorted(counts.items())),
+        "recovered": recovered,
+        "terminal": terminal,
+        "retried_tasks": len(retried),
+    }
 
 
 def _last_error_excerpt(conn: Any, task_id: str) -> str:
@@ -230,6 +272,21 @@ def render_postmortem(outcomes: list[dict[str, str]],
                 f"{outcome.get('status', '')}")
         sections.append("\n".join(lines))
     if failures:
+        pattern = summarize_failures(failures)
+        plines = ["### Failure pattern summary"]
+        items = list(pattern["by_class"].items())
+        cls_txt = ", ".join(f"{c} x{n}" for c, n in items[:MAX_PATTERN_CLASSES])
+        if len(items) > MAX_PATTERN_CLASSES:
+            cls_txt += f", +{len(items) - MAX_PATTERN_CLASSES} more"
+        plines.append(f"- {pattern['total']} failure(s): {cls_txt}"
+                      if cls_txt else f"- {pattern['total']} failure(s)")
+        plines.append(f"- {pattern['recovered']} attempt failure(s) across "
+                      f"{pattern['retried_tasks']} task(s) recovered; "
+                      f"{pattern['terminal']} task(s) ended failed/blocked")
+        if len(failures) > MAX_FAILURES:
+            plines.append(f"- showing {MAX_FAILURES} of {len(failures)} "
+                          f"failures (list capped at {MAX_FAILURES})")
+        sections.append("\n".join(plines))
         lines = ["### Failures encountered"]
         for failure in failures[:MAX_FAILURES]:
             line = (f"- {failure.get('task_id', '')} "

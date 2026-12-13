@@ -487,3 +487,46 @@ def test_long_fields_are_clipped_with_the_marker(db):
     rec = snap.evidence["workflow:wf-bbbb"]
     assert rec["goal"].endswith(TRUNCATION_MARKER)
     assert len(rec["goal"]) <= 120
+
+
+# ------------------------------------------------- failure-analysis additions
+def test_new_finding_omits_empty_optional_keys():
+    from clams.postmortem.report import new_finding
+    f = new_finding(finding_id="F1", ftype="task_failed", severity="error",
+                    summary="s", evidence_refs=["task:x"])
+    assert "error_excerpts" not in f
+    assert "failure_summary" not in f
+    assert "error_excerpts_truncated" not in f
+    f2 = new_finding(finding_id="F1", ftype="task_failed", severity="error",
+                     summary="s", evidence_refs=["task:x"],
+                     error_excerpts=["e"], failure_summary={"a": 1},
+                     error_excerpts_truncated=True)
+    assert f2["error_excerpts"] == ["e"]
+    assert f2["failure_summary"] == {"a": 1}
+    assert f2["error_excerpts_truncated"] is True
+
+
+def test_finding_types_match_playbook():
+    """Every finding type has a recommendation entry: feeding one finding of
+    each type must produce one recommendation each (guards the playbook
+    KeyError at its source)."""
+    from clams.postmortem.report import (FINDING_TYPES, derive_recommendations,
+                                         new_finding)
+    findings = [new_finding(finding_id=f"F{i:03d}", ftype=t, severity="warn",
+                            summary="s", evidence_refs=["task:x"])
+                for i, t in enumerate(FINDING_TYPES, start=1)]
+    recs = derive_recommendations(findings)
+    assert len(recs) == len(FINDING_TYPES)
+    assert {r["finding_id"] for r in recs} == {f["finding_id"] for f in findings}
+
+
+def test_failure_summaries_section_validates(db):
+    _seed(db)
+    report = run_postmortem(db)
+    assert "failure_summaries" in report
+    validate_report(report)
+    bad = copy.deepcopy(report)
+    bad["failure_summaries"] = "x"
+    with pytest.raises(ReportValidationError) as exc:
+        validate_report(bad)
+    assert any("failure_summaries" in e for e in exc.value.errors)
