@@ -98,6 +98,17 @@ class Brief(BaseModel):
     # compact summary of why the previous attempt failed the gate, injected
     # at dispatch time for attempt > 1 (retry work reuse)
     prior_failure: Optional[str] = None
+    # elements the agent's final summary must contain (the #607 summary
+    # requirement). Declared => the gate checks them; a run where every
+    # required command passed but the summary tripped is classified
+    # summary_only, which arms the retry fast path. Empty => no summary
+    # requirement, behavior unchanged.
+    summary_required: list[str] = Field(default_factory=list)
+    # the failure classification the prior attempt's gate recorded
+    # ("summary_only" | "substantive", #607), shipped at dispatch for
+    # attempt > 1 so the retry fast path can decide without the bus-only
+    # executor reading the DB
+    prior_failure_classification: Optional[str] = None
     # what kind of work the task is: "patch" (modifies existing working code)
     # or "greenfield" (creates new files). Absent means "infer from the tree".
     # Drives Recorded Learnings injection (clams.commands).

@@ -280,10 +280,17 @@ def gate_with_reuse(gate: EvidenceGate, worktree: Path, brief: dict[str, Any],
                     checkpoint_sha: Optional[str] = None,
                     decision_event: Optional[dict[str, Any]] = None,
                     toolchain_state: Optional[list[str]] = None,
-                    request_id: str = ""
+                    request_id: str = "",
+                    prior_attempt_head: Optional[str] = None,
+                    prior_failure_classification: Optional[str] = None,
+                    agent_summary: Optional[str] = None
                     ) -> dict[str, Any]:
     """Run the evidence gate, serving a prior PASS verdict when the request
     key matches (see the module docstring).
+
+    ``prior_attempt_head`` (the head the previous attempt left on this branch,
+    supplied on a retry) is forwarded to the gate so the #405 re-verify-then-
+    accept path can accept an already-committed fix with no new commit.
 
     On a hit the cached evidence is returned flagged ``reused`` with zero
     gate commands executed — the verdict is a pass, so the caller marks the
@@ -302,7 +309,11 @@ def gate_with_reuse(gate: EvidenceGate, worktree: Path, brief: dict[str, Any],
             return cached
     evidence = gate.run(worktree, brief, base_ref, scope_base=scope_base,
                         checkpoint_sha=checkpoint_sha,
-                        decision_event=decision_event)
+                        decision_event=decision_event,
+                        prior_attempt_head=prior_attempt_head,
+                        prior_failure_classification=(
+                            prior_failure_classification),
+                        agent_summary=agent_summary)
     if key:
         cache.record(evidence, key=key)
     return evidence

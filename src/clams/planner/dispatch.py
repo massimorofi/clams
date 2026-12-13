@@ -154,6 +154,18 @@ def build_dispatch_brief(conn, claimed, settings) -> dict:
         block = retry_failure_block(capsule, fs)
         if block:
             brief["prior_failure"] = block
+        # #607: ship the prior attempt's summary-vs-code classification (the
+        # gate records it in its evidence, persisted verbatim into
+        # result_json) so the retry fast path can decide on an unchanged head
+        # without the bus-only executor reading the DB.
+        try:
+            _prev_ev = (json.loads(claimed["result_json"] or "{}")
+                        .get("evidence") or {})
+            _fc = str(_prev_ev.get("failure_classification") or "")
+        except (ValueError, TypeError, AttributeError):
+            _fc = ""
+        if _fc:
+            brief["prior_failure_classification"] = _fc
     return brief
 
 

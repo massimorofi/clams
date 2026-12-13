@@ -857,7 +857,25 @@ class ExecutorRunner:
                 # evidence belongs to a request, not just to a tree: two tasks
                 # can stand on the same HEAD with the same diff, and one's pass
                 # is not the other's proof
-                request_id=f"{msg.task_id}:{msg.attempt}")
+                request_id=f"{msg.task_id}:{msg.attempt}",
+                # #405 retry re-verify: on attempt N>1 the seed head IS the
+                # prior attempt's head (per-task mode seeds from attempt N-1's
+                # branch, per-workflow mode reopens the same tree), so a gate
+                # that finds the head unmoved re-runs the required commands
+                # against that state and accepts the already-committed fix
+                # instead of mandating a new commit
+                prior_attempt_head=(seed_sha if msg.attempt > 1 else None),
+                # #607 retry fast path: the classification the prior attempt's
+                # gate recorded rides the brief (dispatch ships it from
+                # result_json); with an unchanged head and a summary-only prior
+                # failure the gate re-checks only the summary requirement
+                # instead of re-running the required commands
+                prior_failure_classification=(
+                    brief.prior_failure_classification
+                    if msg.attempt > 1 else None),
+                # the summary the fast path re-checks (and the full path
+                # checks when the brief declares a summary requirement)
+                agent_summary=final)
             # the gate's command output is transcript too; spilled output
             # counts at its full size (output_chars), not the bounded excerpt
             self.transcript.add(session_ref,
