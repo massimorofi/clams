@@ -11,6 +11,8 @@ import logging
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
@@ -796,8 +798,137 @@ class WorktreeManager:
         files, _raw = self._merge_tree_check(clone, start, integration_ref)
         return files
 
+    # ------------------------------------------- hotspot auto-resolution
+    #: Named git merge driver that marks a conflicted path as a hotspot file:
+    #: ``.gitattributes`` maps e.g. ``package.json merge=clams-json`` and the
+    #: driver itself is ``hotspot_merge.py``, committed at the repo root.
+    HOTSPOT_MERGE_DRIVER = "clams-json"
+    HOTSPOT_DRIVER_SCRIPT = "hotspot_merge.py"
+
+    def _merge_driver_attr(self, cwd: Path, path: str) -> Optional[str]:
+        """The merge-driver name ``.gitattributes`` assigns to ``path``.
+
+        ``git check-attr merge`` answers ``<path>: merge: <value>``; an
+        unset/unspecified attribute (or a valueless ``set``/``true``) names
+        no driver and yields None. Classification goes through the very
+        attribute the driver is registered by, so the two can never disagree.
+        """
+        try:
+            out = _run(["git", "check-attr", "merge", "--", path], cwd=cwd)
+        except GitError:
+            return None
+        _, _, value = out.partition(": merge:")
+        value = value.strip()
+        if value in ("", "unspecified", "unset", "set", "true", "false"):
+            return None
+        return value
+
+    def _split_hotspot_conflicts(self, cwd: Path,
+                                 files: list[str]) -> tuple[list[str], list[str]]:
+        """Classify conflicted paths into ``(hotspot, manual)`` by their
+        merge-driver attribute. Only the Clams hotspot driver counts: a path
+        mapped to some other driver is not this mechanism's to resolve."""
+        hotspot: list[str] = []
+        manual: list[str] = []
+        for f in files:
+            if self._merge_driver_attr(cwd, f) == self.HOTSPOT_MERGE_DRIVER:
+                hotspot.append(f)
+            else:
+                manual.append(f)
+        return hotspot, manual
+
+    def _unmerged_paths(self, cwd: Path) -> list[str]:
+        """Paths still in a conflicted (unmerged) index state in ``cwd``."""
+        out = _run(["git", "diff", "--name-only", "--diff-filter=U"], cwd=cwd)
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def _index_stage(self, cwd: Path, stage: int, path: str) -> Optional[str]:
+        """Content of index stage ``stage`` (1 base, 2 ours, 3 theirs) of a
+        conflicted path; None when that stage does not exist — add/add has no
+        base stage, delete/modify carries only two stages."""
+        try:
+            return _run(["git", "show", f":{stage}:{path}"], cwd=cwd)
+        except GitError:
+            return None
+
+    def _run_hotspot_driver(self, driver: Path, base: str, ours: str,
+                            theirs: str) -> Optional[str]:
+        """Invoke the hotspot merge driver CLI (``driver <A> <O> <B>``, git's
+        merge-driver contract: the merged result is written back to ``A``).
+
+        None on any failure — the driver exits non-zero on input it cannot
+        parse, and a failed driver must never produce a resolution.
+        """
+        with tempfile.TemporaryDirectory(prefix="clams-hotspot-") as td:
+            a = Path(td) / "ours"
+            o = Path(td) / "base"
+            b = Path(td) / "theirs"
+            a.write_text(ours, encoding="utf-8")
+            o.write_text(base, encoding="utf-8")
+            b.write_text(theirs, encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(driver), str(a), str(o), str(b)],
+                capture_output=True, text=True, env=trust_env())
+            if proc.returncode != 0:
+                log.warning("hotspot merge driver refused %s (exit %d): %s",
+                            driver, proc.returncode,
+                            (proc.stderr or proc.stdout).strip()[:200])
+                return None
+            return a.read_text(encoding="utf-8")
+
+    def _autoresolve_hotspot_conflicts(self, cwd: Path) -> list[dict]:
+        """Resolve the hotspot-file conflicts of a mid-merge checkout with the
+        deterministic driver: feed it the three index stages, stage the
+        merged content, and return one record per resolved file —
+        ``{"file", "strategy", "content"}``.
+
+        Everything it cannot resolve is left exactly as git left it —
+        unmerged, for the manual path: a non-hotspot conflict, a hotspot file
+        the driver refuses (bad JSON, a delete/modify with only two stages),
+        or a checkout without the driver script. Nothing is silently dropped:
+        the driver either produces the full merged document or the file stays
+        conflicted.
+        """
+        records: list[dict] = []
+        unmerged = self._unmerged_paths(cwd)
+        if not unmerged:
+            return records
+        hotspot, _manual = self._split_hotspot_conflicts(cwd, unmerged)
+        if not hotspot:
+            return records
+        driver = cwd / self.HOTSPOT_DRIVER_SCRIPT
+        if not driver.is_file():
+            log.warning("hotspot conflicts %s but %s is not in the merge "
+                        "checkout %s: leaving them for manual resolution",
+                        ", ".join(hotspot), self.HOTSPOT_DRIVER_SCRIPT, cwd)
+            return records
+        for path in hotspot:
+            ours = self._index_stage(cwd, 2, path)
+            theirs = self._index_stage(cwd, 3, path)
+            if ours is None or theirs is None:
+                log.warning("hotspot file %s is not a content conflict on "
+                            "both sides (deleted on one?): leaving it for "
+                            "manual resolution", path)
+                continue
+            base = self._index_stage(cwd, 1, path)
+            if base is None:
+                base = "{}\n"  # add/add: no ancestor — union both sides
+            resolved = self._run_hotspot_driver(driver, base, ours, theirs)
+            if resolved is None:
+                continue
+            (cwd / path).write_text(resolved, encoding="utf-8")
+            _run(["git", "add", "--", path], cwd=cwd)
+            records.append({"file": path,
+                            "strategy": self.HOTSPOT_MERGE_DRIVER,
+                            "content": resolved})
+            log.info("landing merge in %s: auto-resolved %s via the %s "
+                     "hotspot merge driver", cwd, path,
+                     self.HOTSPOT_MERGE_DRIVER)
+        return records
+
     def merge_to_base(self, repo: str, integration_ref: str,
-                      base_ref: str) -> str:
+                      base_ref: str,
+                      auto_resolved: Optional[list[dict]] = None) -> str:
         """Merge `integration_ref` into `base_ref` and push it. Returns the sha
         that was pushed.
 
@@ -817,6 +948,19 @@ class WorktreeManager:
         conflict path (``_conflict_files`` → question / agent resolution)
         flags it without a real merge ever being attempted.
 
+        A conflicted landing is not automatically a manual one though: when
+        the conflicts include hotspot files (paths the ``.gitattributes``
+        merge attribute maps to the Clams hotspot driver), the early refusal
+        is skipped and the real merge runs — on conflict,
+        :meth:`_autoresolve_hotspot_conflicts` feeds the driver the actual
+        conflict stages, stages its deterministic result, and the merge is
+        concluded and pushed when nothing is left unmerged. Conflicts the
+        driver cannot take (non-hotspot files, unparseable hotspot content)
+        still abort and raise exactly as before, so the manual path is
+        unchanged for them. When ``auto_resolved`` is given, one record per
+        driver-resolved file (``file``/``strategy``/``content``) is appended
+        to it — the landing result the runner reports back to the planner.
+
         Raises GitError on a conflict or a rejected push (a protected base
         branch, for instance). Nothing changes in that case: the merge is
         aborted and nothing is pushed.
@@ -829,10 +973,19 @@ class WorktreeManager:
             start = f"origin/{base_ref}"
         files, raw = self._merge_tree_check(clone, start, integration_ref)
         if files:
-            raise GitError(
-                f"git merge-tree pre-land check: merging {integration_ref} "
-                f"into {base_ref} would conflict; nothing was merged or "
-                f"pushed\n{raw.strip()[:500]}")
+            hotspot, _manual = self._split_hotspot_conflicts(clone, files)
+            if not hotspot:
+                raise GitError(
+                    f"git merge-tree pre-land check: merging {integration_ref} "
+                    f"into {base_ref} would conflict; nothing was merged or "
+                    f"pushed\n{raw.strip()[:500]}")
+            # at least one conflicted path is a hotspot file the deterministic
+            # driver can resolve: attempt the real merge and let the driver
+            # work on the actual conflict stages. Whatever it cannot resolve
+            # still aborts and raises below, exactly as before.
+            log.info("pre-land check: merging %s into %s conflicts on hotspot "
+                     "file(s) %s; attempting deterministic auto-resolution",
+                     integration_ref, base_ref, ", ".join(hotspot))
         path = self.work_root / _slug(repo) / "integrate-base"
         if path.exists():
             shutil.rmtree(path, ignore_errors=True)
@@ -848,12 +1001,24 @@ class WorktreeManager:
                 _run(["git", "-c", f"user.name={name}",
                       "-c", f"user.email={email}",
                       "merge", "--no-edit", integration_ref], cwd=path)
-            except GitError:
-                try:
-                    _run(["git", "merge", "--abort"], cwd=path)
-                except GitError:
-                    pass
-                raise
+            except GitError as merge_exc:
+                records = self._autoresolve_hotspot_conflicts(path)
+                if auto_resolved is not None:
+                    auto_resolved.extend(records)
+                if self._unmerged_paths(path):
+                    # a conflict the hotspot driver could not (or must not)
+                    # resolve: the manual path, unchanged — abort and let the
+                    # original merge error carry git's CONFLICT lines.
+                    try:
+                        _run(["git", "merge", "--abort"], cwd=path)
+                    except GitError:
+                        pass
+                    raise merge_exc
+                # every conflict was a hotspot file the driver resolved and
+                # staged: conclude the merge with the integration identity.
+                _run(["git", "-c", f"user.name={name}",
+                      "-c", f"user.email={email}",
+                      "commit", "--no-edit"], cwd=path)
             sha = self.head_commit(path)
             _run(["git", "push", "origin", f"HEAD:refs/heads/{base_ref}"],
                  cwd=path)

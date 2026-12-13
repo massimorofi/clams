@@ -324,10 +324,18 @@ class ExecutorRunner:
         of a log line nobody reads.
         """
         sha = ""
+        auto_resolved: list[dict] = []
         try:
             sha = self.wt.merge_to_base(msg.repo, msg.integration_branch,
-                                        msg.base_ref)
+                                        msg.base_ref,
+                                        auto_resolved=auto_resolved)
             ok, detail = True, sha[:10]
+            if auto_resolved:
+                # the hotspot driver resolved conflicts on the landing merge;
+                # name what it took (file + strategy) in the landing result so
+                # the workflow event log shows what was auto-resolved
+                detail += "; auto-resolved: " + ", ".join(
+                    f"{r['file']} ({r['strategy']})" for r in auto_resolved)
         except Exception as exc:  # noqa: BLE001
             log.warning("workflow %s: merge into %s failed: %s",
                         msg.workflow_id, msg.base_ref, exc)
