@@ -11,7 +11,7 @@ occupies. Spec only — no implementation code in this document.
 | --- | --- | --- |
 | Storage | `project_memories` (migration 022): `id`, `project_key`, `kind`, `key`, `value`, `tokens`, `workflow_id`, `created_at`, `updated_at`, `UNIQUE(project_key, kind, key)`. `confidence REAL DEFAULT 1.0` and `last_decay TEXT` are added lazily on first CLI use (no migration). | `migrations/022_context_usage.sql`, `src/clams/cli/_cli.py::_ensure_memory_schema` |
 | Decay rule | `periods = floor(days_untouched / 30)`; `confidence *= 0.9 ** periods`; drop when decayed `confidence < 0.2`. Decay clock advances by exactly the whole periods consumed, so a second prune the same day is a no-op. Constants `MEMORY_DECAY_FACTOR=0.9`, `MEMORY_DECAY_DAYS=30`, `MEMORY_DROP_BELOW=0.2`. | `src/clams/cli/_cli.py::_memory_decay` |
-| CLI | `clams workflow memory <project> [--list|--prune] [--json] [--db PATH]`. `--list` is a read-only dry-run preview; `--prune` applies decay and **hard-deletes** rows below 0.2. No pin, no restore, no cross-project view. | `src/clams/cli/_cli.py::_workflow_memory`, `docs/workflow-memory.md` |
+| CLI | `clams workflow memory <project> [--list|--prune] [--json] [--db PATH]`. `--list` is a read-only dry-run preview; `--prune` applies decay and **hard-deletes** rows below 0.2. No pin, no restore, no cross-project view. | `src/clams/cli/_cli.py::_workflow_memory`, `doc/workflow-memory.md` |
 | learn()/recall() | `BuiltinContextProvider.learn(project_key, event, key=…)` upserts on `(project_key, kind, key)`; `recall(workflow_id, query, limit)` does a `LIKE` search over `key`/`value`, returns `[]` when `CLAMS_MEMORY_PROMOTE` is off. `recall()` does **not** filter by confidence and does not see decay. | `src/clams/context/providers/builtin.py` |
 | Mirrors | `mem0` / `graphiti` providers (`CLAMS_CONTEXT_PROVIDER`) implement the same five methods (`append/recent/recall/learn/purge`) behind `ResilientProvider` (time-boxed, circuit-broken, fallback to the SQLite result). They mirror what SQLite holds; nothing mirrors deletions or decay back to them. | `src/clams/context/providers/{mem0,graphiti,base}.py` |
 | HTTP today | **No memory endpoints.** Memory is only reachable through `GET /api/v1/workflows/{id}/context` (per-workflow view) or the CLI. No list/stats/detail/mutation surface exists. | `src/clams/api/app.py` |
@@ -227,7 +227,7 @@ dry-run → confirm flow.
 - **Empty state** — when a project (or All) has no memories: illustration-free
   quiet panel explaining that memories appear when a finished workflow
   promotes durable facts (`CLAMS_MEMORY_PROMOTE`), with a link to
-  docs/workflow-memory.md and a "Refresh" action. Distinct copy for
+  doc/workflow-memory.md and a "Refresh" action. Distinct copy for
   "no project has memories yet" vs "this project's memories are all released"
   (the latter offers Restore-all preview).
 

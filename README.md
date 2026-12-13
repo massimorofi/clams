@@ -28,6 +28,17 @@ documents): [doc/index.md](doc/index.md).
 | [GitHub setup](doc/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules, pushed task branches and merged task branch deletion |
 | [Workflow recovery runbook](doc/workflow-recovery.md) | Recovering a blocked/failed workflow with one `recover` command: orphan + stale-success sweeps, replan from the last successful step, idempotency & audit trail |
 | [Workflow memory](doc/workflow-memory.md) | Two-tier workflow context, `per_task`/`per_workflow` sessions and workspaces, budget accounting and project memory |
+| [Environment variables](doc/environment-variables.md) | Complete `CLAMS_*` reference, precedence layers, runtime-editable settings and worked `.env` examples |
+| [clams-admin](doc/clams-admin.md) | Terminal UI for live configuration, plus the greenfield deployment generator and its decisions |
+| [Executor topology](doc/executors-topology.md) | `<agent>.<runner>` naming, how runners share an agent, and the sequential-workflow concurrency rule |
+| [GitHub webhook intake](doc/github-webhook-intake.md) | Signed `POST /webhooks/github` deliveries: authentication, ledger row, command enqueue, replay semantics |
+| [GitHub feedback route](doc/github-feedback-route.md) | How the planner consumes GitHub events, correlates PR heads and routes check/feedback outcomes |
+| [Replan & supersede](doc/replan-supersede.md) | How a replan cancels superseded failed tasks so they stop poisoning the workflow outcome |
+| [Skill lifecycle](doc/skill-lifecycle.md) | Propose → evaluate → approve → activate → rollback, and the `clams skills` CLI |
+| [Worker progress & handoffs](doc/worker-progress-handoffs.md) | Append-only worker progress, stale-attempt fencing, operator handoffs and question/answer flow |
+| [Self-improvement](doc/self-improvement.md) | Terminal-workflow analysis → improvement proposals → review/filing, plus learnings ingestion |
+| [Post-mortem](doc/postmortem.md) | Read-only `clams postmortem` JSON evidence report for terminal workflows (schema 1.3.0) |
+| [Issue #201 root cause](doc/issue-201-root-cause.md) | Why a workflow could close an issue without fix evidence, and the completion-time fix-verification gate |
 | [Telegram guide](doc/telegram.md) | User-facing: enabling the claudio-gateway service with the `TELEGRAM_*` variables, the fast in-chat slash commands and what each one runs, answering questions from the chat |
 | [Claudio Telegram channel](doc/claudio-telegram.md) | Operator chat via the claudio-gateway service: `CLAMS_CLAUDIO_TELEGRAM_*` configuration, monitoring, and the executor question/answer flow |
 
