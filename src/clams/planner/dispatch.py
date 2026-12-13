@@ -21,7 +21,8 @@ from .. import contracts
 from ..db import (repo_attempts, repo_events, repo_outbox, repo_skills,
                   repo_tasks, repo_workflows)
 from ..db.conn import immediate, utcnow_s
-from . import criteria, dedup, dedupe_issue, deliverable_scope, premise
+from . import (criteria, dedup, dedupe_child, dedupe_issue,
+               deliverable_scope, premise)
 
 log = logging.getLogger("clams.dispatch")
 
@@ -157,6 +158,21 @@ def build_dispatch_brief(conn, claimed, settings) -> dict:
     return brief
 
 
+def _close_duplicate_before_dispatch(conn, task_id: str, reason: str,
+                                     note: str) -> None:
+    """Close a pre-dispatch duplicate through the legal terminal transition.
+
+    The shared close the pre-dispatch dedupe gates use (issue-level
+    dedupe-issue, child-goal dedupe-child): the tasks CHECK constraint fixes
+    the row-level status vocabulary, so the gate's verdict lives in the event
+    and the reason naming what already holds the work rides on the row.
+    """
+    with immediate(conn):
+        repo_tasks.transition(conn, task_id, "cancelled", error_log=reason)
+        repo_events.append_event(conn, "task", task_id, "warn",
+                                 f"{note}: {reason}")
+
+
 def dispatch_ready(conn, bus, settings) -> list[str]:
     """pending->ready (deps) then ready->dispatched + outbox publish."""
     with immediate(conn):
@@ -184,8 +200,6 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
     inflight = repo_tasks.workflows_with_inflight(conn)
     for row in repo_tasks.by_status(conn, "ready"):
         task_id = row["task_id"]
-        if row["workflow_id"] in inflight:
-            continue
         # The ready set was read before this loop started, and a gate below can
         # rewrite *another* ready task's brief in the same pass: a #314 merge
         # folds a subsumed task's acceptance into a live sibling that may sit
@@ -196,6 +210,32 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
         if current is None or current["status"] != "ready":
             continue
         row = current
+        # Pre-dispatch child-goal dedupe (dedupe-child): a second task for a
+        # child goal another task of this workflow already owns must never run
+        # beside it. An equivalent task (same child id and task kind/goal
+        # signature) that is still open holds the slot: the duplicate is
+        # closed, not dispatched in parallel. One that already succeeded
+        # delivered the work: the proposal is closed as superseded-already-
+        # done through the same terminal closure the issue-level dedupe uses,
+        # not re-run (#296 triple land tasks, #400 duplicate confirm tasks).
+        # This gate runs *before* the one-in-flight skip below so a duplicate
+        # is closed even while its workflow is busy — it must never queue
+        # behind its original to be dispatched on a later pass.
+        child_dup = dedupe_child.check_task(conn, row)
+        if child_dup.status == dedupe_child.DUPLICATE_OPEN:
+            _close_duplicate_before_dispatch(
+                conn, task_id, child_dup.reason,
+                "duplicate task closed before dispatch: equivalent task for "
+                "the same child goal is already open")
+            continue
+        if child_dup.status == dedupe_child.SUPERSEDED:
+            _close_duplicate_before_dispatch(
+                conn, task_id, child_dup.reason,
+                "duplicate task closed as superseded-already-done before "
+                "dispatch")
+            continue
+        if row["workflow_id"] in inflight:
+            continue
         # Pre-dispatch duplicate gate (#314): a task that repeats a live
         # sibling's work must never reach an executor. An exact duplicate of
         # an earlier sibling (or of already-delivered work) is dropped; a
@@ -245,13 +285,9 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
             worktree=_wf_get(wf, "workspace_path"),
             branch=json.loads(row["brief_json"]).get("base_ref") or "main")
         if issue_dup.status == dedupe_issue.ALREADY_DONE:
-            with immediate(conn):
-                repo_tasks.transition(conn, task_id, "cancelled",
-                                      error_log=issue_dup.reason)
-                repo_events.append_event(
-                    conn, "task", task_id, "warn",
-                    "duplicate task closed as already-done before dispatch: "
-                    f"{issue_dup.reason}")
+            _close_duplicate_before_dispatch(
+                conn, task_id, issue_dup.reason,
+                "duplicate task closed as already-done before dispatch")
             continue
         # Pre-dispatch acceptance-criteria gate (#313): a spec must declare
         # its language/stack and concrete required outputs before it may
