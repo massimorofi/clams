@@ -49,8 +49,13 @@ def loop(tmp_path):
 
 
 def _age_stamp(db, seconds_ago):
+    # No int() truncation: the loop gate compares time.time() - float(stamp),
+    # so truncating here ages the stamp by up to a full second and a
+    # "just inside the interval" stamp (interval - 1) can cross the boundary
+    # mid-test — the flake this avoids. The gate parses the value with
+    # float(), so a fractional stamp is exactly what it expects.
     set_runtime_state(db, "learnings_sync_last",
-                      str(int(time.time()) - seconds_ago))
+                      str(time.time() - seconds_ago))
     db.commit()
 
 
