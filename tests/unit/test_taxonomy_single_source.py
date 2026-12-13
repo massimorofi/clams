@@ -443,3 +443,20 @@ def test_taxonomy_postmortem_infra_classes_value_and_consumers():
         == taxonomy.FAILURE_CLASS_CONFIG
     assert classify_failure("failed", True, "claudio:unavailable") \
         == taxonomy.FAILURE_CLASS_INFRA
+
+
+def test_taxonomy_postmortem_report_infra_classes_is_the_taxonomy_constant():
+    """Binding half: the regressed site reads the taxonomy tuple *itself*.
+
+    The base-ref red that made ``python -m pytest -q tests/unit`` exit 1 on
+    main was this file's literal scan failing on ``report.py`` line 87, which
+    inlined ``("infra", "config")`` until 7961550 routed the match through
+    ``taxonomy.POSTMORTEM_INFRA_FAILURE_CLASSES``. The literal scan proves no
+    bare names return and the value test proves the tuple's contents, but
+    neither pins the binding at that site: a rebuilt copy under different
+    names (``INFRA_CLASSES = ("infra",) + ("config",)`` or a renamed
+    mirror) would slip past both. Pin identity so the one source is the
+    object the postmortem scan actually uses.
+    """
+    from clams.postmortem import report
+    assert report.INFRA_CLASSES is taxonomy.POSTMORTEM_INFRA_FAILURE_CLASSES
