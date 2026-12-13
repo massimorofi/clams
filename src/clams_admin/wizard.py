@@ -21,15 +21,17 @@ from __future__ import annotations
 
 import getpass
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional
 
 from .errors import AdminError
 from .model import Deployment
-from .preview import redacted_summary, render_summary_table
+from .preview import docs_reverification_step, redacted_summary, render_summary_table
 from .render_env import TokenBundle
 
 __all__ = ["Question", "SECTIONS", "REVIEW_CHOICES", "run_wizard", "ensure_tokens",
-           "sync_executors", "set_path", "coerce_answer", "question_count"]
+           "sync_executors", "set_path", "coerce_answer", "question_count",
+           "review_summary"]
 
 TOTAL_STEPS = 7
 
@@ -330,10 +332,15 @@ def run_wizard(
     console: Any,
     *,
     preview_fn: Optional[Callable[[], str]] = None,
+    conflicts: Optional[Iterable[Path | str]] = None,
 ) -> tuple[str, Deployment]:
     """Run the seven sections. Returns ``(action, deployment)``.
 
     ``action`` is ``"apply"`` or ``"cancel"``. Nothing is written here.
+
+    ``conflicts`` optionally carries the landing's conflict set; when it
+    co-conflicts source and documentation the Review step surfaces an
+    explicit ``Docs re-verification`` step listing the affected doc paths.
     """
     data = deployment.to_dict(include_secrets=True)
     sync_executors(data)
@@ -346,6 +353,9 @@ def run_wizard(
     while True:
         console.rule(f"[{TOTAL_STEPS}/{TOTAL_STEPS}] Review")
         console.print(review_summary(Deployment.from_dict(data)))
+        step = docs_reverification_step(conflicts)
+        if step:
+            console.print("\n".join(step))
         answer = console.ask(
             "Review",
             choices=list(REVIEW_CHOICES),

@@ -25,6 +25,14 @@ __all__ = [
     "COMPOSE_RELPATH",
     "STATE_RELPATH",
     "SECRET_KEY_PATTERNS",
+    "SOURCE_PREFIX",
+    "DOCS_DIR",
+    "README_NAME",
+    "DOCS_REVERIFICATION_TITLE",
+    "is_source_conflict",
+    "is_docs_conflict",
+    "detect_docs_reverification",
+    "docs_reverification_step",
     "load_deployment_file",
     "build_plan",
     "redacted_summary",
@@ -344,6 +352,84 @@ def compose_diff(existing_text: Optional[str], planned_text: str) -> list[str]:
 
 
 # --------------------------------------------------------------------------
+# source/docs co-conflict detection (landing conflict resolution)
+# --------------------------------------------------------------------------
+#: A landing conflict path counts as *source* when it lives under this prefix.
+SOURCE_PREFIX = "src/"
+#: Documentation lives in this directory ...
+DOCS_DIR = "docs"
+#: ... plus the top-level README.
+README_NAME = "README.md"
+#: Heading of the re-verification step surfaced in preview/wizard output.
+DOCS_REVERIFICATION_TITLE = "Docs re-verification"
+
+
+def _conflict_parts(path: Path | str) -> tuple[str, ...]:
+    """Normalized path segments of one conflict entry (posix, no leading ``./``)."""
+    text = str(path).replace("\\", "/").strip().lstrip("./")
+    return tuple(part for part in text.split("/") if part)
+
+
+def is_source_conflict(path: Path | str) -> bool:
+    """True when ``path`` is a source file (lives under ``src/``)."""
+    parts = _conflict_parts(path)
+    return len(parts) > 1 and parts[0] == SOURCE_PREFIX.rstrip("/")
+
+
+def is_docs_conflict(path: Path | str) -> bool:
+    """True when ``path`` is documentation: ``README.md`` or a ``docs/*.md`` file."""
+    parts = _conflict_parts(path)
+    if parts == (README_NAME,):
+        return True
+    return len(parts) > 1 and parts[0] == DOCS_DIR and parts[-1].endswith(".md")
+
+
+def detect_docs_reverification(conflicts: Iterable[Path | str]) -> list[str]:
+    """Doc paths needing re-verification when a landing co-conflicts source and docs.
+
+    A landing's *conflict set* mixes concerns when it contains at least one
+    source file (under ``src/``) **and** at least one documentation file
+    (``README.md`` or ``docs/*.md``): resolving the code conflicts silently
+    invalidates the docs, so the conflicting docs are flagged for explicit
+    re-verification against the resolved code. Source-only or docs-only
+    conflict sets return an empty list — no step is emitted.
+    """
+    source_seen = False
+    docs: list[str] = []
+    for conflict in conflicts or ():
+        if is_source_conflict(conflict):
+            source_seen = True
+        elif is_docs_conflict(conflict):
+            text = str(conflict)
+            if text not in docs:
+                docs.append(text)
+    if not source_seen or not docs:
+        return []
+    return sorted(set(docs))
+
+
+def docs_reverification_step(conflicts: Iterable[Path | str] | None) -> Optional[list[str]]:
+    """The printable ``Docs re-verification`` step, or ``None`` when not needed.
+
+    Shared by :func:`describe` and the configure wizard so both surfaces emit
+    the identical step for a landing whose conflict set co-conflicts source
+    and documentation.
+    """
+    if conflicts is None:
+        return None
+    docs = detect_docs_reverification(conflicts)
+    if not docs:
+        return None
+    lines = [
+        DOCS_REVERIFICATION_TITLE,
+        "  The landing's conflict set mixes source and documentation changes.",
+        "  Re-verify these docs against the resolved code:",
+    ]
+    lines.extend(f"    - {doc}" for doc in docs)
+    return lines
+
+
+# --------------------------------------------------------------------------
 # one-shot rendering (used by ``clams-admin preview``)
 # --------------------------------------------------------------------------
 def describe(
@@ -352,8 +438,14 @@ def describe(
     plan: Optional[writer.WritePlan] = None,
     *,
     template_root: Optional[Path | str] = None,
+    conflicts: Optional[Iterable[Path | str]] = None,
 ) -> str:
-    """The full printable preview: summary table, file list, compose diff."""
+    """The full printable preview: summary table, file list, compose diff.
+
+    ``conflicts`` optionally carries the landing's conflict set; when it
+    co-conflicts source and documentation the preview appends an explicit
+    ``Docs re-verification`` step listing the affected doc paths.
+    """
     root = Path(root)
     if plan is None:
         plan, _bundle = build_plan(deployment, root, template_root=template_root)
@@ -374,6 +466,10 @@ def describe(
     out.append("")
     out.append("Compose service/port diff")
     out.extend(compose_diff(current, compose_gen.render(deployment)))
+    step = docs_reverification_step(conflicts)
+    if step:
+        out.append("")
+        out.extend(step)
     return "\n".join(out)
 
 
