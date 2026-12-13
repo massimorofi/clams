@@ -7,7 +7,8 @@ cycle over a migrated database:
 * workflows marked completed (terminal status in ``workflows``) are
   excluded from ``in_flight_file_sets()``;
 * recording the same path twice is idempotent;
-* ``clear()`` removes the workflow's entry.
+* ``clear()`` removes the workflow's entry;
+* the table is created on init (registered in ``conn.migrate``).
 
 Uses the shared ``db`` fixture (tests/conftest.py): a fresh migrated DB
 per test, so the store's own ``ensure_schema`` runs against the real
@@ -141,3 +142,14 @@ def test_ensure_schema_is_idempotent(db):
     repo_contention.ensure_schema(db)
     repo_contention.ensure_schema(db)
     assert _row_count(db) == 0
+
+
+def test_migrate_creates_contention_table(db):
+    # The db fixture only ran connect() + migrate(): the contention table
+    # must already exist, because conn.migrate registers the store's
+    # ensure_schema in its Python-side fixups (the table is created on init,
+    # not lazily on first use).
+    row = db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+        (repo_contention.TABLE,)).fetchone()
+    assert row is not None and row["name"] == repo_contention.TABLE

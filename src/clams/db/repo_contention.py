@@ -20,9 +20,10 @@ produced it, and a missing parent is not evidence of completion).
 Schema lives here in Python (``ensure_schema``, statement-by-statement like
 :func:`clams.db.repo_improvements.ensure_schema`, so it is safe inside a
 caller's ``BEGIN IMMEDIATE``) rather than in a numbered ``migrations/*.sql``
-file: this store's scope is the db package, and every public function
-ensures the table exists before using it, so a fresh migrated database
-needs no extra wiring.
+file, and is registered with the db layer's init: :func:`clams.db.conn.migrate`
+calls it in its Python-side fixups, so a migrated database always has the
+table. Every public function also calls ``ensure_schema`` itself, keeping the
+store usable against a connection that has not been migrated yet.
 
 Stdlib only (sqlite3 + typing), matching the other repo_* modules: no
 pydantic, fastapi, httpx or clams.contracts import may appear here.
