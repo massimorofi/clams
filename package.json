@@ -2,9 +2,9 @@
   "name": "clams",
   "version": "2.0.0",
   "private": true,
-  "description": "npm entry point for the Clams test gate (`npm test -- <selector>` runs `pytest -k <selector>`) and root workspace scripts for repository-level tooling: test:verify runs the learning verify-before-done suite (rerun the originally failing command; done only when the rerun exits 0); `npm run test:frontend` runs the frontend component tests via vitest.",
+  "description": "npm entry point for the Clams test gate: `npm test` runs the repository pytest suite, and `npm test -- -k <selector>` forwards the selector to pytest. Root workspace scripts for repository-level tooling: test:verify runs the learning verify-before-done suite (rerun the originally failing command; done only when the rerun exits 0); `npm run test:frontend` runs the frontend component tests via vitest.",
   "scripts": {
-    "test": "pytest -k",
+    "test": "pytest",
     "test:verify": "python3 -m pytest tests/unit/test_learnings_invocation_rerun.py tests/unit/test_improvements_action_verify_rerun.py tests/integration/test_improvements_action.py",
     "test:frontend": "vitest run"
   },
