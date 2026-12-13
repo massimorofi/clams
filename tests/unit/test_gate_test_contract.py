@@ -83,3 +83,24 @@ def test_gate_test_contract_focused_location_is_tests_unit():
     assert FOCUSED_TEST_DIR == "tests/unit"
     assert is_focused_test_location("tests/unit/test_foo.py")
     assert not is_focused_test_location("tests/test_foo.py")
+
+
+def test_focused_test_location_is_the_single_consolidated_location():
+    """#494: the duplicate ``test_budget_warning.py`` files are consolidated.
+
+    The collision was ``tests/test_budget_warning.py`` beside
+    ``tests/unit/test_budget_warning.py`` — same basename on the collection
+    path, import-file-mismatch, aborted run. The fix is the single focused-
+    test location the contract states; this pins both halves of it: the
+    contract names ``tests/unit``, and exactly one ``test_budget_warning.py``
+    exists under ``tests/`` — in that location. A re-split of the file (or a
+    move out of the focused-test dir) fails here, not in collection.
+    """
+    from clams.contracts import FOCUSED_TEST_DIR, is_focused_test_location
+
+    assert FOCUSED_TEST_DIR == "tests/unit"
+    budget = sorted(str(f.relative_to(REPO_ROOT))
+                    for f in (REPO_ROOT / "tests").rglob(
+                        "test_budget_warning.py"))
+    assert budget == [f"{FOCUSED_TEST_DIR}/test_budget_warning.py"]
+    assert all(is_focused_test_location(p) for p in budget)

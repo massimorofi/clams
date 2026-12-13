@@ -30,8 +30,9 @@ report can never disagree about the taxonomy (#312).
 """
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
+from . import gate_baseline as gb
 from .executor.evidence import classify_gate_failure, rejection_records
 
 #: the two verdicts this path can produce
@@ -62,12 +63,19 @@ def _check_passed(check: Any) -> bool:
     return False
 
 
-def verdict_from_report(report: Optional[dict[str, Any]]) -> dict[str, Any]:
+def verdict_from_report(report: Optional[dict[str, Any]],
+                        baseline: Optional[Iterable[str]] = None) -> dict[str, Any]:
     """Derive the gate verdict from a verification report's structured fields.
 
     Accepts the report shape the evidence gate records (``checks`` entries
     with ``ok``/``exit``, plus the optional ``rejections`` records and
-    ``evaluated_commit`` of #312). Returns::
+    ``evaluated_commit`` of #312). ``baseline`` is the clean-main baseline of
+    :mod:`clams.gate_baseline` (#523): failing checks fully covered by it
+    are pre-existing/environment conditions, not this change's, and are
+    **excluded from the verdict** — a report whose every failure reproduces
+    on untouched main yields a pass, with the excluded ids recorded under
+    ``baseline_pre_existing``. Without a baseline the verdict is exactly as
+    the report declares (fail-closed). Returns::
 
         {"verdict": "pass" | "fail",
          "failure_class": "" | "code" | "environment" | "inconclusive",
@@ -99,8 +107,28 @@ def verdict_from_report(report: Optional[dict[str, Any]]) -> dict[str, Any]:
     checks = [c for c in (report.get("checks") or []) if isinstance(c, dict)]
     evaluated_commit = str(report.get("evaluated_commit") or "")
 
+    # #523: a failing check that reproduces on the clean-main baseline is a
+    # pre-existing/environment condition — it cannot have been caused by this
+    # change, so it is excluded from the verdict (recorded, not charged).
+    baseline_set = {str(b).strip() for b in (baseline or []) if str(b).strip()}
+    baselined: list[str] = []
+    if baseline_set and checks:
+        kept: list[dict[str, Any]] = []
+        for c in checks:
+            if not _check_passed(c) and gb.check_is_baselined(c, baseline_set):
+                baselined.append(str(c.get("cmd") or c.get("check")
+                                    or c.get("test") or ""))
+            else:
+                kept.append(c)
+        checks = kept
+
     if checks:
         passed = all(_check_passed(c) for c in checks)
+    elif baselined:
+        # every failing check was excluded as pre-existing: nothing is left
+        # to fail on, and the report's own `passed` flag counted them — the
+        # baseline overrides it (#523)
+        passed = True
     elif isinstance(report.get("passed"), bool):
         # no per-check records: fall back to the report's own structured
         # pass/fail field — still never its prose
@@ -123,8 +151,11 @@ def verdict_from_report(report: Optional[dict[str, Any]]) -> dict[str, Any]:
                 "rejections": [no_evidence]}
 
     if passed:
-        return {"verdict": VERDICT_PASS, "failure_class": "",
-                "rejections": []}
+        out: dict[str, Any] = {"verdict": VERDICT_PASS, "failure_class": "",
+                               "rejections": []}
+        if baselined:
+            out["baseline_pre_existing"] = baselined
+        return out
 
     rejections = [dict(r) for r in (report.get("rejections") or [])
                   if isinstance(r, dict)]
@@ -141,7 +172,12 @@ def verdict_from_report(report: Optional[dict[str, Any]]) -> dict[str, Any]:
                         "per-check records",
             "evaluated_commit": evaluated_commit,
         }]
-    return {"verdict": VERDICT_FAIL,
-            "failure_class": classify_gate_failure(
-                {"passed": False, "checks": checks}),
-            "rejections": rejections}
+    out = {"verdict": VERDICT_FAIL,
+           "failure_class": classify_gate_failure(
+               {"passed": False, "checks": checks}),
+           "rejections": rejections}
+    if baselined:
+        # the excluded failures stay on the record: the verdict is not
+        # charged for them, but the retry context still names them (#523)
+        out["baseline_pre_existing"] = baselined
+    return out

@@ -13,6 +13,10 @@ verdicts:
   checkout and record its failing ids (the baseline);
 * :func:`partition_failures` — split a task's failures into
   ``pre_existing`` (in the baseline) and ``introduced`` (the task's own);
+* :func:`check_is_baselined` — whether one failing check is fully covered
+  by the baseline; the verdict path (:func:`clams.gate_verdict
+  .verdict_from_report`) uses it to *exclude* baselined failures from the
+  gate verdict (#523), so a red the repo already had cannot fail a task;
 * :func:`annotate_verdict_with_baseline` — mark a gate verdict's failing
   checks with the split, so the retry context says *which* failures the
   change actually caused; when every failure is pre-existing the verdict is
@@ -83,6 +87,25 @@ def baseline_preexisting_failures(
     output = runner(command, directory)
     return {"failing": collect_failing_tests(output),
             "command": command, "dir": str(directory)}
+
+
+def check_is_baselined(check: dict[str, Any], baseline: set[str]) -> bool:
+    """True when a failing check is fully covered by the clean-main baseline.
+
+    Two ways a check is covered: its own recorded id (``test``/``cmd``/
+    ``check`` field) is in the baseline, or the failing test ids parsed from
+    its recorded output are non-empty and *all* in the baseline — a suite
+    command whose every failure reproduces on untouched main says nothing
+    about this change, so the verdict path excludes it (#523).
+    """
+    if not baseline:
+        return False
+    for key in ("test", "cmd", "check"):
+        ident = str(check.get(key) or "").strip()
+        if ident and ident in baseline:
+            return True
+    failing = collect_failing_tests(str(check.get("output") or ""))
+    return bool(failing) and all(f in baseline for f in failing)
 
 
 def partition_failures(failing: list[str],
