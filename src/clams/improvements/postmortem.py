@@ -39,12 +39,15 @@ FAILED_TASK_STATUSES = ("failed", "blocked")
 FAILED_ATTEMPT_STATUSES = ("failed", "ready")
 
 #: Rendering bounds: the section is embedded in a prompt that is itself
-#: capped, so every list is bounded and every free-text field is trimmed.
+#: capped, so every list is bounded and every free-text field is trimmed —
+#: except the failure text, which is rendered verbatim (see
+#: :func:`_gate_failure_text`): the gate's rejection reason is the one piece
+#: of evidence the analyst must read whole, and a mid-sentence cut at either
+#: end turns "why the gate said no" into a guess.
 MAX_TASK_OUTCOMES = 30
 MAX_FAILURES = 12
 MAX_FILES = 40
 MAX_TITLE_CHARS = 80
-MAX_ERROR_CHARS = 300
 #: how many distinct failure classes the pattern summary names before
 #: collapsing the tail into a "+k more" note (the list is bounded, the counts
 #: are not).
@@ -113,6 +116,12 @@ def collect_failures(conn: Any, workflow_id: str) -> list[dict[str, Any]]:
     An attempt that recorded neither an excerpt nor a class is kept (not
     dropped): its error reads ``no failure detail recorded`` so the gap is
     visible to the analyst instead of silently vanishing.
+
+    The error text of an attempt record prefers the attempt's complete gate
+    verdict as persisted in ``result_json`` (:func:`_gate_failure_text`);
+    the bounded ``error_excerpt`` column is only the fallback, so a long
+    gate rejection reaches the postmortem whole rather than clipped
+    mid-sentence at both ends.
     """
     failures: list[dict[str, Any]] = []
     tasks = _tasks(conn, workflow_id)
@@ -147,7 +156,9 @@ def collect_failures(conn: Any, workflow_id: str) -> list[dict[str, Any]]:
             failures.append({"task_id": tid,
                              "title": str(_field(row, "title", "")),
                              "label": f"attempt {n}/{fclass}",
-                             "error": excerpt or raw_class or "no failure detail recorded",
+                             "error": (_gate_failure_text(attempt) or excerpt
+                                       or raw_class
+                                       or "no failure detail recorded"),
                              "fclass": fclass,
                              "recovered": True})
     return failures
@@ -183,9 +194,72 @@ def summarize_failures(failures: list[dict]) -> dict:
     }
 
 
+def _decoded_result(attempt: Any) -> dict:
+    """The attempt's stored ``result_json`` decoded to a dict ({} when absent
+    or malformed) — the executor's verbatim record of the run."""
+    raw = _field(attempt, "result_json", "")
+    if not raw:
+        return {}
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+    else:
+        data = raw
+    return data if isinstance(data, dict) else {}
+
+
+def _gate_failure_text(attempt: Any) -> str:
+    """The complete gate failure text recorded for one attempt, verbatim.
+
+    The attempt's ``error_excerpt`` column is a bounded slice (the DB layer
+    clips it on write), so reading the rejection from that column alone
+    hands the postmortem a sentence cut mid-way at both ends. The gate's
+    actual verdict — its rejection ``reason``, each failed check's captured
+    ``output_tail``, and the ``output_artifact`` path when the command
+    output was oversized and spilled — is persisted whole in the attempt's
+    ``result_json``; this reads that record instead, so the full text (plus
+    the link to the full attempt transcript) survives per failed attempt.
+
+    Returns '' when the attempt carries no readable verdict text, leaving
+    the caller's excerpt fallback in charge.
+    """
+    result = _decoded_result(attempt)
+    evidence = result.get("evidence")
+    if not isinstance(evidence, dict):
+        evidence = {}
+    parts: list[str] = []
+    reason = str(evidence.get("reason") or "").strip()
+    if reason:
+        parts.append(reason)
+    for check in evidence.get("checks") or []:
+        if not isinstance(check, dict) or check.get("ok"):
+            continue
+        tail = str(check.get("output_tail") or "")
+        if tail.strip():
+            parts.append(tail)
+        artifact = str(check.get("output_artifact") or "").strip()
+        if artifact:
+            parts.append(f"full output: {artifact}")
+    if not parts:
+        log_tail = str(result.get("log_tail") or "").strip()
+        if log_tail:
+            parts.append(log_tail)
+    return "\n".join(parts)
+
+
 def _last_error_excerpt(conn: Any, task_id: str) -> str:
-    """The newest non-empty ``error_excerpt`` of a task's attempts ('')."""
+    """The newest non-empty failure text of a task's attempts ('').
+
+    Prefers the attempt's complete gate verdict (``result_json``); falls
+    back to the bounded ``error_excerpt`` column when no verdict text was
+    recorded.
+    """
     for attempt in reversed(_attempts(conn, task_id)):
+        full = _gate_failure_text(attempt)
+        if full:
+            return full
         excerpt = str(_field(attempt, "error_excerpt", "")).strip()
         if excerpt:
             return excerpt
@@ -294,7 +368,10 @@ def render_postmortem(outcomes: list[dict[str, str]],
             label = str(failure.get("label", "") or "")
             if label:
                 line += f" [{label}]"
-            error = _clip(failure.get("error", ""), MAX_ERROR_CHARS)
+            # the gate failure text is rendered verbatim: no length clip, no
+            # trailing ellipsis, no whitespace collapse — the rejection
+            # reason is the evidence, and a clipped sentence is not
+            error = str(failure.get("error", "") or "")
             if error:
                 line += f": {error}"
             lines.append(line)
