@@ -44,3 +44,57 @@ def test_underscore_filename_focused_location_helpers():
     assert is_focused_test_location(f"{FOCUSED_TEST_DIR}/test_foo.py")
     assert not is_focused_test_location("tests/test_foo.py")
     assert not is_focused_test_location("")
+
+
+def test_underscore_filename_focused_path_underscores_slug_derived_names():
+    """#506 wiring: the expected path the gate prints is always importable.
+
+    A task slug is hyphenated; a focused test derived from one arrives at
+    ``focused_test_path`` hyphenated too. The path helper routes the
+    basename through the same sanitizer as ``python_test_filename``, so
+    the location the contract demands is a valid Python module name.
+    """
+    assert focused_test_path("test-budget-warning.py") == \
+        f"{FOCUSED_TEST_DIR}/test_budget_warning.py"
+    assert focused_test_path("tests/test-fix-gate-env.py") == \
+        f"{FOCUSED_TEST_DIR}/test_fix_gate_env.py"
+    assert focused_test_path("task-prompt-requirements") == \
+        f"{FOCUSED_TEST_DIR}/task_prompt_requirements.py"
+
+
+def test_underscore_filename_gate_rejection_names_importable_path():
+    """End-to-end pin of the #506 wiring through the add-tests gate check.
+
+    A task declaring its focused test at a hyphenated path outside
+    ``tests/unit`` is rejected (#494), and the expected path in the
+    rejection must be the underscored, importable name — the message the
+    executor acts on can never demand a file Python cannot import.
+    """
+    from clams.gate_add_tests import check_add_tests_task
+
+    task = {
+        "title": "Add tests for the budget warning",
+        "objective": "add tests covering the budget warning threshold",
+        "acceptance": "focused tests execute",
+        "test_file": "tests/test-budget-warning.py",
+        "run": ["python3 -m pytest tests/unit/test_budget_warning.py -q"],
+    }
+    result = check_add_tests_task(task)
+    assert result["accepted"] is False
+    assert result["rejections"][0]["criterion"] == "focused_test_location"
+    expected = f"{FOCUSED_TEST_DIR}/test_budget_warning.py"
+    assert expected in result["reason"]
+    assert "-" not in expected
+
+
+def test_underscore_filename_focused_path_wired_to_sanitizer():
+    """Static pin: ``focused_test_path`` keeps routing through the #506
+    sanitizer. A future edit that re-inlines the basename handling would
+    silently restore the hyphenated-expected-path bug, so the call edge
+    itself is pinned here."""
+    import inspect
+
+    from clams.contracts import focused_test_path as _ftp
+
+    src = inspect.getsource(_ftp)
+    assert "_slug_to_module_stem" in src
