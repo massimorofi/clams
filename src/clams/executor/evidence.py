@@ -2,7 +2,11 @@
 
 Checks, all mandatory:
   * every ``run:`` command exits 0 (empty output is flagged, not fatal)
-  * >= 1 commit on the task branch vs base_ref
+  * >= 1 commit on the task branch vs base_ref — except on a retry whose
+    branch head equals the prior attempt's head: there the commands are
+    re-run against the current state and, when they pass, the already-
+    committed fix is accepted with no new commit (#405,
+    :mod:`clams.gate_retry`)
   * changed files subset of writable globs and disjoint from forbidden
   * ``git status --porcelain`` empty (everything committed)
 Any check missing/unparseable => FAIL (fail-closed).
@@ -71,6 +75,7 @@ from ..taxonomy import (  # noqa: F401
 from ..taxonomy import MISSING_TOOL_RE as _MISSING_TOOL_RE
 from ..gate_baseline import annotate_verdict_with_baseline
 from ..gate_env_setup import frontend_gate_commands, setup_gate_environment
+from ..gate_retry import retry_reverify_decision
 from ..pre_gate_semantics import evaluate_pre_gate_semantics
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
 from .provision import preflight_toolchains
@@ -201,7 +206,13 @@ CRITERION_EXPECTED: dict[str, str] = {
                   "in the gate environment (or provisionable by the gate)"),
     "run_commands": "the brief declares at least one run command",
     "run": "the run command exits 0",
-    "commits": "at least 1 commit on the task branch vs the baseline",
+    "commits": ("at least 1 commit on the task branch vs the baseline — or, "
+                "on a retry whose branch head equals the prior attempt's "
+                "head, the required commands re-run against that state and "
+                "all pass (#405 re-verify-then-accept)"),
+    "retry_reverify": ("the retry's required commands pass against the "
+                       "unchanged branch head, proving the already-committed "
+                       "fix (#405)"),
     "scope": ("changed files stay inside the writable globs and outside "
               "forbidden paths"),
     "clean_tree": "git status --porcelain is empty (everything committed)",
@@ -420,7 +431,8 @@ class EvidenceGate:
     def run(self, worktree: Path, brief: dict[str, Any],
             base_ref: str, scope_base: Optional[str] = None,
             checkpoint_sha: Optional[str] = None,
-            decision_event: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+            decision_event: Optional[dict[str, Any]] = None,
+            prior_attempt_head: Optional[str] = None) -> dict[str, Any]:
         """`checkpoint_sha` anchors "did this task do any work" (>=1 commit).
 
         The baseline used to be `base_ref` — the workflow's starting commit — so
@@ -443,6 +455,17 @@ class EvidenceGate:
         only when the caller supplies the decision event that records *why* no
         change was needed — an empty diff with no decision behind it stays a fail,
         so a session that silently did nothing cannot pass the gate.
+
+        `prior_attempt_head`: the branch head the previous attempt left behind,
+        supplied on a retry (attempt N>1). When it equals the head the gate is
+        evaluating — no new commit was made this attempt — the commits mandate
+        is replaced by a re-verify-then-accept path: the required commands were
+        just re-run against the current branch state, and when they all passed
+        the already-committed fix is accepted (#405: attempt 2 had the fix
+        committed and the commands passing, but the new-commit mandate pushed
+        it to fabricate a "residual gap"). A retry whose commands fail still
+        fails. Empty/None keeps the original mandate (not a retry).
+        See :mod:`clams.gate_retry`.
         """
         baseline = checkpoint_sha or base_ref
         scope_base = scope_base or baseline
@@ -657,7 +680,14 @@ class EvidenceGate:
             checks.append(entry)
             passed = passed and entry["ok"]
 
-        # 2. >= 1 commit since the checkpoint (zero diff needs a decision)
+        # 2. >= 1 commit since the checkpoint (zero diff needs a decision).
+        #    #405 retry re-verify: on a retry whose branch head still equals
+        #    the prior attempt's head, the new-commit mandate is replaced by a
+        #    re-verify-then-accept path — the required commands were just
+        #    re-run against the current branch state (step 1); when they all
+        #    passed, the already-committed fix is accepted and no new commit
+        #    is demanded. A retry whose required commands fail still fails.
+        retry_rv: Optional[dict[str, Any]] = None
         try:
             ahead = self.wt.commits_ahead(worktree, baseline)
             ok = ahead >= 1
@@ -667,11 +697,29 @@ class EvidenceGate:
                                      "baseline_kind": ("checkpoint_sha"
                                                        if checkpoint_sha
                                                        else "base_ref")}
+            if not ok:
+                try:
+                    head_now = self.wt.head_commit(worktree)
+                except Exception:  # noqa: BLE001
+                    head_now = ""
+                retry_rv = retry_reverify_decision(
+                    head=head_now, prior_attempt_head=prior_attempt_head,
+                    run_checks=[c for c in checks
+                                if c.get("check") == "run"],
+                    evaluated_commit=head_now)
+                if retry_rv["applies"] and retry_rv["accepted"]:
+                    ok = True
+                    entry["ok"] = True
+                    entry["retry_reverified"] = True
+                    entry["prior_attempt_head"] = str(prior_attempt_head)
+                elif retry_rv["applies"]:
+                    entry["retry_reverified"] = False
+                    entry["detail"] = retry_rv["reason"]
             if not ok and decision_event:
                 entry["zero_diff"] = True
                 entry["decision"] = str(
                     (decision_event or {}).get("detail", ""))[:300]
-            elif not ok:
+            elif not ok and "detail" not in entry:
                 entry["detail"] = "no commit on branch"
             checks.append(entry)
             passed = passed and entry["ok"]
@@ -776,6 +824,10 @@ class EvidenceGate:
         rejections: list[dict[str, str]] = []
         if not passed:
             rejections = rejection_records(checks, evaluated_commit)
+            if retry_rv and retry_rv["applies"] and not retry_rv["accepted"]:
+                # the retry rule was in play and could not accept: name the
+                # failed re-verification alongside the run/commits records
+                rejections.extend(retry_rv["rejections"])
         root_cause = ""
         if not passed:
             root_cause = environment_root_cause(checks) or (
