@@ -777,6 +777,44 @@ def _recover_conflict(conn, workflow_id: str) -> tuple[Optional[list[str]], str]
 #: LLM (see _resolution_plan and plan._deterministic_replan).
 RESOLUTION_KIND = "merge_conflict_resolution"
 
+#: Node manifest files whose conflict makes the merged result machine-
+#: checkable: npm can prove manifest/lockfile sync and script integrity with
+#: a runnable command, so the resolution brief must demand that instead of
+#: eyeballing the hunks (a hand-eyeballed manifest merge silently drops
+#: dependencies or scripts and nothing downstream notices until install).
+MANIFEST_CONFLICT_FILES = ("package.json", "package-lock.json")
+
+#: Appended to the resolution objective when a manifest is among the
+#: conflicts: the executor must verify the merged manifest with runnable
+#: machine checks, never by declaring it unverifiable.
+MANIFEST_VERIFICATION_REQUIREMENT = (
+    "\n\nManifest conflict: package.json and/or package-lock.json is among "
+    "the conflicted files, so the merged manifest must be verified with "
+    "machine checks instead of manual eyeballing:\n"
+    "1. Run a runnable lockfile check — `npm ci --dry-run` or `npm ls` — "
+    "and confirm it exits 0, proving the merged package.json and "
+    "package-lock.json are in sync.\n"
+    "2. Confirm the merged package.json scripts are runnable (execute the "
+    "scripts the merge touched, e.g. `npm run <script>`); do not declare "
+    "them unverifiable.")
+
+#: The acceptance-side twin of MANIFEST_VERIFICATION_REQUIREMENT, so the
+#: gate's acceptance text states the same machine check the objective demands.
+MANIFEST_VERIFICATION_ACCEPTANCE = (
+    " Additionally, the merged manifest is machine-verified: a runnable "
+    "lockfile check (`npm ci --dry-run` or `npm ls`) exits 0 and the merged "
+    "package.json scripts are confirmed runnable.")
+
+
+def _manifest_conflict(files: Optional[list[str]]) -> bool:
+    """True when any conflicted path is a Node manifest.
+
+    Matched on the basename so nested workspaces (``frontend/package.json``)
+    count the same as a root manifest.
+    """
+    return any((f or "").rsplit("/", 1)[-1] in MANIFEST_CONFLICT_FILES
+               for f in files or [])
+
 
 def _resolution_plan(conn, workflow_id: str, wf, settings,
                      *, conflicted: Optional[list[str]] = None,
@@ -819,6 +857,11 @@ def _resolution_plan(conn, workflow_id: str, wf, settings,
     acceptance = (
         f"HEAD has {integ} as an ancestor, no conflict markers remain "
         f"anywhere in the tree, and the worktree is clean.")
+    if _manifest_conflict(conflicted):
+        # a manifest among the conflicts is machine-checkable: the brief must
+        # require the runnable lockfile/script checks, not a visual pass
+        objective += MANIFEST_VERIFICATION_REQUIREMENT
+        acceptance += MANIFEST_VERIFICATION_ACCEPTANCE
     brief = {
         "objective": objective,
         "acceptance": acceptance,
