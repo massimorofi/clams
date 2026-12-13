@@ -1,0 +1,12 @@
+# Hotspot files that collide on nearly every branch are merged by the Clams
+# JSON merge driver (hotspot_merge.py at the repo root) instead of git's
+# line-based merge. The driver unions dependency maps and resolves version
+# collisions by higher semver, so parallel branches adding dependencies do
+# not conflict. The driver itself is registered locally via:
+#   git config merge.clams-json.name "Clams hotspot JSON merge driver"
+#   git config merge.clams-json.driver "python3 <repo>/hotspot_merge.py %A %O %B"
+#
+# The bare pattern matches package.json at any depth (root and frontend/),
+# the manifest hotspots this repo lands most often. Lockfiles are
+# deliberately excluded: they must be regenerated, not union-merged.
+package.json merge=clams-json
