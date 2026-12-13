@@ -165,6 +165,47 @@ def is_concrete(criterion: str) -> bool:
     return len(norm.split()) >= 3
 
 
+# ---------------------------------------------------------------------------
+# File locations named by the spec
+# ---------------------------------------------------------------------------
+
+#: extensions that mark a bare (top-level) filename as a file location
+_FILE_EXT = (r"py|pyi|md|rst|txt|json|ya?ml|toml|ini|cfg|sql|sh|bash|ts|tsx|"
+             r"js|jsx|mjs|cjs|go|rs|java|rb|php|c|h|cpp|hpp|cs|html|css|csv")
+
+#: a repo-relative path with at least one directory component: plain name
+#: characters only, so globs (``src/**``), URLs (``https://…``) and absolute
+#: paths do not match
+_SLASH_PATH = re.compile(r"(?<![\w./-])((?:[\w.@+-]+/)+[\w.@+-]+)(?![\w/-])")
+
+#: a bare filename carrying a known source/doc extension
+_BARE_FILE = re.compile(rf"(?<![\w./-])([\w.@+-]+\.(?:{_FILE_EXT}))(?![\w-])",
+                        re.IGNORECASE)
+
+
+def file_locations(text: Any) -> list[str]:
+    """The repo-relative file paths a piece of spec text names.
+
+    The composition path uses this to ground a task's writable allowlist in
+    the files its own objective/acceptance/run commands point at.
+    Deliberately conservative: globs, URLs, absolute paths and bare words are
+    not file locations, and anything that survives here is still checked
+    against the repository's actual top-level layout by
+    :func:`clams.planner.deliverable_scope.derive_writable_patterns`.
+    """
+    s = str(text or "")
+    out: list[str] = []
+    for m in _SLASH_PATH.finditer(s):
+        tok = m.group(1).rstrip(".,;:!?")
+        if tok and tok not in out:
+            out.append(tok)
+    for m in _BARE_FILE.finditer(s):
+        tok = m.group(1).rstrip(".,;:!?")
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
 def detect_stacks(workspace: Optional[str]) -> set[str]:
     """The stacks the workspace's files actually evidence."""
     if not workspace:
