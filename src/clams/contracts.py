@@ -332,6 +332,35 @@ class Evidence(BaseModel):
     reason: str = ""
 
 
+class MergeFileResolution(BaseModel):
+    """How one conflicted file was resolved by a merge-landing task."""
+    file: str
+    approach: str
+
+
+class MergeResolutionReport(BaseModel):
+    """Structured evidence a merge-landing conflict-resolution task records.
+
+    The merge-landing workflow (clams.planner.review) creates a single-task
+    resolution workflow whose agent performs the conflicted merge as ordinary
+    gate-checked task work. The task result must record, alongside the gate
+    evidence: (a) the files that actually conflicted — the list recovered from
+    the failed merge is the *expected* one; the agent reports reality, which
+    can differ; (b) the resolution approach applied to each conflicted file;
+    and (c) the verification commands it ran after resolving (e.g. re-running
+    the landed features' tests).
+
+    The executor parses the agent's ``MERGE_RESOLUTION:`` line into this
+    schema (clams.executor.runner.parse_merge_resolution) and stores the
+    result under the ``merge_resolution`` key of the task result's evidence,
+    so it persists in ``tasks.result_json["evidence"]["merge_resolution"]``
+    together with the rest of the result.
+    """
+    conflicted_files: list[str] = Field(default_factory=list)
+    resolutions: list[MergeFileResolution] = Field(default_factory=list)
+    verification_commands: list[str] = Field(default_factory=list)
+
+
 class TaskResult(_ContextEmission):
     type: Literal["task.result"] = "task.result"
     task_id: str

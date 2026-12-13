@@ -777,6 +777,30 @@ def _recover_conflict(conn, workflow_id: str) -> tuple[Optional[list[str]], str]
 #: LLM (see _resolution_plan and plan._deterministic_replan).
 RESOLUTION_KIND = "merge_conflict_resolution"
 
+#: The structured-report instruction appended to every conflict-resolution
+#: objective. The executor parses this line back into
+#: ``contracts.MergeResolutionReport`` (see clams.executor.runner
+#: .parse_merge_resolution) and records it in the task result's evidence, so
+#: the resolution is auditable without reading the session transcript: which
+#: files actually conflicted, how each was resolved, and what was re-run to
+#: verify after resolving.
+_RESOLUTION_REPORT_INSTRUCTIONS = (
+    "When you finish, append exactly one line to your final message "
+    "reporting the resolution as JSON on a single line, in exactly this "
+    "schema:\n"
+    "MERGE_RESOLUTION: {\"conflicted_files\": [\"<path>\", ...], "
+    "\"resolutions\": [{\"file\": \"<path>\", \"approach\": \"<how you "
+    "resolved it>\"}, ...], \"verification_commands\": [\"<command>\", "
+    "...]}\n"
+    "- conflicted_files: every file that ACTUALLY conflicted when you ran "
+    "the merge (the list above is what the failed merge reported — correct "
+    "it if reality differed);\n"
+    "- resolutions: one entry per conflicted file, each naming the file and "
+    "the resolution approach you applied to it (both sides preserved, and "
+    "how);\n"
+    "- verification_commands: the commands you ran AFTER resolving to "
+    "verify the landing (e.g. the landed features' tests), exactly as run.")
+
 
 def _resolution_plan(conn, workflow_id: str, wf, settings,
                      *, conflicted: Optional[list[str]] = None,
@@ -815,7 +839,8 @@ def _resolution_plan(conn, workflow_id: str, wf, settings,
         f"gate-passed work must survive; read the conflicted hunks instead "
         f"of picking a side blindly. After resolving, `git add` the files "
         f"and `git commit --no-edit` to conclude the merge. Do not push, do "
-        f"not rebase, do not squash.")
+        f"not rebase, do not squash.\n\n"
+        f"{_RESOLUTION_REPORT_INSTRUCTIONS}")
     acceptance = (
         f"HEAD has {integ} as an ancestor, no conflict markers remain "
         f"anywhere in the tree, and the worktree is clean.")

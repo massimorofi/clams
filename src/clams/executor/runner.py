@@ -43,6 +43,34 @@ NEEDS_INPUT_RE = re.compile(
 #: it is the decision event the evidence gate requires for a zero-diff pass.
 DECISION_RE = re.compile(r"^DECISION:\s*(?P<d>.+?)\s*$", re.MULTILINE)
 
+#: A merge-landing conflict-resolution task reports its resolution on this
+#: single JSON line (the instruction ships in the objective built by
+#: clams.planner.review._resolution_plan). Parsed into
+#: contracts.MergeResolutionReport and recorded in the evidence, it persists
+#: the conflicted-file list, the per-file resolution notes, and the
+#: post-resolution verification commands alongside the task result.
+MERGE_RESOLUTION_RE = re.compile(
+    r"^MERGE_RESOLUTION:\s*(?P<json>\{.*\})\s*$", re.MULTILINE)
+
+
+def parse_merge_resolution(text: str) -> Optional[dict[str, Any]]:
+    """Extract the structured merge-resolution report from the agent's final
+    message, or None when absent or malformed.
+
+    Best-effort by design: a missing or broken report must never sink an
+    otherwise gate-passing result — the gate (ancestor check + no conflict
+    markers + clean tree) is what proves the merge landed; this record is the
+    audit trail of how.
+    """
+    m = MERGE_RESOLUTION_RE.search(text or "")
+    if not m:
+        return None
+    try:
+        raw = json.loads(m.group("json"))
+        return contracts.MergeResolutionReport.model_validate(raw).model_dump()
+    except ValueError:  # json.JSONDecodeError and pydantic ValidationError
+        return None
+
 
 def _utcnow() -> str:
     from datetime import datetime, timezone
@@ -862,6 +890,14 @@ class ExecutorRunner:
             # counts at its full size (output_chars), not the bounded excerpt
             self.transcript.add(session_ref,
                                 budget_mod.evidence_output_chars(evidence))
+            # merge-landing conflict-resolution report: when the agent emitted
+            # the MERGE_RESOLUTION line its objective demands, capture the
+            # structured record (conflicted files, per-file resolutions,
+            # verification commands) into the evidence so it travels with the
+            # task result and persists in result_json.
+            report = parse_merge_resolution(final)
+            if report:
+                evidence["merge_resolution"] = report
             outcome = "success" if evidence["passed"] else "failed"
             if outcome == "failed":
                 # a failing check that reproduces on the base ref was not
