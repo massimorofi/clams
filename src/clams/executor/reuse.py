@@ -281,7 +281,9 @@ def gate_with_reuse(gate: EvidenceGate, worktree: Path, brief: dict[str, Any],
                     decision_event: Optional[dict[str, Any]] = None,
                     toolchain_state: Optional[list[str]] = None,
                     request_id: str = "",
-                    prior_attempt_head: Optional[str] = None
+                    prior_attempt_head: Optional[str] = None,
+                    prior_failure_classification: Optional[str] = None,
+                    agent_summary: Optional[str] = None
                     ) -> dict[str, Any]:
     """Run the evidence gate, serving a prior PASS verdict when the request
     key matches (see the module docstring).
@@ -308,7 +310,10 @@ def gate_with_reuse(gate: EvidenceGate, worktree: Path, brief: dict[str, Any],
     evidence = gate.run(worktree, brief, base_ref, scope_base=scope_base,
                         checkpoint_sha=checkpoint_sha,
                         decision_event=decision_event,
-                        prior_attempt_head=prior_attempt_head)
+                        prior_attempt_head=prior_attempt_head,
+                        prior_failure_classification=(
+                            prior_failure_classification),
+                        agent_summary=agent_summary)
     if key:
         cache.record(evidence, key=key)
     return evidence

@@ -7,6 +7,10 @@ Checks, all mandatory:
     re-run against the current state and, when they pass, the already-
     committed fix is accepted with no new commit (#405,
     :mod:`clams.gate_retry`)
+  * ... and on a retry whose head is unchanged and whose prior failure was
+    summary-only, the commands are not re-run at all: only the summary
+    requirement is re-checked, because the identical commit already passed
+    them (#607, :mod:`clams.gate_retry_fastpath`)
   * changed files subset of writable globs and disjoint from forbidden
   * ``git status --porcelain`` empty (everything committed)
 Any check missing/unparseable => FAIL (fail-closed).
@@ -76,6 +80,10 @@ from ..taxonomy import MISSING_TOOL_RE as _MISSING_TOOL_RE
 from ..gate_baseline import annotate_verdict_with_baseline
 from ..gate_env_setup import frontend_gate_commands, setup_gate_environment
 from ..gate_retry import retry_reverify_decision
+from ..gate_retry_fastpath import (FAILURE_SUBSTANTIVE,
+                                   classify_attempt_failure,
+                                   retry_fastpath_decision,
+                                   summary_requirement_check)
 from ..pre_gate_semantics import evaluate_pre_gate_semantics
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
 from .provision import preflight_toolchains
@@ -222,6 +230,8 @@ CRITERION_EXPECTED: dict[str, str] = {
     "semantics_check": ("the pre-gate behavior-semantics suites pass when "
                         "the change set touches behavior-semantics paths "
                         "(#529)"),
+    "summary": ("the agent summary contains every element the brief's "
+                "summary requirement declares (#607)"),
 }
 
 #: cap for the observed field: the record must stay small enough to survive
@@ -432,7 +442,9 @@ class EvidenceGate:
             base_ref: str, scope_base: Optional[str] = None,
             checkpoint_sha: Optional[str] = None,
             decision_event: Optional[dict[str, Any]] = None,
-            prior_attempt_head: Optional[str] = None) -> dict[str, Any]:
+            prior_attempt_head: Optional[str] = None,
+            prior_failure_classification: Optional[str] = None,
+            agent_summary: Optional[str] = None) -> dict[str, Any]:
         """`checkpoint_sha` anchors "did this task do any work" (>=1 commit).
 
         The baseline used to be `base_ref` — the workflow's starting commit — so
@@ -466,219 +478,272 @@ class EvidenceGate:
         it to fabricate a "residual gap"). A retry whose commands fail still
         fails. Empty/None keeps the original mandate (not a retry).
         See :mod:`clams.gate_retry`.
+
+        `prior_failure_classification` (#607): the failure classification the
+        prior attempt's gate run recorded — ``summary_only`` or ``substantive``
+        (see :func:`clams.gate_retry_fastpath.classify_attempt_failure`). With
+        an unchanged branch head and a summary-only prior failure the gate
+        takes the retry fast path: it re-checks only the summary requirement
+        (the brief's ``summary_required`` elements against `agent_summary`)
+        instead of re-running the required commands, which already passed
+        against this exact commit (#402/#294: attempt 3 re-verified identical
+        commits from scratch). Any other state falls back to the #405 full
+        re-verification path. Every verdict records its own
+        ``failure_classification`` alongside ``evaluated_commit`` (the branch
+        head SHA), so the next attempt's record can be built from it.
+        See :mod:`clams.gate_retry_fastpath`.
         """
         baseline = checkpoint_sha or base_ref
         scope_base = scope_base or baseline
         checks: list[dict[str, Any]] = []
         passed = True
 
-        # 0. toolchain preflight (#315): every binary the brief *declares*
-        # must be available before a single check command runs. A missing one
-        # that the gate cannot provision is an environment gap — the identical
-        # command fails identically on every retry — so the run aborts here,
-        # env-class, before any attempt is consumed, with a root cause naming
-        # the prerequisite and how to provide it.
-        pre = preflight_toolchains(brief)
-        pre_entry: dict[str, Any] = {"check": "preflight", "ok": pre["ok"],
-                                     "declared": pre["declared"]}
-        if pre["provisioned"]:
-            pre_entry["provisioned"] = ",".join(pre["provisioned"])
-        if not pre["ok"]:
-            tool = pre["missing"][0]
-            pre_entry.update(ok=False, missing_tool=tool, env_failure=True,
-                             exit=ENV_EXIT_CODE, detail=pre["root_cause"])
-            checks.append(pre_entry)
-            try:
-                evaluated_commit = self.wt.head_commit(worktree)
-            except Exception:  # noqa: BLE001
-                evaluated_commit = ""
-            # Provenance is not a pass-only nicety: the preflight abort is the
-            # one verdict that never reaches the check loop, and a task parked
-            # on 'blocked' by it must still record the evaluated commit and
-            # the changed-file sets (scope baseline and base ref) — otherwise
-            # the blocked task says nothing about the tree it stopped on.
-            try:
-                changed = self.wt.changed_files(worktree, scope_base)
-            except Exception:  # noqa: BLE001
-                changed = []
-            try:
-                changed_vs_base = self.wt.changed_files(worktree, base_ref)
-            except Exception:  # noqa: BLE001
-                changed_vs_base = []
-            try:
-                diff_summary = self.wt.diff_summary(worktree, baseline)
-            except Exception:  # noqa: BLE001
-                diff_summary = empty_diff_summary()
-            return {"passed": False, "outcome": OUTCOME_FAILED,
-                    "failure_class": FAILURE_ENVIRONMENT,
-                    "reason": f"preflight: {pre['root_cause']}"[:1000],
-                    "checks": checks,
-                    "rejections": rejection_records(checks, evaluated_commit),
-                    "root_cause": environment_root_cause(checks),
-                    "changed_files": changed,
-                    "evaluated_commit": evaluated_commit,
-                    "base_ref": base_ref,
-                    "changed_files_vs_base": changed_vs_base,
-                    "diff_summary": diff_summary}
-        if pre["provisioned"]:
-            # a clean no-op preflight adds no evidence; a provisioning it
-            # performed is audit-relevant, so only that case is recorded
-            checks.append(pre_entry)
-
-        # 0b. pre-gate behavior-semantics check (#529): superseded-behavior
-        # assertions must surface BEFORE the gate's run commands, not late
-        # inside them. The trigger logic lives in the worktree's
-        # scripts/pre-gate-semantics.sh (single source — the gate re-implements
-        # none of the path matching); this step only calls it and records the
-        # outcome as a semantics_check entry. A change set that touches no
-        # behavior-semantics path records nothing, so the verdict shape of a
-        # docs/test-only task is unchanged. The suites run read-only; their
-        # bytecode dirt is the class the clean_tree filter already tolerates
-        # (#501), and the script suppresses pytest's cache for the same reason.
-        semantics = evaluate_pre_gate_semantics(worktree, baseline)
-        if semantics is not None:
-            checks.append(semantics)
-            passed = passed and semantics["ok"]
-
-        # 1. run: commands
-        run_cmds = [str(c) for c in (brief.get("run") or [])]
-        # #530: a task that touches frontend/ gets the repo's own frontend
-        # suite appended to the gate checks even when the brief's run list
-        # omitted it — the vitest runner was added precisely because
-        # executors could not verify frontend component work, and coverage
-        # that nothing invokes prevents nothing. Detection is shared with
-        # the executor (clams.gate_env_setup), so both sides agree.
+        # 0a. #607 retry fast path: on a retry whose branch head is unchanged
+        # since the prior gate run and whose prior failure was summary-only
+        # (every required command passed at this exact commit; only the report
+        # tripped), re-running the required commands proves nothing new — the
+        # #402/#294 pattern of re-verifying identical commits from scratch.
+        # Only the summary requirement is re-checked. Every other state (head
+        # moved, substantive prior failure, unknown classification, no
+        # declared summary requirement) fails closed to the full
+        # re-verification path below (#405). See clams.gate_retry_fastpath.
         try:
-            _early_changed = self.wt.changed_files(worktree, scope_base)
+            _head_now = self.wt.head_commit(worktree)
         except Exception:  # noqa: BLE001
-            _early_changed = []
-        for fe_cmd in frontend_gate_commands(worktree, _early_changed):
-            if fe_cmd not in run_cmds:
-                run_cmds.append(fe_cmd)
+            _head_now = ""
+        fast = retry_fastpath_decision(
+            head=_head_now, prior_attempt_head=prior_attempt_head,
+            prior_failure_classification=prior_failure_classification,
+            has_summary_requirement=bool(brief.get("summary_required")))
+        if fast["applies"]:
+            fast_entry = summary_requirement_check(
+                agent_summary, brief.get("summary_required") or [])
+            fast_entry["fastpath"] = True
+            fast_entry["prior_attempt_head"] = str(prior_attempt_head)
+            checks.append(fast_entry)
+            passed = passed and fast_entry["ok"]
+        else:
+            # 0. toolchain preflight (#315): every binary the brief *declares*
+            # must be available before a single check command runs. A missing one
+            # that the gate cannot provision is an environment gap — the identical
+            # command fails identically on every retry — so the run aborts here,
+            # env-class, before any attempt is consumed, with a root cause naming
+            # the prerequisite and how to provide it.
+            pre = preflight_toolchains(brief)
+            pre_entry: dict[str, Any] = {"check": "preflight", "ok": pre["ok"],
+                                         "declared": pre["declared"]}
+            if pre["provisioned"]:
+                pre_entry["provisioned"] = ",".join(pre["provisioned"])
+            if not pre["ok"]:
+                tool = pre["missing"][0]
+                pre_entry.update(ok=False, missing_tool=tool, env_failure=True,
+                                 exit=ENV_EXIT_CODE, detail=pre["root_cause"])
+                checks.append(pre_entry)
+                try:
+                    evaluated_commit = self.wt.head_commit(worktree)
+                except Exception:  # noqa: BLE001
+                    evaluated_commit = ""
+                # Provenance is not a pass-only nicety: the preflight abort is the
+                # one verdict that never reaches the check loop, and a task parked
+                # on 'blocked' by it must still record the evaluated commit and
+                # the changed-file sets (scope baseline and base ref) — otherwise
+                # the blocked task says nothing about the tree it stopped on.
+                try:
+                    changed = self.wt.changed_files(worktree, scope_base)
+                except Exception:  # noqa: BLE001
+                    changed = []
+                try:
+                    changed_vs_base = self.wt.changed_files(worktree, base_ref)
+                except Exception:  # noqa: BLE001
+                    changed_vs_base = []
+                try:
+                    diff_summary = self.wt.diff_summary(worktree, baseline)
+                except Exception:  # noqa: BLE001
+                    diff_summary = empty_diff_summary()
+                return {"passed": False, "outcome": OUTCOME_FAILED,
+                        "failure_class": FAILURE_ENVIRONMENT,
+                        # a preflight abort is never summary-only: the
+                        # required commands never ran (#607 classification)
+                        "failure_classification": FAILURE_SUBSTANTIVE,
+                        "reason": f"preflight: {pre['root_cause']}"[:1000],
+                        "checks": checks,
+                        "rejections": rejection_records(checks, evaluated_commit),
+                        "root_cause": environment_root_cause(checks),
+                        "changed_files": changed,
+                        "evaluated_commit": evaluated_commit,
+                        "base_ref": base_ref,
+                        "changed_files_vs_base": changed_vs_base,
+                        "diff_summary": diff_summary}
+            if pre["provisioned"]:
+                # a clean no-op preflight adds no evidence; a provisioning it
+                # performed is audit-relevant, so only that case is recorded
+                checks.append(pre_entry)
 
-        # 1a. gate environment setup (#518): the merged detection+install
-        # pipeline is consulted on every gate evaluation whose own diff
-        # touches a dependency manifest, and its plan is recorded as gate
-        # evidence. Detection and install share ONE package-manager choice
-        # (select_package_manager), so the runner the gate reports and the
-        # installs the branch-added manifests need can no longer disagree —
-        # the exact #518 failure mode. The plan is recorded, not executed:
-        # running installs inside the gate would dirty the worktree (npm's
-        # lockfile, pip's egg-info) and collide with the clean_tree check
-        # the gate itself owns (#501); execution stays with the
-        # provision/auto-install paths. A task that touches no manifest
-        # records nothing — the verdict shape of a pure-code task is
-        # unchanged.
-        try:
-            _ds = self.wt.diff_summary(worktree, baseline)
-            _manifest_changed = (
-                [(p, "added") for p in _ds.get("added") or []]
-                + [(p, "modified") for p in _ds.get("modified") or []])
-        except Exception:  # noqa: BLE001
-            _manifest_changed = []
-        _setup = setup_gate_environment(worktree, _manifest_changed,
-                                        execute=False)
-        if _setup["install_steps"]:
-            checks.append({
-                "check": "gate_env_setup", "ok": True,
-                "runner": _setup["runner"], "command": _setup["command"],
-                "detected": _setup["detected"], "signals": _setup["signals"],
-                "install_steps": _setup["install_steps"],
-                "commands_log": _setup["commands_log"]})
+            # 0b. pre-gate behavior-semantics check (#529): superseded-behavior
+            # assertions must surface BEFORE the gate's run commands, not late
+            # inside them. The trigger logic lives in the worktree's
+            # scripts/pre-gate-semantics.sh (single source — the gate re-implements
+            # none of the path matching); this step only calls it and records the
+            # outcome as a semantics_check entry. A change set that touches no
+            # behavior-semantics path records nothing, so the verdict shape of a
+            # docs/test-only task is unchanged. The suites run read-only; their
+            # bytecode dirt is the class the clean_tree filter already tolerates
+            # (#501), and the script suppresses pytest's cache for the same reason.
+            semantics = evaluate_pre_gate_semantics(worktree, baseline)
+            if semantics is not None:
+                checks.append(semantics)
+                passed = passed and semantics["ok"]
 
-        if not run_cmds:
-            checks.append({"check": "run_commands", "ok": False,
-                           "detail": "no run commands in brief"})
-            passed = False
-        for cmd_index, cmd in enumerate(run_cmds):
-            entry: dict[str, Any] = {"check": "run", "cmd": cmd}
-            # Audit flag, not a verdict: the command still runs and its exit
-            # code still decides, but the recorded evidence shows that this
-            # check could have passed with the feature absent.
-            if is_vacuous_check(cmd):
-                entry["vacuous"] = True
-            rc, output, err = self._exec(cmd, worktree)
-            if rc == ENV_EXIT_CODE and not err:
-                # A missing binary is an environment gap, not the agent's
-                # fault: the gate container is root with network, so it
-                # installs allowlisted tools and reruns the check. Bounded at
-                # two installs per check, re-parsing after every rerun — the
-                # rerun may exit 127 on a *different* tool than the first pass
-                # (`npm ci && rg ...` with both absent), and a stale name would
-                # tag an installed tool and skip the one still missing.
-                installed_here: list[str] = []
-                for _ in range(2):
-                    tool = _missing_tool_name(output)
-                    if (not tool or tool not in _AUTO_INSTALL
-                            or tool in self._installed
-                            or tool in self._install_failed):
-                        break
-                    if not _apt_install(_AUTO_INSTALL[tool]):
-                        self._install_failed.add(tool)
-                        break
-                    self._installed.add(tool)
-                    installed_here.append(tool)
-                    rc, output, err = self._exec(cmd, worktree)
-                    if rc != ENV_EXIT_CODE or err:
-                        break
-                if installed_here:
-                    entry["auto_installed"] = ",".join(installed_here)
+            # 1. run: commands
+            run_cmds = [str(c) for c in (brief.get("run") or [])]
+            # #530: a task that touches frontend/ gets the repo's own frontend
+            # suite appended to the gate checks even when the brief's run list
+            # omitted it — the vitest runner was added precisely because
+            # executors could not verify frontend component work, and coverage
+            # that nothing invokes prevents nothing. Detection is shared with
+            # the executor (clams.gate_env_setup), so both sides agree.
+            try:
+                _early_changed = self.wt.changed_files(worktree, scope_base)
+            except Exception:  # noqa: BLE001
+                _early_changed = []
+            for fe_cmd in frontend_gate_commands(worktree, _early_changed):
+                if fe_cmd not in run_cmds:
+                    run_cmds.append(fe_cmd)
+
+            # 1a. gate environment setup (#518): the merged detection+install
+            # pipeline is consulted on every gate evaluation whose own diff
+            # touches a dependency manifest, and its plan is recorded as gate
+            # evidence. Detection and install share ONE package-manager choice
+            # (select_package_manager), so the runner the gate reports and the
+            # installs the branch-added manifests need can no longer disagree —
+            # the exact #518 failure mode. The plan is recorded, not executed:
+            # running installs inside the gate would dirty the worktree (npm's
+            # lockfile, pip's egg-info) and collide with the clean_tree check
+            # the gate itself owns (#501); execution stays with the
+            # provision/auto-install paths. A task that touches no manifest
+            # records nothing — the verdict shape of a pure-code task is
+            # unchanged.
+            try:
+                _ds = self.wt.diff_summary(worktree, baseline)
+                _manifest_changed = (
+                    [(p, "added") for p in _ds.get("added") or []]
+                    + [(p, "modified") for p in _ds.get("modified") or []])
+            except Exception:  # noqa: BLE001
+                _manifest_changed = []
+            _setup = setup_gate_environment(worktree, _manifest_changed,
+                                            execute=False)
+            if _setup["install_steps"]:
+                checks.append({
+                    "check": "gate_env_setup", "ok": True,
+                    "runner": _setup["runner"], "command": _setup["command"],
+                    "detected": _setup["detected"], "signals": _setup["signals"],
+                    "install_steps": _setup["install_steps"],
+                    "commands_log": _setup["commands_log"]})
+
+            if not run_cmds:
+                checks.append({"check": "run_commands", "ok": False,
+                               "detail": "no run commands in brief"})
+                passed = False
+            for cmd_index, cmd in enumerate(run_cmds):
+                entry: dict[str, Any] = {"check": "run", "cmd": cmd}
+                # Audit flag, not a verdict: the command still runs and its exit
+                # code still decides, but the recorded evidence shows that this
+                # check could have passed with the feature absent.
+                if is_vacuous_check(cmd):
+                    entry["vacuous"] = True
+                rc, output, err = self._exec(cmd, worktree)
                 if rc == ENV_EXIT_CODE and not err:
-                    tool = _missing_tool_name(output)
-                    if tool:
-                        # still missing (not allowlisted, install failed, or a
-                        # third tool): tag it so the runner fails the task
-                        # fast instead of burning the attempt ladder on a
-                        # check that can only repeat (claudio-vscode #1: 3
-                        # attempts x 2 plans all died on `npm: not found`).
-                        entry["missing_tool"] = tool
-            if not err and rc != 0 and is_environment_failure(rc, output):
-                # Environment gap, not bad work: the same command in the same
-                # image fails identically on every retry, so the ladder is
-                # aborted (see ``gate_error_code``) and the task is blocked
-                # with a root cause naming the missing prerequisite.
-                entry["env_failure"] = True
-                if "missing_tool" not in entry:
-                    tool = _missing_tool_name(output)
-                    if tool:
-                        entry["missing_tool"] = tool
-            if not err and rc == HARNESS_KILL_EXIT:
-                # #495: exit 137 is SIGKILL — the suite never rendered a
-                # verdict of its own. Capture WHY (timeout limit, OOM, bare
-                # external kill) so the gate report says "harness kill" and
-                # the taxonomy classes it environment: a kill is not a test
-                # failure and must not consume executor attempts.
-                entry["harness_kill"] = True
-                entry["kill_reason"] = classify_harness_kill(rc, output)
-            if err:
-                # No exit code at all (timeout / unrunnable): the gate never
-                # saw a verdict, so the failure cannot be charged to the code.
-                entry.update(ok=False, detail=err, incomplete=True)
-                if output:
-                    entry["output_tail"] = output[-2000:]
-                    if output_is_truncated(output):
-                        entry["truncated"] = True
-            else:
-                entry["exit"] = rc
-                # _record_output owns the excerpt/artifact split and marks
-                # ``output_tail_truncated`` whenever the entry holds a cut of
-                # a longer log; a failed spill additionally records
-                # ``spill_error`` so the missing artifact is explicit.
-                self._record_output(entry, output, cmd_index=cmd_index)
-                # The exit code is the verdict. Requiring non-empty output made
-                # any silent-by-design command unsatisfiable: claudio#133 T4
-                # burned 3 attempts on `git commit -q ... || true`, which
-                # succeeded, printed nothing, and was therefore "failed".
-                # Emptiness is recorded as a flag for the planner, never fatal.
-                entry["ok"] = rc == 0
-                if rc != 0:
-                    entry["detail"] = (
-                        f"exit {rc}: {entry['kill_reason']}"
-                        if entry.get("harness_kill") else f"exit {rc}")
-                elif not output.strip():
-                    entry["empty_output"] = True
-            checks.append(entry)
-            passed = passed and entry["ok"]
+                    # A missing binary is an environment gap, not the agent's
+                    # fault: the gate container is root with network, so it
+                    # installs allowlisted tools and reruns the check. Bounded at
+                    # two installs per check, re-parsing after every rerun — the
+                    # rerun may exit 127 on a *different* tool than the first pass
+                    # (`npm ci && rg ...` with both absent), and a stale name would
+                    # tag an installed tool and skip the one still missing.
+                    installed_here: list[str] = []
+                    for _ in range(2):
+                        tool = _missing_tool_name(output)
+                        if (not tool or tool not in _AUTO_INSTALL
+                                or tool in self._installed
+                                or tool in self._install_failed):
+                            break
+                        if not _apt_install(_AUTO_INSTALL[tool]):
+                            self._install_failed.add(tool)
+                            break
+                        self._installed.add(tool)
+                        installed_here.append(tool)
+                        rc, output, err = self._exec(cmd, worktree)
+                        if rc != ENV_EXIT_CODE or err:
+                            break
+                    if installed_here:
+                        entry["auto_installed"] = ",".join(installed_here)
+                    if rc == ENV_EXIT_CODE and not err:
+                        tool = _missing_tool_name(output)
+                        if tool:
+                            # still missing (not allowlisted, install failed, or a
+                            # third tool): tag it so the runner fails the task
+                            # fast instead of burning the attempt ladder on a
+                            # check that can only repeat (claudio-vscode #1: 3
+                            # attempts x 2 plans all died on `npm: not found`).
+                            entry["missing_tool"] = tool
+                if not err and rc != 0 and is_environment_failure(rc, output):
+                    # Environment gap, not bad work: the same command in the same
+                    # image fails identically on every retry, so the ladder is
+                    # aborted (see ``gate_error_code``) and the task is blocked
+                    # with a root cause naming the missing prerequisite.
+                    entry["env_failure"] = True
+                    if "missing_tool" not in entry:
+                        tool = _missing_tool_name(output)
+                        if tool:
+                            entry["missing_tool"] = tool
+                if not err and rc == HARNESS_KILL_EXIT:
+                    # #495: exit 137 is SIGKILL — the suite never rendered a
+                    # verdict of its own. Capture WHY (timeout limit, OOM, bare
+                    # external kill) so the gate report says "harness kill" and
+                    # the taxonomy classes it environment: a kill is not a test
+                    # failure and must not consume executor attempts.
+                    entry["harness_kill"] = True
+                    entry["kill_reason"] = classify_harness_kill(rc, output)
+                if err:
+                    # No exit code at all (timeout / unrunnable): the gate never
+                    # saw a verdict, so the failure cannot be charged to the code.
+                    entry.update(ok=False, detail=err, incomplete=True)
+                    if output:
+                        entry["output_tail"] = output[-2000:]
+                        if output_is_truncated(output):
+                            entry["truncated"] = True
+                else:
+                    entry["exit"] = rc
+                    # _record_output owns the excerpt/artifact split and marks
+                    # ``output_tail_truncated`` whenever the entry holds a cut of
+                    # a longer log; a failed spill additionally records
+                    # ``spill_error`` so the missing artifact is explicit.
+                    self._record_output(entry, output, cmd_index=cmd_index)
+                    # The exit code is the verdict. Requiring non-empty output made
+                    # any silent-by-design command unsatisfiable: claudio#133 T4
+                    # burned 3 attempts on `git commit -q ... || true`, which
+                    # succeeded, printed nothing, and was therefore "failed".
+                    # Emptiness is recorded as a flag for the planner, never fatal.
+                    entry["ok"] = rc == 0
+                    if rc != 0:
+                        entry["detail"] = (
+                            f"exit {rc}: {entry['kill_reason']}"
+                            if entry.get("harness_kill") else f"exit {rc}")
+                    elif not output.strip():
+                        entry["empty_output"] = True
+                checks.append(entry)
+                passed = passed and entry["ok"]
+
+                # 1b. summary requirement (#607): when the brief declares one, the
+                # agent's summary is a gate check on the full path too — a run
+                # whose every required command passed but whose summary tripped is
+                # classified summary_only, which is what arms the retry fast path
+                # on the next attempt.
+                if brief.get("summary_required"):
+                    summary_entry = summary_requirement_check(
+                        agent_summary, brief.get("summary_required") or [])
+                    checks.append(summary_entry)
+                    passed = passed and summary_entry["ok"]
 
         # 2. >= 1 commit since the checkpoint (zero diff needs a decision).
         #    #405 retry re-verify: on a retry whose branch head still equals
@@ -845,6 +910,10 @@ class EvidenceGate:
             "diff_summary": diff_summary}
         # one taxonomy, one source of truth
         verdict["failure_class"] = classify_gate_failure(verdict)
+        # #607: the summary-vs-code classification recorded with every gate
+        # attempt (alongside evaluated_commit, the branch head SHA) so a retry
+        # can decide the fast path from the prior attempt's record
+        verdict["failure_classification"] = classify_attempt_failure(verdict)
         return verdict
 
     def annotate_pre_existing(self, evidence: dict[str, Any],
