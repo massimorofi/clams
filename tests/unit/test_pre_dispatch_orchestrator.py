@@ -1,7 +1,7 @@
 """Pre-dispatch auto-completion wired into the dispatch path (#332, #431).
 
-Ported from test/pre-dispatch-orchestrator.test.ts (the TS file is never
-collected by pytest; this is the real suite for this behaviour).
+Ported from test/pre-dispatch-orchestrator.test.ts (#528: the TS file is
+never collected by pytest; this is the real suite for this behaviour).
 
 When a task is about to receive its FIRST attempt, the executor runner
 consults the pre-dispatch already-done detector
