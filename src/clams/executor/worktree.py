@@ -633,7 +633,10 @@ class WorktreeManager:
         if checkpoint_sha and self._is_ancestor_of_head(path, checkpoint_sha):
             baseline = checkpoint_sha
         committed = self.changed_files(path, baseline)
-        dirt = porcelain_paths(self.status_porcelain(path))
+        # #501 made status_porcelain raw for every consumer; this rule keeps
+        # the #405 exclusion its docstring promises, so filter the dirt here.
+        dirt = porcelain_paths(
+            filter_regenerated_dirt(self.status_porcelain(path)))
         return list(dict.fromkeys(committed + dirt))
 
     def status_porcelain(self, path: Path) -> str:
