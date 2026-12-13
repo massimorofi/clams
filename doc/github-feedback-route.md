@@ -1,6 +1,6 @@
 # GitHub feedback route (planner consumption)
 
-`docs/github-webhook-intake.md` covers the **intake** half: an authenticated
+`doc/github-webhook-intake.md` covers the **intake** half: an authenticated
 delivery becomes one `github_events` ledger row plus one `github_event`
 command, and nothing else. This document covers the **consumption** half —
 `src/clams/planner/github_feedback.py`, the only place a delivery is allowed to

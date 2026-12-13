@@ -48,7 +48,7 @@ def test_cli_has_no_telegram_subcommands():
 def test_compose_has_no_bespoke_telegram_services():
     # The bespoke channel's compose services stay deleted (the user-account
     # consumer and the botapi docs reference). The Claudio Telegram adapter
-    # that replaced them (docs/claudio-telegram.md) ships as
+    # that replaced them (doc/claudio-telegram.md) ships as
     # ``claudio-gateway`` and is a different service — this guard pins the
     # bespoke artifacts, not the word "telegram". The removed bespoke
     # service identifier itself is pinned repo-wide by
@@ -72,16 +72,16 @@ def test_open_question_no_longer_pushes_to_the_channel():
 def test_docs_no_longer_reference_the_deleted_channel():
     # The bespoke channel's own docs and login helper stay deleted. The
     # Claudio Telegram channel that replaced it is documented separately
-    # (docs/claudio-telegram.md) and is not the deleted channel, so the
+    # (doc/claudio-telegram.md) and is not the deleted channel, so the
     # pin here is on references to the *deleted artifacts* by name. The
     # removed service identifier itself is pinned repo-wide by
     # test_gateway_identifiers_absent_repo_wide below — not spelled out
     # here, so neither this file nor its compiled .pyc (constant folding
     # would merge any concatenation) can match the pattern that test pins.
-    assert not list((ROOT / "docs").glob("telegram-*.md"))
+    assert not list((ROOT / "doc").glob("telegram-*.md"))
     assert not (ROOT / "scripts" / "telegram_login.py").exists()
     removed_refs = ("telegram-botapi", "telegram_login")
-    for doc in (ROOT / "README.md", ROOT / "docs" / "index.md"):
+    for doc in (ROOT / "README.md", ROOT / "doc" / "index.md"):
         text = doc.read_text(encoding="utf-8").lower()
         for ref in removed_refs:
             assert ref not in text, f"{doc.name} still references {ref!r}"
@@ -108,7 +108,7 @@ def test_channel_test_files_are_gone():
 def test_gateway_named_paths_are_gone():
     # Globbed rather than spelled out so this file cannot match the
     # identifier pattern it pins.
-    assert not list(ROOT.glob("docs/telegram-*gateway.md"))
+    assert not list(ROOT.glob("doc/telegram-*gateway.md"))
     assert not list(ROOT.rglob("test_telegram*gateway*.py"))
 
 

@@ -163,7 +163,7 @@ mcp:
     # on: set CLAUDIO_GORTEX_ENABLED=true in .env (or `docker compose --profile
     # gortex up -d`), flip `enabled: true`, then restart the agent. The daemon
     # indexes the same /workspace mount the agent uses so returned paths match.
-    # See docs/deployment.md §2 for the compose services and shared mounts.
+    # See doc/deployment.md §2 for the compose services and shared mounts.
     - id: gortex
       transport: streamable_http
       command: []

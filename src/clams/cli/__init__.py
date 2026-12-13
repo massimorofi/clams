@@ -13,7 +13,7 @@ about them is authored under ``src/clams/cli/``:
 * ``workflow memory <project> [--list|--prune]`` — project-memory confidence
   decay/pruning (``confidence *= 0.9`` per 30 days untouched, dropped below 0.2).
 
-See ``docs/workflow-memory.md``.
+See ``doc/workflow-memory.md``.
 """
 from __future__ import annotations
 

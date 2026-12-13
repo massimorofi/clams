@@ -134,7 +134,7 @@ services:
       interval: 20s
       retries: 3
 
-  # Executor topology (issue #175, docs/executors-topology.md): runners are
+  # Executor topology (issue #175, doc/executors-topology.md): runners are
   # named "<agent>.<runner>" and each feeds exactly one claudio-executor
   # agent. This is agent 1, runner 1. executor_capacity is a Redis prefetch
   # count, not concurrency — a runner executes one task at a time — so extra
@@ -251,7 +251,7 @@ services:
     networks: [clams]
     restart: unless-stopped
 
-  # Claudio's Telegram adapter service (docs/claudio-telegram.md): owns
+  # Claudio's Telegram adapter service (doc/claudio-telegram.md): owns
   # Telegram polling, authorization, update receipts and outbound delivery
   # — Clams never talks to Telegram itself. The Clams-side connector
   # (`clams claudio-telegram`) reaches it over the shared network at
@@ -275,7 +275,7 @@ services:
     # other locally built image service in this file).
     pull_policy: never
     # the adapter grounds operational answers through the Claudio Planner
-    # (docs/claudio-telegram.md diagram) — same startup ordering claudio-ui
+    # (doc/claudio-telegram.md diagram) — same startup ordering claudio-ui
     # uses for its backend, so the adapter never boots against a dead planner.
     depends_on:
       claudio-planner: {condition: service_healthy}

@@ -16,7 +16,7 @@ from .. import __version__
 #: memory whose decayed confidence falls below 0.2 is dropped. The rule lives
 #: in ``clams.memory.decay`` (single source of truth, shared with the memory
 #: API); these are re-exports so ``clams.cli`` keeps its public surface.
-#: See ``docs/workflow-memory.md``.
+#: See ``doc/workflow-memory.md``.
 from ..memory.decay import (  # noqa: E402
     MEMORY_DECAY_DAYS,
     MEMORY_DECAY_FACTOR,

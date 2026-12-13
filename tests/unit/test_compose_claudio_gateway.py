@@ -1,6 +1,6 @@
 """Claudio's Telegram gateway ships in the docker compose config.
 
-docs/claudio-telegram.md promises a separate ``claudio-gateway`` service
+doc/claudio-telegram.md promises a separate ``claudio-gateway`` service
 that owns Telegram polling, authorization and delivery; docker-compose.yml
 must actually ship it, wired to the shared network and declaring every
 env var the real gateway reads. The gateway is the standalone
@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_PATH = ROOT / "docker-compose.yml"
 ENV_EXAMPLE_PATH = ROOT / ".env.example"
 
-#: the shipped adapter service, named as docs/claudio-telegram.md names it
+#: the shipped adapter service, named as doc/claudio-telegram.md names it
 GATEWAY_SERVICE = "claudio-gateway"
 
 #: every env var the gateway service interpolates from the host env: the two
@@ -215,7 +215,7 @@ def check_shared_network(compose: dict) -> list[str]:
 
 def check_planner_dependency(compose: dict) -> list[str]:
     """The adapter grounds operational answers through the Claudio Planner
-    (docs/claudio-telegram.md diagram), so — like claudio-ui's backend
+    (doc/claudio-telegram.md diagram), so — like claudio-ui's backend
     dependency — it must start only once that planner is healthy."""
     drift: list[str] = []
     svc = gateway_service(compose)

@@ -5,7 +5,7 @@ from this repository — the running system is Python; a parallel Go port
 that nothing compiles or serves only hides the truth, which is what
 clams#272 was about).
 
-Root cause (docs/issue-201-root-cause.md): the planner marks a workflow
+Root cause (doc/issue-201-root-cause.md): the planner marks a workflow
 'done' when every task passed the activity gate (run commands exit 0, a
 commit exists, scope clean) — but none of that proves the reported defect
 stopped reproducing. A workflow whose only "verification" was a tree-wide

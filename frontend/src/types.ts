@@ -395,7 +395,7 @@ export interface PromptsCatalog {
 // ------------------------------------------------------- improvements queue
 // The self-improvement loop: a terminated workflow is analysed into proposals
 // (GET /api/improvements) that an operator accepts or refuses
-// (POST /api/improvements/decisions). See docs/self-improvement.md.
+// (POST /api/improvements/decisions). See doc/self-improvement.md.
 
 /** Which codebase a proposal targets: Clams itself, or the Claudio agent. */
 export type ImprovementTarget = 'clams' | 'claudio' | string;
