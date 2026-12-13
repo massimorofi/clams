@@ -11,9 +11,10 @@ megabytes is near budget even though its transcript only kept the excerpts,
 and the oversized output itself is still recoverable after the transcript was
 pruned.
 
-These are integrated tests: each drives the real ``EvidenceGate`` end-to-end
-over a real tmp git repo (the fake executor's worktree — no network, no real
-agent sessions) with a brief whose ``run:`` command prints more than
+These are integrated tests (#531): each drives the real ``EvidenceGate``
+end-to-end over a real tmp git repo (the fake executor's worktree — no
+network, no real agent sessions) with a brief whose ``run:`` command prints
+more than
 ``OUTPUT_TAIL_LIMIT`` chars, and asserts the artifact, the bounded entry and
 the budget accounting from the actual gate verdict.
 

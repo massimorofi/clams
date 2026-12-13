@@ -161,15 +161,19 @@ def focused_test_path(filename: str) -> str:
 
     Accepts a bare filename or a path and returns the canonical focused-test
     location for it — what the gate prints when a task's focused test is
-    not where the contract requires it (#494).
+    not where the contract requires it (#494). The basename is routed
+    through the #506 slug sanitizer, so a hyphenated, slug-derived name
+    (``test-budget-warning.py``) is expected back with underscores: the
+    expected path the gate prints is always an importable module name.
     """
     name = str(filename or "").strip().replace("\\", "/")
     name = name.rsplit("/", 1)[-1]
-    if not name:
+    if name.endswith(".py"):
+        name = name[:-len(".py")]
+    stem = _slug_to_module_stem(name)
+    if not stem:
         return FOCUSED_TEST_DIR + "/"
-    if not name.endswith(".py"):
-        name += ".py"
-    return f"{FOCUSED_TEST_DIR}/{name}"
+    return f"{FOCUSED_TEST_DIR}/{stem}.py"
 
 
 def is_focused_test_location(path: str) -> bool:
@@ -178,18 +182,27 @@ def is_focused_test_location(path: str) -> bool:
     return p.startswith(FOCUSED_TEST_DIR + "/")
 
 
+def _slug_to_module_stem(slug: str) -> str:
+    """Slug/filename stem sanitized to a valid Python module stem (#506).
+
+    Hyphens are illegal in Python module names — a hyphenated file cannot
+    be imported and is silently skipped by unittest discovery — so every
+    character outside ``[A-Za-z0-9_]`` becomes ``_`` and runs of underscores
+    collapse: ``"task-prompt-requirements"`` -> ``"task_prompt_requirements"``.
+    """
+    s = re.sub(r"[^A-Za-z0-9_]", "_", str(slug or "").strip())
+    return re.sub(r"_{2,}", "_", s).strip("_")
+
+
 def python_test_filename(slug: str) -> str:
     """A valid Python test module filename derived from a task slug (#506).
 
-    Slug-to-filename conversion sanitizes ``-`` to ``_`` (hyphens are illegal
-    in Python module names: hyphenated files cannot be imported and are
-    silently skipped by unittest discovery) plus any other character that is
-    not ``[A-Za-z0-9_]``, collapses runs of underscores, and guarantees the
-    ``test_`` prefix and ``.py`` suffix:
+    Slug-to-filename conversion routes through :func:`_slug_to_module_stem`
+    (``-`` and any other non-identifier character -> ``_``) and guarantees
+    the ``test_`` prefix and ``.py`` suffix:
     ``"task-prompt-requirements"`` -> ``"test_task_prompt_requirements.py"``.
     """
-    s = re.sub(r"[^A-Za-z0-9_]", "_", str(slug or "").strip())
-    s = re.sub(r"_{2,}", "_", s).strip("_")
+    s = _slug_to_module_stem(slug)
     if not s:
         return ""
     if not s.startswith("test_"):

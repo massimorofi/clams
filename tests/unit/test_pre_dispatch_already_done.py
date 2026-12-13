@@ -1,7 +1,7 @@
 """Pre-dispatch already-done detector (clams.executor.pre_dispatch — #332, #431).
 
-Ported from test/pre-dispatch-already-done.test.ts (the TS file is never
-collected by pytest; this is the real suite for this module).
+Ported from test/pre-dispatch-already-done.test.ts (#528: the TS file is
+never collected by pytest; this is the real suite for this module).
 
 Before a task is dispatched, the detector evaluates the task's gate commands
 and deliverable spec against the current worktree/HEAD and reports whether

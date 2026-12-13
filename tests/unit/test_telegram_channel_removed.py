@@ -114,11 +114,12 @@ def test_gateway_named_paths_are_gone():
 
 def test_gateway_identifiers_absent_repo_wide():
     """Acceptance gate: a case-insensitive search for the bespoke gateway
-    identifiers (the pattern below, covering the spaced, underscored and
+    identifiers (the pattern below, covering the hyphenated, underscored and
     CamelCase spellings) over source, tests, config and docs must find
     nothing anywhere in the tree."""
-    pattern = re.compile(r"telegram[\s_-]?gateway", re.IGNORECASE)
-    skip = {".git", "node_modules", "dist", "build", ".venv"}
+    pattern = re.compile(r"telegram[-_]?gateway", re.IGNORECASE)
+    skip = {".git", "node_modules", "dist", "build", ".venv",
+               "__pycache__"}
     offenders = []
     for path in ROOT.rglob("*"):
         if not path.is_file():

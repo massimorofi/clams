@@ -84,7 +84,7 @@ FAILED_ATTEMPT_STATUSES = ("failed", "ready")
 #: Classes that already have their own finding type (gate_rejected /
 #: infra_failure); attempt_failure is the catch-all for everything else.
 GATE_CLASSES = ("gate",)
-INFRA_CLASSES = ("infra", "config")
+INFRA_CLASSES = taxonomy.POSTMORTEM_INFRA_FAILURE_CLASSES
 #: label for a failed attempt whose failure_class is empty (older rows, or a
 #: classifier case not yet written).
 UNCLASSIFIED = "unclassified"
