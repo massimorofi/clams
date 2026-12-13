@@ -679,10 +679,10 @@ function NoMemoriesYet({ onRefresh }: { onRefresh: () => void }) {
         <p className="mt-2 text-xs">
           See{' '}
           <a
-            href="/docs/workflow-memory.md"
+            href="/doc/workflow-memory.md"
             className="text-sky-700 hover:underline dark:text-sky-300"
           >
-            docs/workflow-memory.md
+            doc/workflow-memory.md
           </a>
           .
         </p>

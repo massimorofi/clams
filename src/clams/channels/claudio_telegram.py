@@ -16,11 +16,26 @@ module is the thin Clams-side connector that:
   ClaudioTelegramChannel.health`, :meth:`ClaudioTelegramChannel.run_once`);
 * pushes open executor questions to the service so an operator can answer
   them from the Telegram chat (:meth:`
-  ClaudioTelegramChannel.push_open_questions`);
+  ClaudioTelegramChannel.push_open_questions`), rendering each question's
+  text with its answer options as numbered choices plus matching inline
+  keyboard buttons (:func:`format_question_text`,
+  :func:`question_reply_markup`);
+* turns an operator reply in the question chat back into an answer for the
+  pending question (:meth:`ClaudioTelegramChannel.handle_inbound` with a
+  ``conn``): a reply matching an option — by number or by option text — is
+  queued and confirmed in the chat so the workflow resumes; a reply that
+  matches no option is rejected with guidance and leaves the question
+  pending (:func:`match_question_option`);
 * queues operator answers through the sanctioned command-intake path —
   ``INSERT INTO commands`` via :mod:`clams.db.repo_commands`, applied by
   the planner — never a direct domain-table write. This preserves Clams'
-  invariant that the planner is the sole domain-state writer.
+  invariant that the planner is the sole domain-state writer;
+* intercepts operator slash commands *before* the planner agent
+  (:meth:`ClaudioTelegramChannel.handle_inbound`): a recognized command
+  (``/status``, ``/tasks``, ``/workflows``, ``/logs``) maps to a fixed
+  ``clamsctl`` argv executed directly — the LLM is never invoked — and its
+  output is returned to the chat; ``/help`` and unknown slash commands are
+  answered with the command list; free text flows to the planner unchanged.
 
 Every field maps to an env var ``CLAMS_CLAUDIO_TELEGRAM_<FIELD_UPPER>``.
 Like the deleted bespoke channel's settings this is a deliberately
@@ -43,6 +58,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import signal
 import time
 from datetime import datetime, timezone
@@ -279,12 +295,211 @@ def is_secret_field(name: str) -> bool:
     return name in SECRET_FIELDS
 
 
+# ------------------------------------------------------------- slash commands
+#: Recognized in-chat slash commands and the fixed ``clamsctl`` argv each maps
+#: to. This table *is* the allowlist: message text never reaches argv, so no
+#: free-form input can influence what is executed. Commands outside the table
+#: are answered with :func:`command_help_text`, never forwarded to the planner.
+#:
+#: Every second argv word must be a subcommand the repo-root ``clamsctl``
+#: script actually implements (its ``case`` labels) — clamsctl is outside this
+#: module's writable scope, so the mapping adapts to the CLI, never the
+#: reverse. ``clamsctl`` has no ``tasks``/``workflows`` subcommands; the
+#: task/workflow views come from the two read-only reports that do exist:
+#: ``monitor`` (ready backlog, running/dispatched tasks, gate failures) and
+#: ``status`` (container health plus the planner snapshot with workflow and
+#: task counts by status). The contract is pinned by
+#: tests/unit/test_telegram_slash_commands.py against the real script.
+SLASH_COMMANDS: dict[str, tuple[str, ...]] = {
+    "/status": ("clamsctl", "status"),
+    "/tasks": ("clamsctl", "monitor"),
+    "/workflows": ("clamsctl", "status"),
+    "/logs": ("clamsctl", "logs"),
+}
+
+#: One-line descriptions for the in-chat help list (every
+#: :data:`SLASH_COMMANDS` key plus ``/help`` itself). ``command_help_text``
+#: appends the actual clamsctl subcommand run, so the help never advertises
+#: a command that does not exist.
+SLASH_COMMAND_HELP = {
+    "/status": "container + planner status",
+    "/tasks": "task backlog and running/dispatched tasks",
+    "/workflows": "workflow counts by status",
+    "/logs": "recent service logs",
+    "/help": "show this command list",
+}
+
+#: Wall-clock budget for one clamsctl run before the child is killed.
+COMMAND_TIMEOUT_S = 30.0
+
+#: Raw command output is capped at this many bytes before formatting; the
+#: reply is separately bounded to :data:`TELEGRAM_MAX_MESSAGE_LENGTH` chars.
+COMMAND_MAX_OUTPUT_BYTES = 65536
+
+
+def command_help_text() -> str:
+    """The command list returned for ``/help`` and unknown slash commands."""
+    lines = ["Available commands:"]
+    for name in list(SLASH_COMMANDS) + ["/help"]:
+        argv = SLASH_COMMANDS.get(name)
+        suffix = f" (clamsctl {argv[1]})" if argv else ""
+        lines.append(f"{name} — {SLASH_COMMAND_HELP[name]}{suffix}")
+    return "\n".join(lines)
+
+
+#: A Telegram command word: ``/`` + letters/digits/underscore, optionally
+#: followed by an ``@botname`` mention (how bots receive commands in groups).
+_SLASH_COMMAND_RE = re.compile(r"^/([a-z0-9_]+)(?:@[a-z0-9_]+)?")
+
+
+def parse_slash_command(text: Optional[str]):
+    """Classify one inbound message as a slash command or free text.
+
+    Returns ``None`` when the message is not a slash command (it must flow
+    to the planner unchanged). Otherwise returns ``(name, argv)`` where
+    ``name`` is the normalized command word (leading ``/word`` extracted
+    Telegram-style — lower-cased, ``@botname`` mention suffix stripped —
+    so trailing argument text can never steer it) and ``argv`` is the
+    fixed clamsctl argv from :data:`SLASH_COMMANDS`, or ``None`` for
+    ``/help`` and for commands outside the table. A message that starts
+    with ``/`` but carries no command word parses as ``("/", None)``.
+    """
+    stripped = (text or "").strip().lower()
+    if not stripped.startswith("/"):
+        return None
+    match = _SLASH_COMMAND_RE.match(stripped)
+    if match is None:
+        return ("/", None)
+    name = "/" + match.group(1)
+    if name == "/help":
+        return ("/help", None)
+    return (name, SLASH_COMMANDS.get(name))
+
+
+def run_clamsctl_command(argv, *, timeout: float = COMMAND_TIMEOUT_S,
+                         max_output_bytes: int = COMMAND_MAX_OUTPUT_BYTES) -> dict:
+    """Execute one fixed clamsctl argv directly — no shell, bounded output.
+
+    Mirrors the sanctioned ops-runner contract (:mod:`clams.ops_runner`):
+    argv always comes from the fixed :data:`SLASH_COMMANDS` table, the
+    process is launched with ``shell=False``, output is capped and
+    secret-redacted, and the child is killed past ``timeout``. Returns
+    ``{"output": str, "exit_code": Optional[int]}`` and never raises.
+    """
+    import subprocess
+
+    from ..ops_runner import redact_secrets
+    note = ""
+    exit_code: Optional[int]
+    try:
+        proc = subprocess.run(
+            list(argv), shell=False,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, timeout=timeout)
+        raw = (proc.stdout or b"")[:max_output_bytes]
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        raw = (exc.output or b"")[:max_output_bytes]
+        exit_code = None
+        note = f"[command timed out after {timeout:g}s]\n"
+    except FileNotFoundError:
+        return {"output": f"program not found: {argv[0]}", "exit_code": None}
+    except OSError as exc:
+        return {"output": f"could not run command: {exc.strerror or exc}",
+                "exit_code": None}
+    return {"output": note + redact_secrets(
+        raw.decode("utf-8", "replace")), "exit_code": exit_code}
+
+
+def _format_command_reply(result: dict) -> str:
+    """Render one runner result as a chat reply, bounded to the Telegram limit."""
+    output = ((result.get("output") or "").strip()) or "(no output)"
+    exit_code = result.get("exit_code")
+    if exit_code not in (None, 0):
+        output = f"{output}\n[exit {exit_code}]"
+    if len(output) > TELEGRAM_MAX_MESSAGE_LENGTH:
+        output = output[:TELEGRAM_MAX_MESSAGE_LENGTH - 1] + "…"
+    return output
+
+
+# ---------------------------------------------------------- question replies
+def format_question_text(question: str, options: list[str], *,
+                         question_id: Optional[int] = None,
+                         task_id: Optional[str] = None,
+                         attempt: Optional[int] = None) -> str:
+    """Render one open question for the chat: the question text followed by
+    its answer options as numbered choices and the reply instruction.
+
+    The question text and every option appear verbatim, so the pushed message
+    alone tells the operator what is asked and what they may answer.
+    """
+    ident: list[str] = []
+    if question_id is not None:
+        ident.append(f"#{question_id}")
+    if task_id:
+        ident.append(f"task {task_id}")
+    if attempt is not None:
+        ident.append(f"attempt {attempt}")
+    header = f"Question ({', '.join(ident)})" if ident else "Question"
+    lines = [header, "", (question or "").strip()]
+    if options:
+        lines.append("")
+        lines.extend(f"{i}. {opt}" for i, opt in enumerate(options, 1))
+        lines.append("")
+        lines.append(f"Reply with the number (1-{len(options)}) or the "
+                     "exact option text.")
+    else:
+        lines.append("")
+        lines.append("Reply with your answer.")
+    return "\n".join(lines)
+
+
+def question_reply_markup(options: list[str]) -> Optional[dict[str, Any]]:
+    """Inline keyboard for a pushed question: one button per option, each
+    labeled with its number. ``None`` when the question has no options."""
+    if not options:
+        return None
+    return {"inline_keyboard": [[{"text": f"{i}. {opt}"}]
+                                for i, opt in enumerate(options, 1)]}
+
+
+def match_question_option(text: Optional[str],
+                          options: list[str]) -> Optional[str]:
+    """Resolve one chat reply against a question's answer options.
+
+    A bare number selects the option at that position (1-based); otherwise
+    the reply must equal an option's text (case-insensitive, surrounding
+    whitespace ignored). Returns the matched option verbatim, or ``None``
+    when the reply matches no option (including an out-of-range number).
+    """
+    t = (text or "").strip()
+    if not t or not options:
+        return None
+    if t.isdigit():
+        n = int(t)
+        return options[n - 1] if 1 <= n <= len(options) else None
+    low = t.lower()
+    for opt in options:
+        if str(opt).strip().lower() == low:
+            return opt
+    return None
+
+
+def _parse_options(raw: Any) -> list[str]:
+    """Options column is JSON text; corrupt values degrade to no options."""
+    try:
+        return json.loads(raw) if raw else []
+    except (ValueError, TypeError):
+        return []
+
+
 class ClaudioTelegramChannel:
     """Clams' connector to the Claudio Telegram channel.
 
-    All runtime seams (the HTTP client, the clock, the sleeper) are
-    injectable so the connector is testable offline; nothing here opens a
-    network connection at import or construction time.
+    All runtime seams (the HTTP client, the clock, the sleeper, the command
+    runner, the planner forwarder and the delivery callback) are injectable
+    so the connector is testable offline; nothing here opens a network
+    connection at import or construction time.
     """
 
     name = CHANNEL_NAME
@@ -293,10 +508,17 @@ class ClaudioTelegramChannel:
                  settings: Optional[ClaudioTelegramSettings] = None,
                  *,
                  client: Any = None,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 command_runner: Optional[Callable[[tuple], dict]] = None,
+                 planner: Optional[Callable[[str], Any]] = None,
+                 deliver: Optional[Callable[[Optional[int], str], Any]] = None,
+                 ) -> None:
         self._settings = settings
         self._client = client
         self._clock = clock
+        self._command_runner = command_runner
+        self._planner = planner
+        self._deliver = deliver
         self.consecutive_errors = 0
 
     @property
@@ -387,16 +609,20 @@ class ClaudioTelegramChannel:
             return []
         receipts: list[dict[str, Any]] = []
         for row in repo_questions.list_open(conn):
-            try:
-                options = json.loads(row["options"]) if row["options"] else []
-            except (ValueError, TypeError):
-                options = []
+            options = _parse_options(row["options"])
             payload = {
                 "chat_id": s.question_chat_id,
                 "question_id": row["question_id"],
                 "task_id": row["task_id"],
                 "question": row["question"],
                 "options": options,
+                # rendered chat message: question text + numbered choices
+                "text": format_question_text(
+                    row["question"], options,
+                    question_id=row["question_id"],
+                    task_id=row["task_id"], attempt=row["attempt"]),
+                # and the same options as inline keyboard buttons
+                "reply_markup": question_reply_markup(options),
             }
             resp = self._http().post("/notify/question", json=payload)
             resp.raise_for_status()
@@ -479,6 +705,141 @@ class ClaudioTelegramChannel:
             return True
         age = self._clock() - dt.replace(tzinfo=timezone.utc).timestamp()
         return age <= self.settings.answer_expiry_s
+
+    def _question_reply(self, conn, text: str,
+                        chat_id: Optional[int]) -> Optional[dict[str, Any]]:
+        """Interpret a free-text reply in the question chat as an answer.
+
+        Only applies while question push is configured and ``chat_id`` is the
+        question chat with at least one open question: the most recent open
+        question is the one being answered. A reply matching an option (by
+        number or exact option text) is queued through the sanctioned
+        command-intake path and confirmed in the chat, so the planner resumes
+        the workflow; a reply matching no option is rejected with guidance
+        and leaves the question open. Returns ``None`` when the message is
+        not a question-answer context (wrong chat, push disabled, no open
+        question, or empty text on a free-text question), so it flows to the
+        planner unchanged.
+        """
+        from ..db import repo_questions
+        s = self.settings
+        if not (s.question_push_enabled and s.question_chat_id > 0):
+            return None
+        if chat_id is None or chat_id != s.question_chat_id:
+            return None
+        rows = repo_questions.list_open(conn)
+        if not rows:
+            return None
+        row = rows[-1]  # most recent open question
+        qid = row["question_id"]
+        options = _parse_options(row["options"])
+        if options:
+            matched = match_question_option(text, options)
+            if matched is None:
+                reply = (
+                    f"I could not match that to an option for question "
+                    f"#{qid}. Valid options:\n"
+                    + "\n".join(f"{i}. {opt}"
+                                for i, opt in enumerate(options, 1))
+                    + f"\n\nReply with the number (1-{len(options)}) or the "
+                      "exact option text.")
+                self._deliver_reply(chat_id, reply)
+                return {"routed": "question_unmatched", "command": None,
+                        "argv": None, "reply": reply, "exit_code": None,
+                        "question_id": qid}
+            answer_text = matched
+        else:
+            answer_text = (text or "").strip()
+            if not answer_text:
+                return None
+        res = self.queue_answer(
+            conn, qid, answer_text,
+            issued_by=f"{CHANNEL_NAME}:chat:{chat_id}")
+        if res["status"] in ("queued", "duplicate"):
+            reply = (f"Answer recorded for question #{qid}: {answer_text}. "
+                     "The workflow will resume.")
+            self._deliver_reply(chat_id, reply)
+            return {"routed": "question_answered", "command": None,
+                    "argv": None, "reply": reply, "exit_code": None,
+                    "question_id": qid, "answer": answer_text,
+                    "command_id": res.get("command_id")}
+        reply = (f"Could not record your answer for question #{qid}: "
+                 f"{res.get('reason', 'rejected')}")
+        self._deliver_reply(chat_id, reply)
+        return {"routed": "question_rejected", "command": None, "argv": None,
+                "reply": reply, "exit_code": None, "question_id": qid}
+
+    # ------------------------------------------------------- inbound routing
+    def handle_inbound(self, text: str, *, chat_id: Optional[int] = None,
+                       user_id: Optional[int] = None,
+                       conn=None) -> dict[str, Any]:
+        """Route one inbound operator message, intercepting slash commands.
+
+        This is the fast path that runs *before* the planner agent:
+
+        * a recognized slash command (:data:`SLASH_COMMANDS`: ``/status``,
+          ``/tasks``, ``/workflows``, ``/logs``) executes its fixed
+          clamsctl argv directly — the LLM is never invoked — and the
+          captured output is returned to the chat;
+        * ``/help`` and unknown slash commands are answered with the
+          command list;
+        * when ``conn`` is given and an executor question is open, a reply
+          in the question chat is treated as an answer attempt: matching
+          an option (by number or option text) queues the answer through
+          the sanctioned command-intake path and confirms it in the chat
+          so the planner resumes the workflow; a reply matching no option
+          is rejected with guidance and leaves the question pending;
+        * anything else is forwarded to the planner unchanged.
+
+        When ``chat_id`` is given the message must first pass the channel's
+        deny-by-default admission (:meth:`
+        ClaudioTelegramSettings.is_allowed`) — the gateway authorizes
+        upstream, this is the connector's own second layer. Returns the
+        routing decision ``{routed, command, argv, reply, exit_code}``
+        where ``routed`` is one of ``command``, ``help``,
+        ``unknown_command``, ``question_answered``, ``question_rejected``,
+        ``question_unmatched``, ``planner`` or ``denied``.
+        """
+        if chat_id is not None and not self.settings.is_allowed(chat_id,
+                                                                user_id):
+            log.warning("claudio-telegram: inbound from unlisted chat %s "
+                        "dropped", chat_id)
+            return {"routed": "denied", "command": None, "argv": None,
+                    "reply": None, "exit_code": None}
+        parsed = parse_slash_command(text)
+        if parsed is None:
+            if conn is not None:
+                outcome = self._question_reply(conn, text, chat_id)
+                if outcome is not None:
+                    return outcome
+            # free text: unchanged pass-through to the planner agent
+            if self._planner is not None:
+                self._planner(text)
+            return {"routed": "planner", "command": None, "argv": None,
+                    "reply": None, "exit_code": None}
+        name, argv = parsed
+        if argv is None:
+            # /help and unknown slash commands both get the command list
+            reply = command_help_text()
+            self._deliver_reply(chat_id, reply)
+            kind = "help" if name == "/help" else "unknown_command"
+            return {"routed": kind, "command": name, "argv": None,
+                    "reply": reply, "exit_code": None}
+        runner = self._command_runner or run_clamsctl_command
+        result = runner(argv)
+        reply = _format_command_reply(result)
+        self._deliver_reply(chat_id, reply)
+        return {"routed": "command", "command": name, "argv": argv,
+                "reply": reply, "exit_code": result.get("exit_code")}
+
+    def _deliver_reply(self, chat_id: Optional[int], text: str) -> None:
+        """Return a command reply to the chat (delivery seam is injectable)."""
+        if self._deliver is not None:
+            self._deliver(chat_id, text)
+        elif chat_id:
+            resp = self._http().post("/notify/message",
+                                      json={"chat_id": chat_id, "text": text})
+            resp.raise_for_status()
 
     # ------------------------------------------------------------------ loop
     def run_once(self, conn=None) -> dict[str, Any]:

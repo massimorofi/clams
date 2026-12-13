@@ -134,7 +134,7 @@ services:
       interval: 20s
       retries: 3
 
-  # Executor topology (issue #175, docs/executors-topology.md): runners are
+  # Executor topology (issue #175, doc/executors-topology.md): runners are
   # named "<agent>.<runner>" and each feeds exactly one claudio-executor
   # agent. This is agent 1, runner 1. executor_capacity is a Redis prefetch
   # count, not concurrency — a runner executes one task at a time — so extra
@@ -251,5 +251,63 @@ services:
     networks: [clams]
     restart: unless-stopped
 
+  # Claudio's Telegram adapter service (doc/claudio-telegram.md): owns
+  # Telegram polling, authorization, update receipts and outbound delivery
+  # — Clams never talks to Telegram itself. The Clams-side connector
+  # (`clams claudio-telegram`) reaches it over the shared network at
+  # http://claudio-gateway:8081, and the adapter grounds operational
+  # answers through the Claudio Planner. Internal only: no published port —
+  # the operator faces Telegram, not the host.
+  #
+  # This is the real claudio-gateway image (built from the claudio repo by
+  # `clamsctl rebuild`, never pulled from a registry). It reads its config
+  # from a TOML file plus CLAUDIO_GATEWAY_* environment overrides — the
+  # env wins for the two secrets below, which are interpolated from the
+  # host .env at compose time and never committed; the chat/sender
+  # allowlists live in the TOML's [access] table. The TOML bind and the
+  # external data volume reuse the operator's standalone deployment, so
+  # delivery receipts and the Telegram offset survive the move into the
+  # stack (pinned by tests/unit/test_compose_claudio_gateway.py).
+  claudio-gateway:
+    image: ${CLAUDIO_GATEWAY_IMAGE:-claudio-gateway:local}
+    # locally built from the claudio repo — not on any registry, so
+    # `clamsctl rebuild`'s pull step must skip it (same convention as every
+    # other locally built image service in this file).
+    pull_policy: never
+    # the adapter grounds operational answers through the Claudio Planner
+    # (doc/claudio-telegram.md diagram) — same startup ordering claudio-ui
+    # uses for its backend, so the adapter never boots against a dead planner.
+    depends_on:
+      claudio-planner: {condition: service_healthy}
+    environment:
+      # Telegram bot token; overrides the [[adapters]] token in the TOML.
+      CLAUDIO_GATEWAY_TELEGRAM_TOKEN: ${CLAUDIO_GATEWAY_TELEGRAM_TOKEN:-}
+      # bearer token the gateway uses against the Claudio Planner API.
+      CLAUDIO_GATEWAY_CLAUDIO_TOKEN: ${CLAUDIO_GATEWAY_CLAUDIO_TOKEN:-}
+      # in-container path of the TOML config (mounted read-only below).
+      CLAUDIO_GATEWAY_CONFIG: ${CLAUDIO_GATEWAY_CONFIG:-/etc/claudio-gateway/gateway.toml}
+      # in-container dir holding the SQLite store and the Telegram offset.
+      CLAUDIO_GATEWAY_DATA_DIR: ${CLAUDIO_GATEWAY_DATA_DIR:-/var/lib/claudio-gateway}
+    # the image's default CMD binds the status port on loopback; 0.0.0.0 is
+    # what puts the connector on the shared network onto it.
+    command: ["--config", "/etc/claudio-gateway/gateway.toml",
+              "--status-port", "8081", "--status-host", "0.0.0.0"]
+    healthcheck:
+      # $$ keeps the $ literal for the container shell (compose interpolation
+      # would otherwise resolve it at parse time).
+      test: ["CMD-SHELL", "python3 -m claudio_gateway.main --healthcheck --config \"$$CLAUDIO_GATEWAY_CONFIG\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    volumes:
+      - ${CLAUDIO_GATEWAY_CONFIG_FILE:-./config/claudio-gateway.toml}:/etc/claudio-gateway/gateway.toml:ro
+      - claudio-gateway-data:/var/lib/claudio-gateway
+    # clams carries every clams service plus both claudio agents; claudio-ui
+    # publishes itself only on ui-planner, so joining both networks is what
+    # puts this adapter on a shared network with every service in the stack.
+    networks: [clams, ui-planner]
+    restart: unless-stopped
+
 networks: {clams: {}, ui-planner: {}}
-volumes: {clams-db: {}, redis-data: {}, claudio-sessions: {}, claudio-planner-data: {}, claudio-executor-data: {}, worktrees: {}, gortex-data: {}}
+volumes: {clams-db: {}, redis-data: {}, claudio-sessions: {}, claudio-planner-data: {}, claudio-executor-data: {}, worktrees: {}, gortex-data: {}, claudio-gateway-data: {external: true}}

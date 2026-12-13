@@ -191,6 +191,12 @@ def agent_service(index: int) -> str:
     return "claudio-executor" if index == 1 else f"claudio-executor-{index}"
 
 
+def executor_env_file(index: int) -> str:
+    # Mirrors render_env.executor_env_name: instance 1 keeps the unsuffixed
+    # name that compose_gen's env_file_for references.
+    return ".env.claudio-executor" if index <= 1 else f".env.claudio-executor-{index}"
+
+
 def runner_service(index: int) -> str:
     return "executor-runner" if index == 1 else f"executor-runner-{index}"
 
@@ -203,7 +209,7 @@ def generated_files(root: Path, executor_count: int) -> list[str]:
         "config/agents/generated/planner/config.yaml",
     ]
     for i in range(1, executor_count + 1):
-        names.append(f".env.claudio-executor-{i}")
+        names.append(executor_env_file(i))
         names.append(f"config/agents/generated/executor-{i}/config.yaml")
     return names
 
@@ -278,7 +284,7 @@ def test_three_executors_get_distinct_env_and_config_files(three_executor_root: 
     apply_ok(three_executor_root)
     env_texts, config_texts = {}, {}
     for index in (1, 2, 3):
-        env_path = three_executor_root / f".env.claudio-executor-{index}"
+        env_path = three_executor_root / executor_env_file(index)
         cfg_path = (
             three_executor_root / "config" / "agents" / "generated" / f"executor-{index}" / "config.yaml"
         )
@@ -381,7 +387,7 @@ def test_tokens_match_across_env_files_and_agent_configs(three_executor_root: Pa
     assert f'auth_token: "{PLANNER_TOKEN}"' in planner_cfg
 
     for index in (1, 2, 3):
-        executor_env = env_map(three_executor_root / f".env.claudio-executor-{index}")
+        executor_env = env_map(three_executor_root / executor_env_file(index))
         assert executor_env["CLAUDIO__SERVER__AUTH_TOKEN"] == root_env[
             "CLAMS_CLAUDIO_EXECUTOR_TOKEN"
         ], f"executor-{index} token mismatch"
@@ -408,7 +414,7 @@ def test_secret_bearing_files_are_owner_only(three_executor_root: Path) -> None:
 DEPLOYMENT_ARTIFACTS = (
     ".env",
     ".env.claudio-planner",
-    ".env.claudio-executor-1",
+    ".env.claudio-executor",
     "docker-compose.yml",
     "config/agents/generated/planner/config.yaml",
     ".clams-admin/state.json",

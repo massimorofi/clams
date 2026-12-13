@@ -17,7 +17,8 @@ are the contract:
     ``transcript_warn_fraction`` off the settings, defaulting to
     250_000 chars / 0.8.
 
-One test drives the real code path end to end with the fake executor: a real
+One test drives the real code path end to end with the fake executor
+(#531): a real
 ``EvidenceGate`` over a tmp git repo runs a brief whose ``run:`` command
 prints more than ``OUTPUT_TAIL_LIMIT`` chars, and the verdict is fed through
 ``TranscriptBudget`` via ``evidence_output_chars`` — the warning crosses on

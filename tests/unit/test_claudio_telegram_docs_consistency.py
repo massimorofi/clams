@@ -1,4 +1,4 @@
-"""#493: docs-consistency check for docs/claudio-telegram.md.
+"""#493: docs-consistency check for doc/claudio-telegram.md.
 
 The deleted bespoke package shipped tests/unit/test_telegram_docs_consistency.py;
 this is its replacement for the Claudio channel: the documented config
@@ -18,7 +18,7 @@ from clams.channels.claudio_telegram import CHANNEL_NAME, CHANNEL
 from clams.channels.claudio_telegram import ClaudioTelegramSettings
 
 ROOT = Path(__file__).resolve().parents[2]
-DOC_PATH = ROOT / "docs" / "claudio-telegram.md"
+DOC_PATH = ROOT / "doc" / "claudio-telegram.md"
 SCRIPT_PATH = ROOT / "scripts" / "test_claudio_telegram.sh"
 TEST_PATH = ROOT / "tests" / "unit" / "test_claudio_telegram_channel.py"
 CLI_PATH = ROOT / "src" / "clams" / "cli" / "_cli.py"
@@ -100,7 +100,7 @@ def check_docs_consistency(text: str) -> list[str]:
 
 def test_claudio_telegram_docs_match_the_wired_behavior():
     drift = check_docs_consistency(DOC_PATH.read_text())
-    assert drift == [], "docs/claudio-telegram.md drifted:\n" + "\n".join(drift)
+    assert drift == [], "doc/claudio-telegram.md drifted:\n" + "\n".join(drift)
 
 
 def test_changed_default_is_drift():

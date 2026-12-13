@@ -23,7 +23,7 @@ SUBCOMMANDS = ("configure", "validate", "preview", "apply")
 EXPECTED_OUTPUTS = (
     ".env",
     ".env.claudio-planner",
-    ".env.claudio-executor-1",
+    ".env.claudio-executor",
     "config/agents/generated/planner/config.yaml",
     "docker-compose.yml",
     ".clams-admin/state.json",
@@ -289,7 +289,7 @@ def test_apply_writes_one_env_file_per_executor(deployment_root: Path) -> None:
 
     proc = run_cli("apply", "--yes", "--root", str(deployment_root), cwd=deployment_root)
     assert proc.returncode == 0, proc.stderr
-    assert (deployment_root / ".env.claudio-executor-1").is_file()
+    assert (deployment_root / ".env.claudio-executor").is_file()
     assert (deployment_root / ".env.claudio-executor-2").is_file()
     assert (deployment_root / "config/agents/generated/executor-1/config.yaml").is_file()
 

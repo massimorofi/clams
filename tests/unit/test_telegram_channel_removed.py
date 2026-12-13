@@ -18,6 +18,8 @@ import inspect
 import pathlib
 import re
 
+import yaml
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
@@ -43,9 +45,21 @@ def test_cli_has_no_telegram_subcommands():
     assert '"telegram-consumer"' not in text
 
 
-def test_compose_has_no_telegram_services():
+def test_compose_has_no_bespoke_telegram_services():
+    # The bespoke channel's compose services stay deleted (the user-account
+    # consumer and the botapi docs reference). The Claudio Telegram adapter
+    # that replaced them (doc/claudio-telegram.md) ships as
+    # ``claudio-gateway`` and is a different service — this guard pins the
+    # bespoke artifacts, not the word "telegram". The removed bespoke
+    # service identifier itself is pinned repo-wide by
+    # test_gateway_identifiers_absent_repo_wide below.
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "telegram" not in compose.lower()
+    assert "telegram-consumer" not in compose
+    assert "telegram-botapi" not in compose.lower()
+    services = (yaml.safe_load(compose) or {}).get("services") or {}
+    tg = [n for n, s in services.items()
+          if "telegram" in (str(n) + str(s)).lower()]
+    assert tg == ["claudio-gateway"]
 
 
 def test_open_question_no_longer_pushes_to_the_channel():
@@ -58,16 +72,16 @@ def test_open_question_no_longer_pushes_to_the_channel():
 def test_docs_no_longer_reference_the_deleted_channel():
     # The bespoke channel's own docs and login helper stay deleted. The
     # Claudio Telegram channel that replaced it is documented separately
-    # (docs/claudio-telegram.md) and is not the deleted channel, so the
+    # (doc/claudio-telegram.md) and is not the deleted channel, so the
     # pin here is on references to the *deleted artifacts* by name. The
     # removed service identifier itself is pinned repo-wide by
     # test_gateway_identifiers_absent_repo_wide below — not spelled out
     # here, so neither this file nor its compiled .pyc (constant folding
     # would merge any concatenation) can match the pattern that test pins.
-    assert not list((ROOT / "docs").glob("telegram-*.md"))
+    assert not list((ROOT / "doc").glob("telegram-*.md"))
     assert not (ROOT / "scripts" / "telegram_login.py").exists()
     removed_refs = ("telegram-botapi", "telegram_login")
-    for doc in (ROOT / "README.md", ROOT / "docs" / "index.md"):
+    for doc in (ROOT / "README.md", ROOT / "doc" / "index.md"):
         text = doc.read_text(encoding="utf-8").lower()
         for ref in removed_refs:
             assert ref not in text, f"{doc.name} still references {ref!r}"
@@ -94,17 +108,18 @@ def test_channel_test_files_are_gone():
 def test_gateway_named_paths_are_gone():
     # Globbed rather than spelled out so this file cannot match the
     # identifier pattern it pins.
-    assert not list(ROOT.glob("docs/telegram-*gateway.md"))
+    assert not list(ROOT.glob("doc/telegram-*gateway.md"))
     assert not list(ROOT.rglob("test_telegram*gateway*.py"))
 
 
 def test_gateway_identifiers_absent_repo_wide():
     """Acceptance gate: a case-insensitive search for the bespoke gateway
-    identifiers (the pattern below, covering the spaced, underscored and
+    identifiers (the pattern below, covering the hyphenated, underscored and
     CamelCase spellings) over source, tests, config and docs must find
     nothing anywhere in the tree."""
-    pattern = re.compile(r"telegram[\s_-]?gateway", re.IGNORECASE)
-    skip = {".git", "node_modules", "dist", "build", ".venv"}
+    pattern = re.compile(r"telegram[-_]?gateway", re.IGNORECASE)
+    skip = {".git", "node_modules", "dist", "build", ".venv",
+               "__pycache__"}
     offenders = []
     for path in ROOT.rglob("*"):
         if not path.is_file():

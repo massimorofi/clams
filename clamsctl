@@ -36,12 +36,28 @@ case "${1:-}" in
            # pull_policy never), so an image prune that drops them breaks
            # `up` with "No such image". Recreate them from their Dockerfiles
            # when missing.
-           EXEC_IMG="$(grep -m1 '^CLAUDIO_EXECUTOR_IMAGE=' .env 2>/dev/null | cut -d= -f2-)"
+           # `|| true` inside each substitution: pipefail would otherwise let a
+           # missing .env key abort the whole rebuild.
+           EXEC_IMG="$( { grep -m1 '^CLAUDIO_EXECUTOR_IMAGE=' .env 2>/dev/null || true; } | cut -d= -f2-)"
            EXEC_IMG="${EXEC_IMG:-claudio/agent-exec:latest}"
            docker image inspect "$EXEC_IMG" >/dev/null 2>&1 \
              || docker build -t "$EXEC_IMG" docker/claudio-exec/
            docker image inspect claudio/gortex:latest >/dev/null 2>&1 \
              || docker build -f docker/gortex/Dockerfile -t claudio/gortex:latest .
+           # The Telegram gateway image is built from the claudio repo (the
+           # Dockerfile's COPY paths need the claudio root as build context).
+           # Rebuild it whenever that source tree is present (layer cache makes
+           # a no-change build cheap); otherwise require the image to exist.
+           GW_IMG="$( { grep -m1 '^CLAUDIO_GATEWAY_IMAGE=' .env 2>/dev/null || true; } | cut -d= -f2-)"
+           GW_IMG="${GW_IMG:-claudio-gateway:local}"
+           GW_SRC="$( { grep -m1 '^CLAUDIO_GATEWAY_SRC=' .env 2>/dev/null || true; } | cut -d= -f2-)"
+           GW_SRC="${GW_SRC:-../claudio}"
+           if [ -f "$GW_SRC/claudio-gateway/Dockerfile" ]; then
+             docker build -f "$GW_SRC/claudio-gateway/Dockerfile" -t "$GW_IMG" "$GW_SRC"
+           else
+             docker image inspect "$GW_IMG" >/dev/null 2>&1 \
+               || die "gateway image $GW_IMG missing and no build source at $GW_SRC/claudio-gateway (set CLAUDIO_GATEWAY_SRC in .env)"
+           fi
            "${DC[@]}" build --pull
            "${DC[@]}" up -d --wait --force-recreate ;;
   status)  need

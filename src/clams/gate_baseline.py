@@ -34,6 +34,8 @@ paying for a real pytest run; the default runner shells out.
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -139,6 +141,42 @@ def annotate_verdict_with_baseline(evidence: dict[str, Any],
             "pre-existing failure: every failing check also fails on the "
             "clean-main baseline; not caused by this change")
     return evidence
+
+
+def load_baseline_file(path: Path | str) -> list[str]:
+    """Read a persisted baseline JSON (the shape ``baseline_preexisting_
+    failures`` returns: ``{"failing": [...], ...}``).
+
+    Best-effort by contract: a missing, unreadable, or malformed file yields
+    ``[]`` — an unknown baseline must never crash a gate verdict, and the
+    consumers treat an empty baseline as "no exclusion evidence".
+    """
+    try:
+        data = Path(path).read_text(encoding="utf-8")
+        parsed = json.loads(data)
+    except (OSError, ValueError):
+        return []
+    if isinstance(parsed, dict):
+        parsed = parsed.get("failing")
+    if not isinstance(parsed, list):
+        return []
+    return [str(x) for x in parsed]
+
+
+def baseline_from_env(environ: Optional[dict[str, str]] = None
+                      ) -> Optional[list[str]]:
+    """The persisted clean-main baseline named by ``CLAMS_GATE_BASELINE_FILE``.
+
+    The gate computes the baseline once (a full suite run on a clean main
+    checkout) and persists it as JSON; the runner points at that file here so
+    verdicts subtract it without paying for a re-run per task. Unset or
+    unreadable → ``None``: the verdict is annotated exactly as before.
+    """
+    env = environ if environ is not None else os.environ
+    path = str(env.get("CLAMS_GATE_BASELINE_FILE") or "").strip()
+    if not path:
+        return None
+    return load_baseline_file(path) or None
 
 
 def circuit_break_allowed(repeated_checks: list[str],

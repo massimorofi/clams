@@ -1,4 +1,4 @@
-"""Textual app for the admin TUI (docs/admin-tui-spec.md).
+"""Textual app for the admin TUI (doc/clams-admin.md §12).
 
 Browse the live configuration (default < .env < runtime override), edit
 fields, stage changes, then apply: runtime-editable fields go through the

@@ -17,13 +17,21 @@ from typing import Iterable, Optional, Union
 from datetime import datetime
 
 from .report import (  # noqa: F401
+    CIRCUIT_BREAK_PREFIX,
     CRITERION_FAIL,
     CRITERION_NO_EVIDENCE,
     CRITERION_PASS,
+    FAILED_ATTEMPT_STATUSES,
+    GATE_CLASSES,
+    INFRA_CLASSES,
+    MAX_EXCERPTS_PER_FINDING,
+    MAX_SUMMARY_REFS,
     NO_CANCELLATION_REASON,
     REPORT_SCHEMA_VERSION,
+    UNCLASSIFIED,
     build_report,
     derive_acceptance_sections,
+    derive_failure_summary,
     utc_stamp,
 )
 from .select import (  # noqa: F401
@@ -48,11 +56,17 @@ from .validate import (  # noqa: F401
 )
 
 __all__ = [
+    "CIRCUIT_BREAK_PREFIX",
     "CRITERION_FAIL",
     "CRITERION_NO_EVIDENCE",
     "CRITERION_PASS",
     "DEFAULT_LIMIT",
+    "FAILED_ATTEMPT_STATUSES",
+    "GATE_CLASSES",
+    "INFRA_CLASSES",
+    "MAX_EXCERPTS_PER_FINDING",
     "MAX_REPORT_BYTES",
+    "MAX_SUMMARY_REFS",
     "NO_CANCELLATION_REASON",
     "REPORT_SCHEMA_VERSION",
     "ReportValidationError",
@@ -60,10 +74,12 @@ __all__ = [
     "SnapshotBudget",
     "TERMINAL_STATUSES",
     "TRUNCATION_MARKER",
+    "UNCLASSIFIED",
     "build_report",
     "build_snapshot",
     "count_terminal_workflows",
     "derive_acceptance_sections",
+    "derive_failure_summary",
     "is_valid_report",
     "payload_bytes",
     "report_filename",

@@ -1,10 +1,10 @@
 ---
 name: clams-control-plane
-description: Read-only visibility into the Clams orchestrator (workflows, tasks, executor activity, transcripts, event log) via the Clams control-plane API. Use whenever asked about current workflow state, what an executor is doing, failure causes, or remaining-time estimates.
+description: Visibility into the Clams orchestrator (workflows, tasks, executor activity, transcripts, event log) via the Clams control-plane API, plus authority to apply operator-approved plans. Use whenever asked about current workflow state, what an executor is doing, failure causes, or remaining-time estimates.
 allowed-tools: run_command web_fetch
 ---
 
-# Clams control plane (read-only)
+# Clams control plane
 
 The Clams API is reachable from this container and is the authoritative source
 for orchestrator state. Use it instead of guessing from git or GitHub issues.
@@ -16,8 +16,10 @@ and `$CLAMS_API_TOKEN`. Always send the bearer token:
 curl -s -H "Authorization: Bearer $CLAMS_API_TOKEN" "$CLAMS_API_URL/api/v1/<endpoint>"
 ```
 
-This API is READ-ONLY for you. Never POST to `/commands` or mutate anything;
-proposals go to the operator as text/files, and the operator applies them.
+The API is read-only except for one mutation you are granted: POST to
+`/commands` with kind `apply_plan` to apply a plan the operator has approved.
+No other command kind is yours to call — every other mutation stays with the
+operator.
 
 ## Endpoints
 
@@ -60,7 +62,9 @@ task that is not `running` is queued behind the current one, not stuck.
 - Quote real numbers from the API (task ids, attempts, timestamps) — never
   reconstruct state from commit logs or issue titles.
 - If the API is unreachable, say so plainly; do not fall back to guessing.
-- Your proposed plans are PROPOSALS. To apply one, the operator uses the
-  `apply_plan` command (POST /api/v1/commands, kind `apply_plan`,
-  payload `{"workflow_id": ..., "plan": {"tasks": [...]}}`); you must not
-  call it yourself.
+- A plan you drafted is a PROPOSAL until the operator approves it. Once
+  approved, apply it yourself with the `apply_plan` command
+  (POST /api/v1/commands, kind `apply_plan`,
+  payload `{"workflow_id": ..., "plan": {"tasks": [...]}}`), then verify via
+  `GET /api/v1/commands/{id}` that it reached `applied`. Never apply a plan
+  the operator has not approved.

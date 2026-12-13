@@ -106,7 +106,7 @@ class Settings(BaseSettings):
     # Nth claudio-executor agent (1 = the default claudio-executor service),
     # runner n is the Nth runner attached to that agent. A runner feeds
     # exactly one agent; many runners may share one agent (1.1, 1.2, ...).
-    # See docs/executors-topology.md.
+    # See doc/executors-topology.md.
     executor_id: str = "1.1"
     executor_capacity: int = 1
     heartbeat_interval_s: int = 60

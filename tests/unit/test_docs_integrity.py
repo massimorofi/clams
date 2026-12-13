@@ -5,18 +5,18 @@ network access, so these checks run anywhere as a plain pytest file.
 
 One test per rule:
 
-1. ``test_no_doc_directory``                - a top-level ``doc/`` directory must
-   not come back after the ``doc`` -> ``docs`` merge.
-2. ``test_no_doc_dir_md_references``        - no tracked text file points at a
-   ``doc/<name>.md`` path (a dangling reference to the removed directory).
+1. ``test_no_docs_directory``               - a top-level ``docs/`` directory must
+   not come back after the ``docs`` -> ``doc`` merge.
+2. ``test_no_docs_dir_md_references``       - no tracked text file points at a
+   ``docs/<name>.md`` path for a document that now lives in ``doc/``.
 3. ``test_relative_markdown_links_resolve`` - every relative ``[text](target)``
-   link in ``README.md`` / ``docs/index.md`` / ``docs/*.md`` resolves to a file
+   link in ``README.md`` / ``doc/index.md`` / ``doc/*.md`` resolves to a file
    that exists in the tree.
 4. ``test_backticked_repo_paths_exist``     - every backticked repo path in
-   ``README.md`` / ``docs/*.md`` exists in the tree or is gitignored runtime
+   ``README.md`` / ``doc/*.md`` exists in the tree or is gitignored runtime
    state.
-5. ``test_every_doc_is_indexed``            - every ``docs/*.md`` file is linked
-   from ``docs/index.md``.
+5. ``test_every_doc_is_indexed``            - every ``doc/*.md`` file is linked
+   from ``doc/index.md``.
 6. ``test_documentation_corpus_is_discovered`` - guard so 1-5 cannot pass
    vacuously on an empty tree.
 
@@ -48,16 +48,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 README = ROOT / "README.md"
-DOCS_DIR = ROOT / "docs"
+DOCS_DIR = ROOT / "doc"
 INDEX = DOCS_DIR / "index.md"
 
-# Directory merged into docs/ that must stay gone. Concatenated so this module
+# Directory merged into doc/ that must stay gone. Concatenated so this module
 # does not contain the literal string rule 2 looks for.
-REMOVED_DIR = "do" + "c"
-
-_REMOVED_DIR_REF = re.compile(
-    r"(?<![\w./-])" + REMOVED_DIR + r"[/\\][^\s`'\"<>)\]]*\.md\b"
-)
+REMOVED_DIR = "doc" + "s"
 
 # Never scanned: VCS metadata, build/venv caches and runtime data directories.
 _SKIP_DIRS = {
@@ -99,14 +95,14 @@ def _read(path: Path) -> str:
 
 
 def _doc_markdown_files() -> list[Path]:
-    """Every markdown file that lives directly in docs/."""
+    """Every markdown file that lives directly in doc/."""
     return sorted(p for p in DOCS_DIR.glob("*.md") if p.is_file())
 
 
 def _markdown_files() -> list[Path]:
-    """README.md, docs/index.md and every other docs/*.md, de-duplicated."""
+    """README.md, doc/index.md and every other doc/**/*.md, de-duplicated."""
     seen: list[Path] = []
-    for f in [README, INDEX] + _doc_markdown_files():
+    for f in [README, INDEX] + sorted(DOCS_DIR.rglob("*.md")):
         if f.is_file() and f not in seen:
             seen.append(f)
     return seen
@@ -241,7 +237,7 @@ def _tracked_text_files() -> list[Path]:
 # --------------------------------------------------------------------------- #
 # tests
 # --------------------------------------------------------------------------- #
-def test_no_doc_directory() -> None:
+def test_no_docs_directory() -> None:
     """The merged-away documentation directory must not exist anywhere."""
     offenders: list[str] = []
     if (ROOT / REMOVED_DIR).exists():
@@ -254,22 +250,26 @@ def test_no_doc_directory() -> None:
             offenders.append(path.relative_to(ROOT).as_posix())
     assert not offenders, (
         f"a {REMOVED_DIR}/ directory has reappeared; documentation lives in "
-        f"docs/: {sorted(set(offenders))}"
+        f"doc/: {sorted(set(offenders))}"
     )
 
 
-def test_no_doc_dir_md_references() -> None:
-    """No tracked text file may reference a markdown path under the old dir."""
+def test_no_docs_dir_md_references() -> None:
+    """No tracked text file may reference a moved document under the old dir."""
+    names = tuple(sorted(p.name for p in _doc_markdown_files()))
+    moved_ref = re.compile(
+        r"(?<![\w./-])" + REMOVED_DIR + r"/(?:" +
+        "|".join(re.escape(n) for n in names) + r")\b")
     hits: list[str] = []
     for path in _tracked_text_files():
         body = path.read_text(encoding="utf-8", errors="replace")
-        for match in _REMOVED_DIR_REF.finditer(body):
+        for match in moved_ref.finditer(body):
             lineno = body.count("\n", 0, match.start()) + 1
             hits.append(
                 f"{path.relative_to(ROOT).as_posix()}:{lineno}: {match.group(0)}"
             )
     assert not hits, (
-        f"references to markdown files under the removed {REMOVED_DIR}/ "
+        f"references to moved documentation under the removed {REMOVED_DIR}/ "
         "directory:\n" + "\n".join(hits)
     )
 
@@ -311,7 +311,7 @@ def test_backticked_repo_paths_exist() -> None:
 
 
 def test_every_doc_is_indexed() -> None:
-    """docs/index.md links to every markdown file that lives in docs/."""
+    """doc/index.md links to every markdown file that lives in doc/."""
     assert INDEX.is_file(), f"{_rel(INDEX)} is missing"
     indexed = {target for _, _, target in _relative_link_targets(INDEX)}
     unlisted = sorted(
@@ -320,7 +320,7 @@ def test_every_doc_is_indexed() -> None:
         if p.name != INDEX.name and p.name not in indexed
     )
     assert not unlisted, (
-        f"docs/*.md files absent from {_rel(INDEX)}: " + ", ".join(unlisted)
+        f"doc/*.md files absent from {_rel(INDEX)}: " + ", ".join(unlisted)
     )
 
 
@@ -328,6 +328,6 @@ def test_documentation_corpus_is_discovered() -> None:
     """Guard so the checks above can never pass vacuously."""
     assert README.is_file(), f"{_rel(README)} is missing"
     assert INDEX.is_file(), f"{_rel(INDEX)} is missing"
-    assert len(_doc_markdown_files()) >= 2, "docs/ looks unexpectedly empty"
+    assert len(_doc_markdown_files()) >= 2, "doc/ looks unexpectedly empty"
     assert _tracked_text_files(), "no tracked text files discovered"
     assert _top_level_names(), "repo root looks empty"

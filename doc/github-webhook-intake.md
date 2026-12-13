@@ -102,4 +102,4 @@ head SHA), refuses any event whose `head_sha` is not the currently associated PR
 head, separates infrastructure/configuration check failures from code failures,
 and dispatches automatically only where a project policy opts in.
 
-See **docs/github-feedback-route.md**.
+See **doc/github-feedback-route.md**.

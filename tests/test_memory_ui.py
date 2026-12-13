@@ -210,7 +210,7 @@ def test_empty_states_are_distinct() -> None:
     # "no project has memories yet"
     assert "No project has memories yet" in text
     assert "CLAMS_MEMORY_PROMOTE" in text
-    assert "docs/workflow-memory.md" in text
+    assert "doc/workflow-memory.md" in text
     assert "Refresh" in text
     # "all released" with a restore-all preview
     assert "All memories here are released" in text

@@ -14,7 +14,7 @@
 #      with their output (superseded-behavior assertions surface before the
 #      gate, not at it); when semantics are unchanged it exits 0 without
 #      running them. PRE_GATE_FORCE_SEMANTICS=1 forces that path.
-#   1. docs/issue-201-root-cause.md exists and is non-empty.
+#   1. doc/issue-201-root-cause.md exists and is non-empty.
 #   2. src/clams/fixgate.py defines the gate: validate_evidence,
 #      normalize_issue_ref, missing_kinds, apply_gate, and both failure
 #      codes (fix_verification_missing / fix_verification_rejected).
@@ -89,11 +89,11 @@ def read(path):
 # --- 1. root-cause document ------------------------------------------------
 doc = read(DOC)
 if doc is None:
-    fail("docs/issue-201-root-cause.md is missing")
+    fail("doc/issue-201-root-cause.md is missing")
 elif not doc.strip():
-    fail("docs/issue-201-root-cause.md is empty")
+    fail("doc/issue-201-root-cause.md is empty")
 else:
-    ok("docs/issue-201-root-cause.md is non-empty (%d bytes)" % len(doc))
+    ok("doc/issue-201-root-cause.md is non-empty (%d bytes)" % len(doc))
 
 # --- 2. the gate module ------------------------------------------------------
 gate_src = read(GATE)

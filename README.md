@@ -17,18 +17,30 @@ The authoritative design spec lives in
 ## Documentation
 
 Full catalogue (one row per document, with the package or migration it
-documents): [docs/index.md](docs/index.md).
+documents): [doc/index.md](doc/index.md).
 
 | Doc | Contents |
 |---|---|
-| [Quickstart](docs/quickstart.md) | Install, `.env` configuration, ports & addresses, **token setup incl. the UI**, first run |
-| [clamsctl reference](docs/clamsctl.md) | Every operator command and its parameters, the in-container `clams` CLI, control commands via the API |
-| [System architecture](docs/system_architecture.md) | Current Compose topology, container roles, executor layers, communication paths, and persistent volumes |
-| [Deployment & state machines](docs/deployment.md) | Docker topology, services, volumes, healthchecks, scaling, **workflow & task state machines**, leases, watchdog, worktree + merged task branch cleanup, operations |
-| [GitHub setup](docs/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules, pushed task branches and merged task branch deletion |
-| [Workflow recovery runbook](docs/workflow-recovery.md) | Recovering a blocked/failed workflow with one `recover` command: orphan + stale-success sweeps, replan from the last successful step, idempotency & audit trail |
-| [Workflow memory](docs/workflow-memory.md) | Two-tier workflow context, `per_task`/`per_workflow` sessions and workspaces, budget accounting and project memory |
-| [Claudio Telegram channel](docs/claudio-telegram.md) | Operator chat via the claudio-gateway service: `CLAMS_CLAUDIO_TELEGRAM_*` configuration, monitoring, and the executor question/answer flow |
+| [Quickstart](doc/quickstart.md) | Install, `.env` configuration, ports & addresses, **token setup incl. the UI**, first run |
+| [clamsctl reference](doc/clamsctl.md) | Every operator command and its parameters, the in-container `clams` CLI, control commands via the API |
+| [System architecture](doc/system_architecture.md) | Current Compose topology, container roles, executor layers, communication paths, and persistent volumes |
+| [Deployment & state machines](doc/deployment.md) | Docker topology, services, volumes, healthchecks, scaling, **workflow & task state machines**, leases, watchdog, worktree + merged task branch cleanup, operations |
+| [GitHub setup](doc/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules, pushed task branches and merged task branch deletion |
+| [Workflow recovery runbook](doc/workflow-recovery.md) | Recovering a blocked/failed workflow with one `recover` command: orphan + stale-success sweeps, replan from the last successful step, idempotency & audit trail |
+| [Workflow memory](doc/workflow-memory.md) | Two-tier workflow context, `per_task`/`per_workflow` sessions and workspaces, budget accounting and project memory |
+| [Environment variables](doc/environment-variables.md) | Complete `CLAMS_*` reference, precedence layers, runtime-editable settings and worked `.env` examples |
+| [clams-admin](doc/clams-admin.md) | Terminal UI for live configuration, plus the greenfield deployment generator and its decisions |
+| [Executor topology](doc/executors-topology.md) | `<agent>.<runner>` naming, how runners share an agent, and the sequential-workflow concurrency rule |
+| [GitHub webhook intake](doc/github-webhook-intake.md) | Signed `POST /webhooks/github` deliveries: authentication, ledger row, command enqueue, replay semantics |
+| [GitHub feedback route](doc/github-feedback-route.md) | How the planner consumes GitHub events, correlates PR heads and routes check/feedback outcomes |
+| [Replan & supersede](doc/replan-supersede.md) | How a replan cancels superseded failed tasks so they stop poisoning the workflow outcome |
+| [Skill lifecycle](doc/skill-lifecycle.md) | Propose → evaluate → approve → activate → rollback, and the `clams skills` CLI |
+| [Worker progress & handoffs](doc/worker-progress-handoffs.md) | Append-only worker progress, stale-attempt fencing, operator handoffs and question/answer flow |
+| [Self-improvement](doc/self-improvement.md) | Terminal-workflow analysis → improvement proposals → review/filing, plus learnings ingestion |
+| [Post-mortem](doc/postmortem.md) | Read-only `clams postmortem` JSON evidence report for terminal workflows (schema 1.3.0) |
+| [Issue #201 root cause](doc/issue-201-root-cause.md) | Why a workflow could close an issue without fix evidence, and the completion-time fix-verification gate |
+| [Telegram guide](doc/telegram.md) | User-facing: enabling the claudio-gateway service with the `TELEGRAM_*` variables, the fast in-chat slash commands and what each one runs, answering questions from the chat |
+| [Claudio Telegram channel](doc/claudio-telegram.md) | Operator chat via the claudio-gateway service: `CLAMS_CLAUDIO_TELEGRAM_*` configuration, monitoring, and the executor question/answer flow |
 
 ## Architecture at a glance
 
@@ -80,7 +92,7 @@ cp .env.claudio.example .env.claudio-executor
 # UI: http://localhost:1075  (paste the API token via the gear icon)
 ```
 
-Full walkthrough with token generation and verification: [docs/quickstart.md](docs/quickstart.md).
+Full walkthrough with token generation and verification: [doc/quickstart.md](doc/quickstart.md).
 
 ## Tests
 
@@ -102,7 +114,7 @@ config/
   agents/planner/          Claudio-P config dir (bind-mounted over its image config)
   agents/executor/         Claudio-E config dir (approval_mode off, /work root)
   clams-gitconfig          git config (credential helper) for task-branch pushes
-migrations/                schema SQL 001_init … 023_commands_integrate_kind
+migrations/                schema SQL 001_init … 029_improvement_content_hash
 src/clams/
   config.py contracts.py commands.py bus.py outbox.py claudio_client.py prompts.py
   cli/       console entry point (parser + command bodies)
@@ -116,7 +128,7 @@ frontend/    Vite + React + TS + Tailwind + TanStack Query · e2e/ Playwright
 scripts/     gen_env_example.py (.env.example parity)
 docker/      claudio-exec/Dockerfile (executor agent image with pytest)
 tests/       unit · contract · integration · chaos
-docs/        index · quickstart · clamsctl · deployment · github ·
+doc/        index · quickstart · clamsctl · deployment · github ·
              system_architecture · workflow-recovery · workflow-memory ·
              clams-admin · executors-topology · feature docs · archive
 ```
