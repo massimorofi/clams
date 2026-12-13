@@ -37,6 +37,12 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# Pin the fixture loop scope explicitly: pytest-asyncio warns
+# (PytestDeprecationWarning) when this is unset, and future versions will
+# default async fixtures to "function" scope. No async fixture in the suite
+# requests a wider scope, so "function" matches current behavior and the
+# future default — set here so the warning can never return.
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests/unit", "tests/contract", "tests/integration", "tests/chaos", "tests_admin"]
 addopts = "-q"
 markers = [
