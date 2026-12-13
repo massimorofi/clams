@@ -21,7 +21,7 @@ from .. import contracts
 from ..db import (repo_attempts, repo_events, repo_outbox, repo_skills,
                   repo_tasks, repo_workflows)
 from ..db.conn import immediate, utcnow_s
-from . import criteria, dedup, deliverable_scope, premise
+from . import criteria, dedup, dedupe_issue, deliverable_scope, premise
 
 log = logging.getLogger("clams.dispatch")
 
@@ -226,6 +226,32 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
                 repo_events.append_event(
                     conn, "task", task_id, "warn",
                     f"subsumed task dropped before dispatch: {dup.reason}")
+            continue
+        # Pre-dispatch issue dedupe (dedupe-issue): a second task or retry
+        # for an issue whose fix is already on the target branch must never
+        # reach an executor. When the branch carries a commit referencing the
+        # task's issue and that commit's required checks pass, the work is
+        # delivered: the task is closed with the gate's 'already-done'
+        # terminal verdict, its reason naming the existing commit, and no
+        # dispatch is queued. Anything else — no issue, no referencing commit,
+        # checks failing or unconfirmable — dispatches exactly as before.
+        # (The row closes as 'cancelled', the legal terminal transition for
+        # pre-dispatch closures; the tasks CHECK constraint fixes the status
+        # vocabulary, so 'already-done' is the verdict and the commit-
+        # referencing reason rides on the row.)
+        wf = repo_workflows.get_workflow(conn, row["workflow_id"])
+        issue_dup = dedupe_issue.check_task(
+            row,
+            worktree=_wf_get(wf, "workspace_path"),
+            branch=json.loads(row["brief_json"]).get("base_ref") or "main")
+        if issue_dup.status == dedupe_issue.ALREADY_DONE:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "cancelled",
+                                      error_log=issue_dup.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    "duplicate task closed as already-done before dispatch: "
+                    f"{issue_dup.reason}")
             continue
         # Pre-dispatch acceptance-criteria gate (#313): a spec must declare
         # its language/stack and concrete required outputs before it may
