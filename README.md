@@ -42,6 +42,12 @@ documents): [doc/index.md](doc/index.md).
 | [Telegram guide](doc/telegram.md) | User-facing: enabling the claudio-gateway service with the `TELEGRAM_*` variables, the fast in-chat slash commands and what each one runs, answering questions from the chat |
 | [Claudio Telegram channel](doc/claudio-telegram.md) | Operator chat via the claudio-gateway service: `CLAMS_CLAUDIO_TELEGRAM_*` configuration, monitoring, and the executor question/answer flow |
 
+When a landing's conflict set mixes source files with the documentation that
+describes them, conflict resolution flags the affected docs and surfaces a
+**Docs re-verification** step - in the `clams-admin` preview and the configure
+wizard's Review step - so merged docs match the resolved code. Source-only or
+docs-only conflict sets emit no such step.
+
 ## Architecture at a glance
 
 ```mermaid
