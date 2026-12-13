@@ -125,6 +125,11 @@ class Brief(BaseModel):
     # rendered "Recorded Learnings" section the planner ships at dispatch time,
     # so the bus-only executor never reads the learnings store itself
     learnings_block: Optional[str] = None
+    # current excerpt of the prompt paragraph a src/clams/prompts.py-targeting
+    # task hardens, shipped at dispatch time with a replace-in-place
+    # instruction (clams.planner.prompt_excerpt) so the executor edits the
+    # existing paragraph instead of appending parallel text
+    prompt_excerpt: Optional[str] = None
 
     @field_validator("schema_version")
     @classmethod

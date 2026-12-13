@@ -105,6 +105,16 @@ def learnings_block(brief: contracts.Brief) -> str:
     return str(getattr(brief, "learnings_block", None) or "")
 
 
+def prompt_excerpt_block(brief: contracts.Brief) -> str:
+    """The current prompt-paragraph excerpt + replace-in-place instruction the
+    planner shipped for a task that edits clams.prompts itself.
+
+    Empty for every other task, so its prompt stays byte-identical to the
+    pre-feature one.
+    """
+    return str(getattr(brief, "prompt_excerpt", None) or "")
+
+
 def build_prompt(brief: contracts.Brief) -> str:
     # the planner may ship an operator-edited template on the brief;
     # otherwise the built-in default from clams.prompts is rendered
@@ -121,6 +131,11 @@ def build_prompt(brief: contracts.Brief) -> str:
     learnings = learnings_block(brief)
     if learnings and learnings.strip() not in text:
         text = f"{text}\n\n{learnings}"
+    # and for the prompt-text excerpt: the agent hardening a paragraph in
+    # clams.prompts sees the current text and edits it in place
+    excerpt = prompt_excerpt_block(brief)
+    if excerpt and excerpt.strip() not in text:
+        text = f"{text}\n\n{excerpt}"
     return text
 
 
