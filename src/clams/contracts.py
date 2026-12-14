@@ -24,6 +24,58 @@ MAX_PAYLOAD_BYTES = 16 * 1024
 
 TaskOutcome = Literal["success", "failed", "needs_input"]
 
+# ------------------------------------------------------------- landing states
+# First-class landing states of the workflow status vocabulary. A gate-green
+# workflow whose tasks produced changes is persisted in one of these instead
+# of the unqualified 'done' success: 'landed' once its work is proven on the
+# base branch (the merge commit is recorded), 'needs_landing' while it is not
+# (a conflicted merge, or a planner with no git access to prove one). The
+# merge step that produces them lives in ``clams.landing``; the states are
+# mirrored into the status contract enforced by
+# ``clams.db.repo_workflows.set_status`` (``WF_STATUSES``).
+WORKFLOW_LANDED = "landed"
+WORKFLOW_NEEDS_LANDING = "needs_landing"
+WORKFLOW_LANDING_STATUSES = (WORKFLOW_LANDED, WORKFLOW_NEEDS_LANDING)
+
+#: The three green outcomes of a workflow, in landing order: plain ``done``
+#: (nothing was produced, so there is nothing to land), ``landed`` (the work
+#: is proven on the base branch, merge commit recorded) and ``needs_landing``
+#: (green but unmerged — the work is stranded on the integration ref). All
+#: three are successes; only their landing state differs.
+WORKFLOW_SUCCESS_STATUSES = ("done", WORKFLOW_LANDED, WORKFLOW_NEEDS_LANDING)
+
+
+def workflow_status_payload(status: str,
+                            landing_info: Optional[dict] = None) -> dict:
+    """Serialize a workflow's status for the reporting payload.
+
+    The three green outcomes stay distinguishable downstream: the payload
+    carries the status verbatim plus one boolean per landing state
+    (``landed`` / ``needs_landing``) and the aggregate ``success`` flag, so a
+    consumer never re-derives "is this work actually on main?" from a bare
+    status string. When the landing record names conflicting paths (the
+    aborted merge's unmerged index, under either the completion path's
+    ``conflicts`` key or the merge-conflict handler's ``conflicted`` key)
+    they ride along as ``conflicting_paths`` — the scope the landing
+    follow-up (:func:`clams.planner.dispatch.landing_followup_plan`) is
+    limited to.
+    """
+    info = landing_info if isinstance(landing_info, dict) else {}
+    payload: dict = {
+        "status": status,
+        "success": status in WORKFLOW_SUCCESS_STATUSES,
+        "landed": status == WORKFLOW_LANDED,
+        "needs_landing": status == WORKFLOW_NEEDS_LANDING,
+    }
+    conflicts = info.get("conflicts") or info.get("conflicted")
+    if conflicts:
+        payload["conflicting_paths"] = [str(p) for p in conflicts]
+    if info.get("merge_commit"):
+        payload["merge_commit"] = str(info["merge_commit"])
+    if info.get("base_ref"):
+        payload["base_ref"] = str(info["base_ref"])
+    return payload
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")

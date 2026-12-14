@@ -42,7 +42,8 @@ TABLE = "workflow_contention"
 #: the planner layer (the dependency runs the other way), so the vocabulary
 #: is restated here; keep the two in sync. 'paused' is deliberately absent:
 #: a paused workflow is expected to resume and still owns its paths.
-NOT_IN_FLIGHT_STATUSES = ("done", "failed", "blocked", "cancelled")
+NOT_IN_FLIGHT_STATUSES = ("done", "landed", "needs_landing", "failed",
+                          "blocked", "cancelled")
 
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (

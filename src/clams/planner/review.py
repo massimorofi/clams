@@ -5,7 +5,7 @@ import json
 import logging
 from typing import Optional
 
-from .. import contracts, fixgate
+from .. import contracts, fixgate, landing
 from ..db import (repo_alerts, repo_events, repo_executors, repo_outbox,
                   repo_questions, repo_tasks, repo_workflows)
 from ..db.conn import immediate
@@ -86,6 +86,7 @@ def _apply(conn, msg, settings, *, gh_enabled: bool,
             repo_events.append_event(
                 conn, "workflow", msg.workflow_id, "info",
                 f"merged into {msg.base_ref} ({msg.detail})")
+            _mark_landed(conn, msg, settings, gh_enabled=gh_enabled)
         else:
             _handle_merge_conflict(conn, msg, settings,
                                    gh_enabled=gh_enabled)
@@ -284,8 +285,13 @@ def _stranded_summary(conn, workflow_id: str,
     return "; ".join(parts[:3])[:400]
 
 
-#: Workflow states that end the workflow's life.
-TERMINAL_WORKFLOW = ("done", "failed", "blocked", "cancelled")
+#: Workflow states that end the workflow's life. The landing states are
+#: terminal for the review loop: a gate-green workflow stops being reviewed
+#: once it is persisted as 'landed' (work on main) or 'needs_landing' (work
+#: awaiting its merge); the merge confirmation arrives as a
+#: 'workflow.integrated' event, not as another review pass.
+TERMINAL_WORKFLOW = ("done", "landed", "needs_landing", "failed", "blocked",
+                     "cancelled")
 
 
 def review_workflow(conn, workflow_id: str, settings,
@@ -369,7 +375,8 @@ def _review_workflow(conn, workflow_id: str, settings,
     """
     wf = repo_workflows.get_workflow(conn, workflow_id)
     if wf is None or wf["status"] in ("cancelled", "paused", "done", "blocked",
-                                      "intake", "planning"):
+                                      "intake", "planning", "landed",
+                                      "needs_landing"):
         return
     if not repo_tasks.workflow_tasks_all_terminal(conn, workflow_id):
         return
@@ -436,11 +443,26 @@ def _review_workflow(conn, workflow_id: str, settings,
                                                   _wf_repo(conn, wf), "failed")
             return
         repo_workflows.set_failure(conn, workflow_id, None)
-        repo_workflows.set_status(conn, workflow_id, "done")
-        repo_events.append_event(conn, "workflow", workflow_id, "info", "done")
-        if getattr(settings, "merge_to_base_on_done", False):
+        # 'done' is no longer the unqualified success it was: a workflow whose
+        # tasks produced changes is only successful once those changes are on
+        # the base branch. The landing step classifies it — 'landed' (merge
+        # commit recorded) or 'needs_landing' (conflicting paths recorded,
+        # branch intact) — and only a workflow with nothing to land keeps the
+        # plain 'done'.
+        status, landing_info = _landing_transition(conn, workflow_id, wf,
+                                                   settings)
+        repo_workflows.set_status(conn, workflow_id, status)
+        repo_events.append_event(conn, "workflow", workflow_id, "info",
+                                 status, landing_info)
+        if status != "landed" and getattr(settings, "merge_to_base_on_done",
+                                         False):
+            # the executor owns git: ask it to do (or redo) the merge; its
+            # workflow.integrated report completes the landing
             enqueue_integration(conn, workflow_id, wf, settings)
-        if gh_enabled:
+        if gh_enabled and status in ("done", "landed"):
+            # the issue is only closed when the work is actually on main (or
+            # there was nothing to land); needs_landing keeps it open and the
+            # conflict path below questions it instead
             _project_done(conn, workflow_id, settings)
             from ..github import projection
             projection.project_workflow_state(conn, workflow_id,
@@ -510,6 +532,95 @@ def _review_workflow(conn, workflow_id: str, settings,
             from ..github import projection
             projection.project_workflow_state(conn, workflow_id,
                                               _wf_repo(conn, wf), "blocked")
+
+
+def _workflow_produced_changes(conn, workflow_id: str) -> bool:
+    """True when any task result of the workflow recorded changed files.
+
+    The 'did this workflow touch anything' test for the landing rule: a
+    green workflow that changed no files has nothing to land and keeps the
+    plain 'done'. The record read is the one the task.result handler
+    persisted in ``tasks.result_json`` — the gate's own account of the
+    attempt, not a re-derivation.
+    """
+    for t in repo_tasks.list_tasks(conn, workflow_id):
+        try:
+            res = json.loads(t["result_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(res, dict) and res.get("changed_files"):
+            return True
+    return False
+
+
+def _landing_transition(conn, workflow_id: str, wf, settings):
+    """Classify a gate-green workflow by whether its work is on main.
+
+    Returns ``(status, event_data)`` for the completion path:
+
+    * nothing produced -> ``('done', None)``: there is no work to land, the
+      unqualified success stays honest;
+    * changes produced and a landing worktree is reachable -> the result of
+      :func:`clams.landing.land`: ``('landed', {merge_commit, ...})`` on a
+      clean merge, ``('needs_landing', {conflicts, ...})`` on a conflict
+      (the merge was aborted, the branch left intact);
+    * changes produced but no worktree reachable -> ``('needs_landing',
+      ...)``: the shipped planner has no git access at all (no /work volume,
+      no credentials), so it cannot prove the merge from here and must not
+      claim success it cannot verify. The executor's ``workflow.integrated``
+      report (:func:`_mark_landed`) completes the landing.
+
+    A deployment whose planner process can see the repository checkout may
+    expose a ``landing_worktree`` attribute on its settings object (the
+    shipped ``Settings`` deliberately carries no such field — the env-parity
+    check pins the field set to ``.env.example``); when present, the merge
+    is attempted here instead of being deferred to the executor.
+    """
+    if not _workflow_produced_changes(conn, workflow_id):
+        return "done", None
+    branch = contracts.integration_branch(workflow_id)
+    base = _wf_base_ref(conn, workflow_id)
+    worktree = str(getattr(settings, "landing_worktree", "") or "")
+    if worktree:
+        try:
+            result = landing.land(worktree, branch, base)
+        except landing.LandingError as exc:
+            return "needs_landing", {"reason": str(exc), "branch": branch,
+                                     "base_ref": base}
+        if result.status == landing.LANDED:
+            return "landed", {"merge_commit": result.merge_commit,
+                              "branch": branch, "base_ref": base}
+        return "needs_landing", {"conflicts": result.conflicts,
+                                 "branch": branch, "base_ref": base,
+                                 "detail": result.detail}
+    return "needs_landing", {
+        "reason": f"work is green but not proven on {base}",
+        "branch": branch, "base_ref": base}
+
+
+def _mark_landed(conn, msg, settings, *, gh_enabled: bool) -> None:
+    """Executor confirmed the merge: complete the landing on the record.
+
+    Only a workflow still waiting on its merge changes state: 'needs_landing'
+    (the completion path's deferral) and the legacy 'done' (a workflow that
+    finished before the landing states existed, or one re-integrated by the
+    operator command) become 'landed', with the pushed sha recorded from the
+    report. Anything else (a stray report for a running workflow) is ignored
+    — the report describes the merge, it does not resurrect a workflow.
+    """
+    wf = repo_workflows.get_workflow(conn, msg.workflow_id)
+    if wf is None or wf["status"] not in ("needs_landing", "done"):
+        return
+    repo_workflows.set_status(conn, msg.workflow_id, "landed")
+    repo_events.append_event(
+        conn, "workflow", msg.workflow_id, "info", "landed",
+        {"merge_commit": (msg.detail or "")[:64], "base_ref": msg.base_ref})
+    if gh_enabled:
+        # the issue closes now: the work is on main
+        _project_done(conn, msg.workflow_id, settings)
+        from ..github import projection
+        projection.project_workflow_state(conn, msg.workflow_id,
+                                          _wf_repo(conn, wf), "done")
 
 
 def _cancelled_required_summary(offenders) -> str:
@@ -713,6 +824,12 @@ def _handle_merge_conflict(conn, msg, settings, *, gh_enabled: bool) -> None:
     gate-checked task work.
     """
     wf = repo_workflows.get_workflow(conn, msg.workflow_id)
+    if wf is not None and wf["status"] == "done":
+        # a workflow whose merge conflicted cannot claim unqualified
+        # success: its work is stranded on the integration ref. 'needs_landing'
+        # is the first-class state for exactly that — the conflicting paths
+        # are recorded with the event below and the branch is intact.
+        repo_workflows.set_status(conn, msg.workflow_id, "needs_landing")
     files = _conflict_files(msg.detail)
     file_list = ", ".join(f"`{f}`" for f in files) if files else "(see merge output)"
     policy = getattr(settings, "merge_conflict_policy", "question")

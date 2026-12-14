@@ -181,6 +181,188 @@ def build_dispatch_brief(conn, claimed, settings) -> dict:
     return brief
 
 
+# ------------------------------------------------------------------- landing
+# A workflow flagged 'needs_landing' is gate-green work stranded on the
+# integration ref: the merge into the base branch conflicted, or the git-less
+# planner could not prove it. Legacy behaviour left an operator to raise a
+# bespoke resolution workflow by hand. The dispatch pass closes that gap:
+# every needs_landing workflow immediately yields a landing follow-up task —
+# merge the integration ref, resolve the recorded conflicts, commit — whose
+# writable scope is exactly the recorded conflicting paths plus the
+# workflow's declared deliverable files
+# (:func:`clams.planner.deliverable_scope.landing_scope`), and whose
+# verification is the same machine check the manual path uses: the
+# integration ref is an ancestor of HEAD and no conflict marker survives.
+
+#: Marker stamped on the follow-up brief: identifies the task as the
+#: workflow's landing follow-up, so the pass never mints a second one and the
+#: follow-up's own declared deliverables stay out of the workflow's
+#: deliverable set.
+LANDING_FOLLOWUP_KIND = "landing_followup"
+
+
+def _brief_of_task_row(row: Any) -> dict:
+    try:
+        brief = json.loads(row["brief_json"] or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return brief if isinstance(brief, dict) else {}
+
+
+def _landing_conflicting_paths(conn, workflow_id: str) -> list[str]:
+    """The conflicting paths recorded with the workflow's landing events.
+
+    Two writers use this vocabulary: the completion path persists the
+    ``needs_landing`` transition with ``{"conflicts": [...]}`` (the aborted
+    merge's unmerged index), and the merge-conflict handler records
+    ``{"conflicted": [...]}`` on the failed-merge event. Newest record
+    first; the first non-empty list wins. An empty result means the workflow
+    is needs_landing without a recorded conflict (the git-less planner's
+    deferral) — the follow-up is then scoped to the deliverable files only.
+    """
+    for e in conn.execute(
+            "SELECT data FROM events WHERE scope='workflow' AND ref=? "
+            "AND data IS NOT NULL ORDER BY event_id DESC", (workflow_id,)):
+        try:
+            d = json.loads(e["data"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        paths = d.get("conflicts") or d.get("conflicted")
+        if paths:
+            return [str(p) for p in paths if str(p).strip()]
+    return []
+
+
+def workflow_deliverable_files(conn, workflow_id: str) -> list[str]:
+    """The deliverable files the workflow's own tasks declared (#435): each
+    brief's ``deliverables`` plus its required ``test_file``, de-duplicated
+    in task order. The landing follow-up's own brief is skipped — its scope
+    is derived from this set, never added to it."""
+    out: list[str] = []
+    for t in repo_tasks.list_tasks(conn, workflow_id):
+        brief = _brief_of_task_row(t)
+        if not brief or brief.get("task_kind") == LANDING_FOLLOWUP_KIND:
+            continue
+        for d in deliverable_scope.required_deliverables(brief):
+            if d not in out:
+                out.append(d)
+    return out
+
+
+def _landing_base_ref(conn, workflow_id: str) -> str:
+    """The workflow's base branch: the first task brief that names one, else
+    'main' — the same rule the completion path's integrate request uses."""
+    for t in repo_tasks.list_tasks(conn, workflow_id):
+        base = _brief_of_task_row(t).get("base_ref")
+        if base:
+            return str(base)
+    return "main"
+
+
+def _landing_repo(conn, wf) -> str:
+    p = conn.execute("SELECT repo FROM projects WHERE project_id=?",
+                     (wf["project_id"],)).fetchone()
+    return p["repo"] if p else ""
+
+
+def landing_followup_plan(conn, workflow_id: str) -> Optional[dict]:
+    """The follow-up plan a needs_landing workflow yields, or ``None``.
+
+    ``None`` unless the workflow is flagged ``needs_landing`` — green work
+    not proven on the base branch. The plan is a single landing task whose
+    objective names the recorded conflicting paths and whose writable globs
+    (and declared ``deliverables``, so the writable-glob gate validates it
+    like any other task) are exactly those paths plus the workflow's
+    deliverable files — nothing broader. The plan carries the workflow's
+    distinguishing status payload
+    (:func:`clams.contracts.workflow_status_payload`) under ``landing``.
+    """
+    wf = repo_workflows.get_workflow(conn, workflow_id)
+    if wf is None or wf["status"] != contracts.WORKFLOW_NEEDS_LANDING:
+        return None
+    conflicts = _landing_conflicting_paths(conn, workflow_id)
+    deliverables = workflow_deliverable_files(conn, workflow_id)
+    scope = deliverable_scope.landing_scope(conflicts, deliverables)
+    base_ref = _landing_base_ref(conn, workflow_id)
+    branch = contracts.integration_branch(workflow_id)
+    files_text = (", ".join(f"`{p}`" for p in conflicts)
+                  or "(no conflicting paths were recorded — run the merge "
+                     "and resolve whatever conflicts)")
+    objective = (
+        f"The finished workflow {workflow_id} is green but not landed on "
+        f"`{base_ref}`: its work sits on the integration ref `{branch}` and "
+        f"the merge did not complete.\n\n"
+        f"Conflicting files: {files_text}\n\n"
+        f"In this worktree run `git merge --no-edit {branch}` — the ref "
+        f"exists in the shared clone. Resolve every conflict preserving "
+        f"BOTH sides' intent: the base branch moved and this workflow's "
+        f"gate-passed work must survive; read the conflicted hunks instead "
+        f"of picking a side blindly. After resolving, `git add` the files "
+        f"and `git commit --no-edit` to conclude the merge. Do not push, do "
+        f"not rebase, do not squash.")
+    acceptance = (
+        f"HEAD has `{branch}` as an ancestor, no conflict markers remain "
+        f"anywhere in the tree, and the worktree is clean.")
+    brief = {
+        "objective": objective,
+        "acceptance": acceptance,
+        "repo": _landing_repo(conn, wf),
+        "base_ref": base_ref,
+        # an empty scope (no conflicts recorded, no deliverables declared)
+        # falls back to the broad merge scope the manual path uses: a brief
+        # with no writable glob cannot ship at all
+        "writable": list(scope) or ["**"],
+        "forbidden": [".env", "**/*.db"],
+        "run": [
+            f"git merge-base --is-ancestor {branch} HEAD",
+            "! grep -rIl '^<<<<<<< ' . --exclude-dir=.git",
+        ],
+        "deliverables": list(scope),
+        "task_kind": LANDING_FOLLOWUP_KIND,
+    }
+    entry = {
+        "title": f"Land workflow {workflow_id} on {base_ref}",
+        "objective": objective,
+        "acceptance": acceptance,
+        "depends_on": [],
+        "brief": brief,
+    }
+    return {
+        "tasks": [entry],
+        "landing": contracts.workflow_status_payload(
+            contracts.WORKFLOW_NEEDS_LANDING,
+            {"conflicts": conflicts, "base_ref": base_ref}),
+        "source_workflow": workflow_id,
+        "repo": brief["repo"],
+        "base_ref": base_ref,
+    }
+
+
+def ensure_landing_followup(conn, workflow_id: str) -> Optional[str]:
+    """Create the workflow's landing follow-up task, once. Returns the new
+    task id, or ``None`` when the workflow is not needs_landing or already
+    has its follow-up (open or finished — a second one would re-merge work
+    the first already carried)."""
+    tasks = repo_tasks.list_tasks(conn, workflow_id)
+    for t in tasks:
+        if _brief_of_task_row(t).get("task_kind") == LANDING_FOLLOWUP_KIND:
+            return None
+    plan = landing_followup_plan(conn, workflow_id)
+    if plan is None:
+        return None
+    entry = plan["tasks"][0]
+    seq = max((t["sequence_index"] for t in tasks), default=0) + 1
+    task_id = repo_tasks.create_task(
+        conn, workflow_id, seq, entry["title"], entry["objective"],
+        entry["acceptance"], entry["brief"], depends_on=[], max_attempts=3)
+    repo_events.append_event(conn, "workflow", workflow_id, "info",
+                             f"landing follow-up task {task_id} created",
+                             plan["landing"])
+    return task_id
+
+
 def _close_duplicate_before_dispatch(conn, task_id: str, reason: str,
                                      note: str) -> None:
     """Close a pre-dispatch duplicate through the legal terminal transition.
@@ -199,6 +381,13 @@ def _close_duplicate_before_dispatch(conn, task_id: str, reason: str,
 def dispatch_ready(conn, bus, settings) -> list[str]:
     """pending->ready (deps) then ready->dispatched + outbox publish."""
     with immediate(conn):
+        # A needs_landing workflow is actionable on its own, without an
+        # operator raising a bespoke resolution workflow by hand: before any
+        # promotion, give every workflow stranded in 'needs_landing' its
+        # landing follow-up task, so it rides this same dispatch pass.
+        for nl in repo_workflows.list_by_status(
+                conn, contracts.WORKFLOW_NEEDS_LANDING):
+            ensure_landing_followup(conn, nl["workflow_id"])
         promoted = repo_tasks.promote_ready(conn)
         for tid in promoted:
             repo_events.append_event(conn, "task", tid, "info", "ready")
