@@ -137,6 +137,17 @@ def build_dispatch_brief(conn, claimed, settings) -> dict:
                                          workspace=brief.get("workspace"))
         if block:
             brief["learnings_block"] = block
+    # prompt-text tasks: a task whose writable scope reaches the composed
+    # prompt text (src/clams/prompts.py) hardens a paragraph that already
+    # exists there. Ship the current excerpt of that paragraph plus a
+    # replace-in-place instruction so the executor edits the existing text
+    # instead of appending parallel prose (clams.planner.prompt_excerpt).
+    # A task that does not touch the file ships nothing: brief unchanged.
+    if not brief.get("prompt_excerpt"):
+        from .prompt_excerpt import prompt_excerpt_block
+        block = prompt_excerpt_block(conn, brief)
+        if block:
+            brief["prompt_excerpt"] = block
     # retry work reuse: tell attempt N>1 exactly why attempt N-1 failed the
     # gate, as the capsule's titled *Previous failure* section rather than the
     # bare prior_failure blob, so the agent orients on a heading it recognises
