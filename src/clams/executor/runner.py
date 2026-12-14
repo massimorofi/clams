@@ -610,8 +610,14 @@ class ExecutorRunner:
 
     def _pre_dispatch_detection(self, msg: contracts.TaskDispatch,
                                 brief: contracts.Brief,
-                                worktree: Any) -> Optional[dict[str, Any]]:
+                                worktree: Any,
+                                base_ref: str) -> Optional[dict[str, Any]]:
         """Consult the pre-dispatch already-done detector for a first attempt.
+
+        ``base_ref`` is the same base the gate will record under (``gate_base``
+        in :meth:`run_task`): the reuse-cache key is computed from the base
+        ref, so the detector and the gate must derive it from one value for
+        pre-dispatch and gate evidence to be shared (#527).
 
         Returns the verdict dict when the work is already true of the current
         HEAD (gate commands already pass on the tree the attempt would start
@@ -621,7 +627,7 @@ class ExecutorRunner:
         """
         try:
             detection = detect_already_done(
-                worktree, brief.model_dump(), brief.base_ref,
+                worktree, brief.model_dump(), base_ref,
                 cache=self.evidence_cache,
                 request_id=f"{msg.task_id}:{msg.attempt}")
         except Exception:  # noqa: BLE001 - a failed check is not-done
@@ -702,8 +708,17 @@ class ExecutorRunner:
             # dispatching an attempt at all — no session, no gate re-run.
             # A not-done verdict (or a detector error) falls straight through:
             # dispatch proceeds exactly as before.
+            # #527: the reuse-cache key is computed from the base ref, so the
+            # pre-dispatch detector must consult the cache with the SAME base
+            # the gate records under — one shared key derivation, one shared
+            # evidence. gate_base only reads values already resolved above,
+            # so it is computed here and reused by the gate below.
+            gate_base = brief.base_ref
+            if seed_sha and not checkpoint_before and base == brief.base_ref:
+                gate_base = seed_sha
             if msg.attempt == 1:
-                detection = self._pre_dispatch_detection(msg, brief, worktree)
+                detection = self._pre_dispatch_detection(
+                    msg, brief, worktree, gate_base)
                 if detection is not None:
                     evidence = auto_complete_evidence(detection)
                     log.info("task %s: %s", msg.task_id, evidence["reason"])
@@ -842,10 +857,9 @@ class ExecutorRunner:
             # workflow base ref) the commit gate's baseline is that same seed
             # HEAD: the base ref name can resolve to a clone-local ref that
             # lags the branch tip, and measuring from it would charge the task
-            # with upstream commits and files it never touched.
-            gate_base = brief.base_ref
-            if seed_sha and not checkpoint_before and base == brief.base_ref:
-                gate_base = seed_sha
+            # with upstream commits and files it never touched. (gate_base was
+            # computed before the pre-dispatch check so the detector and the
+            # gate share one reuse-cache key derivation — #527.)
             evidence = gate_with_reuse(
                 gate, worktree, brief.model_dump(), gate_base,
                 self.evidence_cache,
@@ -855,7 +869,13 @@ class ExecutorRunner:
                 # evidence belongs to a request, not just to a tree: two tasks
                 # can stand on the same HEAD with the same diff, and one's pass
                 # is not the other's proof
-                request_id=f"{msg.task_id}:{msg.attempt}")
+                request_id=f"{msg.task_id}:{msg.attempt}",
+                # #503: on a retry the branch was seeded from the prior
+                # attempt's head — when this attempt changes nothing, the
+                # gate re-verifies the required commands against that head
+                # and accepts the already-committed fix instead of forcing
+                # a new commit.
+                prior_attempt_head=(seed_sha if msg.attempt > 1 else None))
             # the gate's command output is transcript too; spilled output
             # counts at its full size (output_chars), not the bounded excerpt
             self.transcript.add(session_ref,

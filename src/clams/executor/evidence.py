@@ -69,6 +69,7 @@ from ..taxonomy import (  # noqa: F401
     classify_harness_kill, is_environment_failure)
 from ..taxonomy import MISSING_TOOL_RE as _MISSING_TOOL_RE
 from ..gate_env_setup import frontend_gate_commands
+from ..gate_retry import retry_reverify_decision
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
 from .provision import preflight_toolchains
 from .scope import check_scope
@@ -202,6 +203,11 @@ CRITERION_EXPECTED: dict[str, str] = {
     "scope": ("changed files stay inside the writable globs and outside "
               "forbidden paths"),
     "clean_tree": "git status --porcelain is empty (everything committed)",
+    "retry_reverify": ("on a retry whose branch head equals the prior "
+                       "attempt's head, the required commands re-run against "
+                       "the current branch state and all pass; the "
+                       "already-committed fix is then accepted with no new "
+                       "commit (#503)"),
     "untracked_or_ignored": ("every file the executor touched is tracked and "
                              "visible to git (untracked/ignored changes are "
                              "invisible to the committed diff)"),
@@ -414,7 +420,8 @@ class EvidenceGate:
     def run(self, worktree: Path, brief: dict[str, Any],
             base_ref: str, scope_base: Optional[str] = None,
             checkpoint_sha: Optional[str] = None,
-            decision_event: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+            decision_event: Optional[dict[str, Any]] = None,
+            prior_attempt_head: Optional[str] = None) -> dict[str, Any]:
         """`checkpoint_sha` anchors "did this task do any work" (>=1 commit).
 
         The baseline used to be `base_ref` — the workflow's starting commit — so
@@ -437,6 +444,13 @@ class EvidenceGate:
         only when the caller supplies the decision event that records *why* no
         change was needed — an empty diff with no decision behind it stays a fail,
         so a session that silently did nothing cannot pass the gate.
+
+        `prior_attempt_head`: the branch head the previous attempt left behind,
+        supplied by the runner on a retry (attempt N is seeded from attempt
+        N-1's branch). When the branch head is unchanged from it and every
+        required command passes against the current tree, the commits mandate
+        is satisfied by the already-committed fix instead of forcing a new
+        commit (#503, :func:`clams.gate_retry.retry_reverify_decision`).
         """
         baseline = checkpoint_sha or base_ref
         scope_base = scope_base or baseline
@@ -620,7 +634,27 @@ class EvidenceGate:
                 entry["decision"] = str(
                     (decision_event or {}).get("detail", ""))[:300]
             elif not ok:
-                entry["detail"] = "no commit on branch"
+                # #503 retry re-verify-then-accept: the branch head is
+                # unchanged from the prior attempt's head and the required
+                # commands (just re-run in step 1 against the current tree)
+                # all pass — the fix is already committed, so no *new* commit
+                # is mandated. Any other state keeps the mandate in force.
+                try:
+                    head_now = self.wt.head_commit(worktree)
+                except Exception:  # noqa: BLE001
+                    head_now = ""
+                rv = retry_reverify_decision(
+                    head=head_now, prior_attempt_head=prior_attempt_head,
+                    run_checks=[c for c in checks
+                                if c.get("check") == "run"],
+                    evaluated_commit=head_now)
+                if rv["applies"]:
+                    entry["retry_reverify"] = rv["reason"][:500]
+                    if rv["accepted"]:
+                        entry["ok"] = True
+                        ok = True
+                if not ok:
+                    entry["detail"] = "no commit on branch"
             checks.append(entry)
             passed = passed and entry["ok"]
         except Exception as exc:  # noqa: BLE001

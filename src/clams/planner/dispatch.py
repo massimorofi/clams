@@ -21,7 +21,8 @@ from .. import contracts
 from ..db import (repo_attempts, repo_events, repo_outbox, repo_skills,
                   repo_tasks, repo_workflows)
 from ..db.conn import immediate, utcnow_s
-from . import criteria, dedup, deliverable_scope, premise
+from ..gate_retry import summary_only_retry_reason
+from . import criteria, dedup, deliverable_scope, premise, retry_dedupe
 
 log = logging.getLogger("clams.dispatch")
 
@@ -112,6 +113,19 @@ def inject_workflow_context(conn, brief: dict, claimed, settings) -> dict:
     return brief
 
 
+def _prior_evidence(claimed) -> dict:
+    """The gate evidence recorded on the prior attempt's result ({} when
+    there is none or it is unreadable)."""
+    try:
+        res = json.loads(claimed["result_json"] or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(res, dict):
+        return {}
+    ev = res.get("evidence")
+    return ev if isinstance(ev, dict) else res
+
+
 def build_dispatch_brief(conn, claimed, settings) -> dict:
     """The brief one dispatch carries: stored brief + workflow context."""
     brief = json.loads(claimed["brief_json"])
@@ -151,6 +165,13 @@ def build_dispatch_brief(conn, claimed, settings) -> dict:
         fs = repo_attempts.cumulative_retry_summary(conn, claimed["task_id"])
         if not fs:
             fs = failure_summary(claimed["result_json"], claimed["error_log"])
+        # #499: a summary-only gate failure is not a code failure — the
+        # retry must be told what actually clears it (restate the summary
+        # with structured evidence) instead of re-diagnosing code that
+        # already passed every required command.
+        reason = summary_only_retry_reason(_prior_evidence(claimed))
+        if reason:
+            fs = f"{reason}\n{fs}" if fs else reason
         block = retry_failure_block(capsule, fs)
         if block:
             brief["prior_failure"] = block
@@ -226,6 +247,22 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
                 repo_events.append_event(
                     conn, "task", task_id, "warn",
                     f"subsumed task dropped before dispatch: {dup.reason}")
+            continue
+        # Pre-dispatch retry dedupe (#502): a retry must not reach an
+        # executor while an earlier task for the same GitHub issue is
+        # already live or already delivered — two dispatches for one issue
+        # is exactly the duplicate this gate exists to prevent. Keyed on the
+        # issue number, so reworded objectives cannot slip a duplicate past
+        # the text-comparing dedup gate above.
+        rd = retry_dedupe.check_task(conn, row)
+        if rd.status == retry_dedupe.DROPPED:
+            with immediate(conn):
+                repo_tasks.transition(conn, task_id, "cancelled",
+                                      error_log=rd.reason)
+                repo_events.append_event(
+                    conn, "task", task_id, "warn",
+                    f"duplicate retry for issue #{rd.issue_number} dropped "
+                    f"before dispatch: {rd.reason}")
             continue
         # Pre-dispatch acceptance-criteria gate (#313): a spec must declare
         # its language/stack and concrete required outputs before it may

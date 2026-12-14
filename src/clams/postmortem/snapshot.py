@@ -152,12 +152,23 @@ def _gate_checks_from(result_raw: Any, max_chars: int) -> list[dict]:
     for c in checks:
         if not isinstance(c, dict):
             continue
-        out.append({
+        entry = {
             "check": str(c.get("check") or "")[:60],
             "cmd": _clip(c.get("cmd"), max_chars),
             "detail": _clip(c.get("detail") or c.get("tail"), max_chars),
             "ok": bool(c.get("ok")),
-        })
+        }
+        if not entry["ok"]:
+            # #524: the complete gate failure output is the evidence a
+            # post-mortem analyst reads — a field-budget cut landing
+            # mid-sentence destroys the verdict. The failing check's full
+            # output is stored verbatim under ``failure_output``; the
+            # snapshot's row/record budgets still bound the snapshot as a
+            # whole (whole records are dropped and marked, never sentences
+            # cut in half).
+            entry["failure_output"] = str(
+                c.get("output_tail") or c.get("detail") or c.get("tail") or "")
+        out.append(entry)
         if len(out) >= MAX_CHECKS_PER_TASK:
             break
     return out

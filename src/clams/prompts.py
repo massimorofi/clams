@@ -106,7 +106,13 @@ For each task:
   or a pytest that reads the file and fails when the text is missing. A
   `grep` scoped to the exact file (never the tree) is accepted as a content
   or file-existence check, but keep the pattern specific enough that the
-  check fails when the deliverable is missing.
+  check fails when the deliverable is missing. When the text is prompt
+  text, the spec must also pin the expected rendering location: name the
+  prompt and the section the text must render in, and check that it appears
+  at that location — between the surrounding section markers — not merely
+  somewhere in the file. One requirement lives in exactly one place: a task
+  that rewords or moves a paragraph must verify it stayed in its section
+  rather than a parallel copy being appended elsewhere in the prompt.
 - When the goal names a user-facing surface (a page, button, or endpoint),
   make the writable globs cover the source of the artifact that is actually
   served — for a built SPA that is its frontend source directory, not a
