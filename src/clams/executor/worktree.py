@@ -635,8 +635,11 @@ class WorktreeManager:
         if checkpoint_sha and self._is_ancestor_of_head(path, checkpoint_sha):
             baseline = checkpoint_sha
         committed = self.changed_files(path, baseline)
-        # #501 made status_porcelain raw for every consumer; this rule keeps
-        # the #405 exclusion its docstring promises, so filter the dirt here.
+        # #501 made status_porcelain raw for every consumer; the #405
+        # exclusion its docstring promises is applied here instead: this
+        # measurement is a consumer that *asked* to ignore regenerated
+        # bytecode — the dirt the gate's own re-runs write after the agent
+        # committed is not a change at all, in scope or not (#421).
         dirt = porcelain_paths(
             filter_regenerated_dirt(self.status_porcelain(path)))
         return list(dict.fromkeys(committed + dirt))
