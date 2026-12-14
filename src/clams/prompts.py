@@ -44,19 +44,30 @@ class PromptSpec:
 # Built-in defaults
 # --------------------------------------------------------------------------
 
-#: The two requirements every implementation task spec carries: the agent must
-#: commit its work (no uncommitted deliverable changes) and must add and run
-#: tests covering the change. They render inside the executor prompt's
-#: existing spec paragraph — the "Modify only files allowed..." section — so
-#: they sit alongside the premise-validation (#311) and acceptance-criteria-
-#: pinning (#313) hardening of the task spec, not as a separate bolt-on block.
+#: The three requirements every implementation task spec carries: the agent
+#: must commit its work (no uncommitted deliverable changes), must add and run
+#: tests covering the change, and — when the change touches test files — must
+#: confirm before landing (merge) that those files stay runnable and
+#: collectable by the project's test runner: a test module name must be
+#: underscore-separated and importable, and a hyphenated test filename is the
+#: defect that silently breaks pytest collection. They render inside the
+#: executor prompt's existing spec paragraph — the "Modify only files
+#: allowed..." section — so they sit alongside the premise-validation (#311)
+#: and acceptance-criteria-pinning (#313) hardening of the task spec, not as a
+#: separate bolt-on block.
 COMMIT_REQUIREMENT = ("commit your work before finishing — every deliverable "
                       "change must be committed; leave no uncommitted "
                       "deliverable changes in the worktree")
 TEST_REQUIREMENT = ("add tests covering the change and run them before "
                     "finishing")
-TASK_REQUIREMENTS = (f"Two requirements apply to every implementation task: "
-                     f"(1) {COMMIT_REQUIREMENT}; (2) {TEST_REQUIREMENT}.")
+TEST_COLLECTABILITY_REQUIREMENT = (
+    "when your change touches test files, confirm before landing that they "
+    "are runnable and collectable by the project's test runner: test module "
+    "names must be underscore-separated and importable, and hyphenated test "
+    "filenames are the defect that breaks pytest collection")
+TASK_REQUIREMENTS = (f"Three requirements apply to every implementation task: "
+                     f"(1) {COMMIT_REQUIREMENT}; (2) {TEST_REQUIREMENT}; "
+                     f"(3) {TEST_COLLECTABILITY_REQUIREMENT}.")
 
 #: Placement-pinning guidance for composed tasks whose deliverable modifies
 #: prompt/spec text (``src/clams/prompts.py``): the task spec must carry an
