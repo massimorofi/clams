@@ -58,6 +58,21 @@ TEST_REQUIREMENT = ("add tests covering the change and run them before "
 TASK_REQUIREMENTS = (f"Two requirements apply to every implementation task: "
                      f"(1) {COMMIT_REQUIREMENT}; (2) {TEST_REQUIREMENT}.")
 
+#: Placement-pinning guidance for composed tasks whose deliverable modifies
+#: prompt/spec text (``src/clams/prompts.py``): the task spec must carry an
+#: acceptance criterion naming where the new text renders and which existing
+#: line or section it replaces, so prompt edits land in place instead of being
+#: bolted on as a new section. Renders as a bullet inside the planner prompt's
+#: existing "For each task:" spec-writing section (the #311/#313 hardening),
+#: not as a separate trailing section.
+PROMPT_PLACEMENT_GUIDANCE = (
+    "When the deliverable modifies prompt or spec text (for example "
+    "src/clams/prompts.py), the acceptance criterion must name where the "
+    "new text renders and which existing line or section it replaces — "
+    "e.g. replace the 'Commit the intended changes and leave the worktree "
+    "clean' line inside the 'Modify only files allowed…' section in place, "
+    "not as a bolt-on section.")
+
 PLAN_DEFAULT = """You are Clams' planning agent. Turn the goal into the smallest \
 complete, testable plan that can be executed in the repository below.
 
@@ -107,6 +122,7 @@ For each task:
   `grep` scoped to the exact file (never the tree) is accepted as a content
   or file-existence check, but keep the pattern specific enough that the
   check fails when the deliverable is missing.
+- """ + PROMPT_PLACEMENT_GUIDANCE + """
 - When the goal names a user-facing surface (a page, button, or endpoint),
   make the writable globs cover the source of the artifact that is actually
   served — for a built SPA that is its frontend source directory, not a

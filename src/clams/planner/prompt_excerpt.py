@@ -66,11 +66,42 @@ task tasks prompt prompts paragraph paragraphs edit edits editing text section
 """.split())
 
 
+def _words(text: str) -> list[str]:
+    """Content-word sequence of ``text``: lowercase alphanumeric tokens,
+    length >= 4, minus the stop vocabulary, in order."""
+    return [w for w in _WORD_RE.findall((text or "").lower())
+            if len(w) >= 4 and w not in _STOP]
+
+
 def _tokens(text: str) -> set[str]:
     """Content words of ``text``: lowercase alphanumeric tokens, length >= 4,
     minus the stop vocabulary."""
-    return {w for w in _WORD_RE.findall((text or "").lower())
-            if len(w) >= 4 and w not in _STOP}
+    return set(_words(text))
+
+
+def _relevance(task_words: list[str], para_words: list[str]) -> tuple[int, int]:
+    """How strongly a paragraph is the one the task points at, as a comparable
+    pair: (longest run of consecutive content words shared verbatim with the
+    task, total number of shared words).
+
+    The verbatim run dominates: a task quotes the paragraph it hardens
+    ("modify only files allowed by the writable paths"), so the paragraph
+    carrying the longest shared phrase is the target even when a much longer
+    paragraph accumulates more incidental single-word matches — e.g. the
+    planner's "For each task:" section, whose placement guidance names other
+    sections in examples without being about them.
+    """
+    overlap = len(set(task_words) & set(para_words))
+    best_run = 0
+    for i in range(len(task_words)):
+        for j in range(len(para_words)):
+            run = 0
+            while (i + run < len(task_words) and j + run < len(para_words)
+                   and task_words[i + run] == para_words[j + run]):
+                run += 1
+            if run > best_run:
+                best_run = run
+    return best_run, overlap
 
 
 def targets_prompt_text(writable: Iterable[str],
@@ -105,18 +136,20 @@ def _paragraphs(conn) -> list[str]:
 def current_prompt_excerpt(conn, brief: dict[str, Any]) -> str:
     """The current paragraph the task's spec points at.
 
-    Relevance is token overlap between the task's objective+acceptance and
-    each paragraph; the highest-scoring paragraph wins (first in template
-    order on ties). With no overlap at all the executor spec paragraph is
-    returned — the standing target of spec-hardening tasks.
+    Relevance is the shared-word match between the task's objective+acceptance
+    and each paragraph (:func:`_relevance`): the paragraph whose wording the
+    task quotes wins, with total word overlap as the tie-break; the
+    highest-scoring paragraph wins (first in template order on ties). With no
+    overlap at all the executor spec paragraph is returned — the standing
+    target of spec-hardening tasks.
     """
-    task_tokens = _tokens(f"{brief.get('objective', '')} "
-                          f"{brief.get('acceptance', '')}")
+    task_words = _words(f"{brief.get('objective', '')} "
+                        f"{brief.get('acceptance', '')}")
     paragraphs = _paragraphs(conn)
     best: Optional[str] = None
-    best_score = 0
+    best_score: tuple[int, int] = (0, 0)
     for para in paragraphs:
-        score = len(task_tokens & _tokens(para))
+        score = _relevance(task_words, _words(para))
         if score > best_score:
             best, best_score = para, score
     if best is None:
