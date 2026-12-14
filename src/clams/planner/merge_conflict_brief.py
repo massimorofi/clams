@@ -13,7 +13,10 @@ carrying inline copies, so every conflict workflow emits the same rules:
 * the scalar tie-break rule for single-valued fields: for a field that
   holds one value the executor keeps the base branch's value unless the
   workflow explicitly bumped it, and records the reason in the resolution
-  notes whenever it deviates from that rule.
+  notes whenever it deviates from that rule;
+* the structured ``MERGE_RESOLUTION:`` report instruction, so every
+  resolution objective tells the executor to emit the audit line the
+  runner parses back into ``contracts.MergeResolutionReport``.
 
 The brief is built from plain arguments (no DB, no git) so the generated
 text is testable as a returned string. The rule text lives here — the
@@ -75,6 +78,30 @@ MANIFEST_VERIFICATION_ACCEPTANCE = (
     "lockfile check (`npm ci --dry-run` or `npm ls`) exits 0 and the merged "
     "package.json scripts are confirmed runnable.")
 
+#: The structured-report instruction appended to every conflict-resolution
+#: objective. The executor parses this line back into
+#: ``contracts.MergeResolutionReport`` (see clams.executor.runner
+#: .parse_merge_resolution) and records it in the task result's evidence, so
+#: the resolution is auditable without reading the session transcript: which
+#: files actually conflicted, how each was resolved, and what was re-run to
+#: verify after resolving.
+RESOLUTION_REPORT_INSTRUCTIONS = (
+    "When you finish, append exactly one line to your final message "
+    "reporting the resolution as JSON on a single line, in exactly this "
+    "schema:\n"
+    "MERGE_RESOLUTION: {\"conflicted_files\": [\"<path>\", ...], "
+    "\"resolutions\": [{\"file\": \"<path>\", \"approach\": \"<how you "
+    "resolved it>\"}, ...], \"verification_commands\": [\"<command>\", "
+    "...]}\n"
+    "- conflicted_files: every file that ACTUALLY conflicted when you ran "
+    "the merge (the list above is what the failed merge reported — correct "
+    "it if reality differed);\n"
+    "- resolutions: one entry per conflicted file, each naming the file and "
+    "the resolution approach you applied to it (both sides preserved, and "
+    "how);\n"
+    "- verification_commands: the commands you ran AFTER resolving to "
+    "verify the landing (e.g. the landed features' tests), exactly as run.")
+
 
 def manifest_conflict(files: Optional[list[str]]) -> bool:
     """True when any conflicted path is a Node manifest.
@@ -115,6 +142,7 @@ def build_resolution_objective(*, workflow_id: str, base_ref: str,
         "to conclude the merge. Do not push, do not rebase, do not squash.")
     if manifest_conflict(conflicted):
         objective += MANIFEST_VERIFICATION_REQUIREMENT
+    objective += "\n\n" + RESOLUTION_REPORT_INSTRUCTIONS
     return objective
 
 

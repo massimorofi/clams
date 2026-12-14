@@ -928,9 +928,10 @@ def _resolution_plan(conn, workflow_id: str, wf, settings,
         conflicted, detail = _recover_conflict(conn, workflow_id)
     goal = f"Land workflow {workflow_id} on {base_ref} (resolve merge conflicts)"
     # The brief text is owned by the generator module: the "preserving BOTH
-    # sides" guidance and the scalar tie-break rule come from
-    # build_resolution_brief, so production emits exactly the generator's
-    # output — no inline copy of the rule survives here.
+    # sides" guidance, the scalar tie-break rule and the structured
+    # MERGE_RESOLUTION report instruction come from build_resolution_brief,
+    # so production emits exactly the generator's output — no inline copy of
+    # the rule survives here.
     brief = build_resolution_brief(
         workflow_id=workflow_id, repo=repo, base_ref=base_ref,
         integration_ref=integ, conflicted=conflicted, detail=detail)

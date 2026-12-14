@@ -309,6 +309,29 @@ def generated_postmortem(conn: Any, workflow_id: str) -> str:
         return ""
 
 
+def conflict_resolution_feedback(conn: Any, workflow_id: str) -> str:
+    """The workflow's conflict-resolution evidence for the feedback slot.
+
+    A merge-landing workflow collects no feedback of its own; what it does
+    record is how the conflicted merge was resolved — the task evidence
+    under ``evidence.merge_resolution`` (what conflicted, how each file was
+    resolved, which verification commands were re-run). Rendered here it
+    replaces the bare ``(no feedback available)`` placeholder for these
+    workflows. Best-effort like every other input here: a workflow without
+    that evidence — or a collector that raises — yields ``''`` and the
+    existing fallback rendering stays untouched.
+    """
+    try:
+        from .postmortem import (collect_merge_resolutions,
+                                 render_conflict_resolution)
+        return _coerce_text(render_conflict_resolution(
+            collect_merge_resolutions(conn, workflow_id)))
+    except Exception as exc:
+        log.warning("conflict-resolution feedback failed for %s: %s",
+                    workflow_id, exc)
+        return ""
+
+
 # ------------------------------------------------- transcript fallback evidence
 #: The sections of the fallback evidence bundle (see
 #: :func:`build_transcript_evidence`), used only when both the postmortem and
@@ -741,6 +764,14 @@ def analyze_workflow(conn: Any, workflow_id: str, settings: Any, *,
         postmortem = postmortem_text
     feedback = (gather_feedback(conn, workflow_id) if feedback_text is None
                 else feedback_text)
+    if feedback_text is None and not (feedback or "").strip():
+        # A merge-landing workflow has no collected feedback; its recorded
+        # conflict-resolution evidence replaces the bare placeholder. A
+        # workflow without that evidence keeps the existing
+        # '(no feedback available)' fallback. Explicit feedback_text
+        # always wins; only the gather path falls back (same rule as the
+        # generated postmortem above).
+        feedback = conflict_resolution_feedback(conn, workflow_id)
 
     # Fallback: with no postmortem AND no feedback the analyst would see the
     # goal text alone, so ground it in the workflow's own transcript data.
