@@ -84,6 +84,31 @@ def required_deliverables(brief: dict[str, Any]) -> list[str]:
     return out
 
 
+def landing_scope(conflicting_paths: Any, deliverable_files: Any) -> list[str]:
+    """The writable globs for a landing follow-up task: exactly the recorded
+    conflicting paths plus the workflow's declared deliverable files, in
+    that order, de-duplicated.
+
+    A workflow flagged ``needs_landing`` is green work stranded on the
+    integration ref; its follow-up (:func:`clams.planner.dispatch
+    .landing_followup_plan`) must be able to touch every file the merge
+    conflicted on and every file the workflow declared as its deliverable —
+    and nothing else. That is the same narrow-scope rule :func:`check_brief`
+    enforces for ordinary tasks, applied to the merge side: the result
+    doubles as the follow-up brief's ``deliverables`` list, so the
+    writable-glob gate validates the follow-up with the same matcher it
+    applies to every other task. An empty result means nothing was recorded
+    on either side; the caller then falls back to a broad scope rather than
+    shipping a brief with no writable glob at all.
+    """
+    out: list[str] = []
+    for raw in [*(conflicting_paths or []), *(deliverable_files or [])]:
+        p = _clean_path(raw)
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
 def check_brief(brief: dict[str, Any]) -> DeliverableScopeVerdict:
     """Check that ``brief``'s writable globs cover every required deliverable.
 

@@ -132,7 +132,10 @@ For each task:
 - Include at least one `writable` glob covering the files the task is
   expected to change and commit. Use `forbidden: []` when there are no
   explicit exclusions. Keep writable scope narrow; do not grant broad access
-  merely to make verification easier.
+  merely to make verification easier. A workflow flagged `needs_landing`
+  already yields its landing follow-up automatically, scoped to exactly the
+  recorded conflicting paths plus the workflow's declared deliverable files
+  — so do not plan a separate merge-resolution task for such a workflow.
 - Keep generated files that are part of the deliverable inside the declared
   scope. Do not require transient test output to remain in the worktree.
 
