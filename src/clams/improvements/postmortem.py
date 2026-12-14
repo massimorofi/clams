@@ -9,6 +9,15 @@ text to the analyst prompt (:mod:`clams.improvements.analyzer`), so a
 completed workflow with reportable data never shows the
 ``(no postmortem available)`` placeholder.
 
+A merge-landing workflow adds a fourth input: its conflict-resolution task
+records ``evidence.merge_resolution`` (what conflicted, how each file was
+resolved, which verification commands were re-run — see
+``clams.executor.runner.parse_merge_resolution``). When that evidence exists
+it renders as a ``### Conflict resolution`` section in place of the bare
+``### Files touched`` list, and the analyzer's feedback slot carries it
+instead of the bare ``(no feedback available)`` placeholder. Workflows
+without conflict evidence keep the existing fallback rendering untouched.
+
 Read-only and stdlib-only, like the repo layer below it: nothing here writes
 a domain table, and every collector degrades to an empty result on missing
 or malformed evidence. :func:`generate_postmortem` returns ``''`` when the
@@ -23,7 +32,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any
+from typing import Any, Optional
 
 from ..db import repo_attempts, repo_tasks
 
@@ -49,6 +58,12 @@ MAX_ERROR_CHARS = 300
 #: collapsing the tail into a "+k more" note (the list is bounded, the counts
 #: are not).
 MAX_PATTERN_CLASSES = 12
+#: Conflict-resolution bounds: a merge-landing workflow carries one
+#: resolution task, but the bounds keep a retried history or a hand-built
+#: record bounded like every other section.
+MAX_MERGE_RESOLUTIONS = 12
+MAX_VERIFICATION_COMMANDS = 20
+MAX_APPROACH_CHARS = 300
 
 
 # ------------------------------------------------------------------ collectors
@@ -247,6 +262,77 @@ def _paths_from(raw: Any) -> list[str]:
     return out
 
 
+def _merge_resolution_from(raw: Any) -> Optional[dict[str, Any]]:
+    """The ``evidence.merge_resolution`` report inside one stored result JSON.
+
+    Accepts the raw TEXT or an already-decoded mapping; anything absent,
+    malformed or empty reads as ``None``. The shape mirrors
+    ``contracts.MergeResolutionReport`` (conflicted files, per-file
+    resolutions, verification commands) but is validated leniently here: a
+    partial record still renders what it has instead of vanishing.
+    """
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    else:
+        data = raw
+    if not isinstance(data, dict):
+        return None
+    evidence = data.get("evidence")
+    if not isinstance(evidence, dict):
+        return None
+    report = evidence.get("merge_resolution")
+    if not isinstance(report, dict):
+        return None
+    conflicted = [str(p).strip() for p in (report.get("conflicted_files") or [])
+                  if str(p or "").strip()]
+    resolutions: list[dict[str, str]] = []
+    for entry in (report.get("resolutions") or []):
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("file") or "").strip()
+        approach = " ".join(str(entry.get("approach") or "").split())
+        if path or approach:
+            resolutions.append({"file": path, "approach": approach})
+    commands = [str(c).strip()
+                for c in (report.get("verification_commands") or [])
+                if str(c or "").strip()]
+    if not (conflicted or resolutions or commands):
+        return None
+    return {"conflicted_files": conflicted,
+            "resolutions": resolutions,
+            "verification_commands": commands}
+
+
+def collect_merge_resolutions(conn: Any, workflow_id: str) -> list[dict[str, Any]]:
+    """Conflict-resolution records reported by the workflow's tasks.
+
+    Only a merge-landing conflict-resolution task records
+    ``evidence.merge_resolution`` (the executor parses the agent's
+    ``MERGE_RESOLUTION:`` line — see clams.executor.runner
+    .parse_merge_resolution), so this is empty for every ordinary workflow.
+    One record per task that has one, in plan order: the task's final
+    ``result_json`` wins; when it carries no report, the newest attempt that
+    does is used, so a retried resolution task keeps its audit trail.
+    """
+    out: list[dict[str, Any]] = []
+    for row in _tasks(conn, workflow_id):
+        tid = str(_field(row, "task_id", ""))
+        report = _merge_resolution_from(_field(row, "result_json"))
+        if report is None:
+            for attempt in reversed(_attempts(conn, tid)):
+                report = _merge_resolution_from(_field(attempt, "result_json"))
+                if report is not None:
+                    break
+        if report is not None:
+            out.append({"task_id": tid, **report})
+    return out
+
+
 # -------------------------------------------------------------------- rendering
 def _clip(text: Any, limit: int) -> str:
     """Whitespace-collapsed, bounded free text for one rendered line."""
@@ -254,13 +340,55 @@ def _clip(text: Any, limit: int) -> str:
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
+def render_conflict_resolution(merge_resolutions: list[dict]) -> str:
+    """The ``### Conflict resolution`` section ('' when there is nothing to say).
+
+    For a merge-landing workflow this replaces the bare 'Files touched' list
+    and the '(no feedback available)' placeholder with what the resolution
+    task actually recorded: which files conflicted, how each was resolved,
+    and which verification commands were run after resolving.
+    """
+    if not merge_resolutions:
+        return ""
+    lines = ["### Conflict resolution"]
+    for rec in merge_resolutions[:MAX_MERGE_RESOLUTIONS]:
+        conflicted = [str(p) for p in rec.get("conflicted_files") or []]
+        line = f"- {rec.get('task_id', '')}: merge landed"
+        if conflicted:
+            shown = conflicted[:MAX_FILES]
+            line += (f" after resolving {len(conflicted)} conflicted file(s): "
+                     + ", ".join(shown))
+            if len(conflicted) > MAX_FILES:
+                line += f", +{len(conflicted) - MAX_FILES} more"
+        lines.append(line)
+        for res in rec.get("resolutions") or []:
+            lines.append(f"  - {res.get('file', '')}: "
+                         f"{_clip(res.get('approach', ''), MAX_APPROACH_CHARS)}")
+        commands = [str(c) for c in rec.get("verification_commands") or []]
+        if commands:
+            shown = commands[:MAX_VERIFICATION_COMMANDS]
+            text = "; ".join(shown)
+            if len(commands) > MAX_VERIFICATION_COMMANDS:
+                text += f" (+{len(commands) - MAX_VERIFICATION_COMMANDS} more)"
+            lines.append(f"  - verification commands run after resolving: {text}")
+    if len(merge_resolutions) > MAX_MERGE_RESOLUTIONS:
+        lines.append(f"- showing {MAX_MERGE_RESOLUTIONS} of "
+                     f"{len(merge_resolutions)} resolution(s)")
+    return "\n".join(lines)
+
+
 def render_postmortem(outcomes: list[dict[str, str]],
                       failures: list[dict[str, str]],
-                      files: list[str]) -> str:
+                      files: list[str],
+                      merge_resolutions: Optional[list[dict]] = None) -> str:
     """Render the collected evidence into the postmortem section.
 
     Empty sections are omitted; a workflow with nothing reportable renders
-    to ``''`` (the caller keeps its placeholder fallback).
+    to ``''`` (the caller keeps its placeholder fallback). When the workflow
+    carries conflict-resolution evidence it renders as the
+    ``### Conflict resolution`` section in place of the bare
+    ``### Files touched`` list; without it the files-touched fallback is
+    rendered exactly as before.
     """
     sections: list[str] = []
     if outcomes:
@@ -299,7 +427,10 @@ def render_postmortem(outcomes: list[dict[str, str]],
                 line += f": {error}"
             lines.append(line)
         sections.append("\n".join(lines))
-    if files:
+    conflict = render_conflict_resolution(merge_resolutions or [])
+    if conflict:
+        sections.append(conflict)
+    elif files:
         lines = ["### Files touched"]
         lines.extend(f"- {path}" for path in files[:MAX_FILES])
         sections.append("\n".join(lines))
@@ -309,10 +440,12 @@ def render_postmortem(outcomes: list[dict[str, str]],
 def generate_postmortem(conn: Any, workflow_id: str) -> str:
     """The postmortem section for one workflow ('' when nothing is reportable).
 
-    Collects the per-task outcomes, the failures encountered and the files
-    touched, then renders them. Read-only end to end.
+    Collects the per-task outcomes, the failures encountered, the files
+    touched and any conflict-resolution evidence, then renders them.
+    Read-only end to end.
     """
     outcomes = collect_task_outcomes(conn, workflow_id)
     failures = collect_failures(conn, workflow_id)
     files = collect_changed_files(conn, workflow_id)
-    return render_postmortem(outcomes, failures, files)
+    merge_resolutions = collect_merge_resolutions(conn, workflow_id)
+    return render_postmortem(outcomes, failures, files, merge_resolutions)
