@@ -44,7 +44,12 @@ QUEUED = {"pending", "ready", "dispatched"}
 TRANSITIONS: dict[str, set[str]] = {
     "pending": {"ready", "blocked", "cancelled"},
     "ready": {"dispatched", "blocked", "cancelled"},
-    "dispatched": {"running", "ready", "failed", "blocked", "cancelled"},
+    # `success` from `dispatched`: the pre-dispatch already-done gate (#332/#431)
+    # completes attempt 1 without an executor session, and on_result already
+    # accepts dispatched rows — without this edge that auto-complete event is an
+    # IllegalTransition, wedging the task and poisoning the events PEL (#635).
+    "dispatched": {"running", "ready", "failed", "blocked", "cancelled",
+                   "success"},
     "running": {"success", "ready", "failed", "waiting_input", "blocked",
                 "cancelled"},
     "waiting_input": {"ready", "blocked", "cancelled"},
