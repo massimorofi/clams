@@ -14,7 +14,13 @@ Three sources, in order of cost:
      already exists for this exact request (same evaluated commit, same
      gate-input fingerprint via :func:`clams.executor.reuse.request_key`),
      the detector reports already-done from the cache with **zero gate
-     commands executed**. No duplicate gate run is issued.
+     commands executed**. No duplicate gate run is issued. Symmetrically,
+     when step 2 runs the brief's gate commands fresh and they all pass,
+     that PASS verdict is written back into the same cache under the same
+     request key (via :meth:`clams.executor.reuse.EvidenceReuseCache.record`
+     — the identical key/serialization the gate path uses), so a following
+     :func:`clams.executor.reuse.gate_with_reuse` for the same inputs is
+     served from the cache instead of re-paying the gate.
   2. **Gate commands against current HEAD (#332)** — the brief's ``run:``
      commands are executed in the worktree as it stands; all exiting 0 means
      the verification the task would have produced is already true.
@@ -27,10 +33,12 @@ Three sources, in order of cost:
      is declared and every declared group is satisfied.
 
 Fail-closed throughout: an unreadable HEAD, an empty ``run:`` list, or a
-group that cannot be evaluated yields not-done, never a free pass. The
-detector never *records* into the reuse cache — it only reads it: a cached
-full-gate verdict covers scope/commits/clean-tree checks the detector does
-not run, so detector results must not masquerade as gate evidence.
+group that cannot be evaluated yields not-done, never a free pass. Only a
+fresh all-passing gate run is written back — a not-done verdict never
+enters the cache (``record`` refuses non-passing evidence in any case).
+The write-back entry is flagged ``pre_dispatch``: it attests to the brief's
+run commands on the evaluated commit — what the detector actually observed —
+not to the full gate's scope/commit/clean-tree checks.
 """
 from __future__ import annotations
 
@@ -38,7 +46,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .evidence import EvidenceGate
+from .evidence import OUTCOME_PASSED, EvidenceGate
 from .reuse import EvidenceReuseCache, request_key
 from .worktree import WorktreeManager
 
@@ -77,9 +85,9 @@ def auto_complete_evidence(detection: dict[str, Any]) -> dict[str, Any]:
 
     Carries the gate and deliverable blocks the detector observed (the proof
     the work was already true of the evaluated commit) plus the identifying
-    reason string. The detector never records into the reuse cache, and this
-    evidence is not gate evidence either — it is the pre-dispatch verdict,
-    flagged as such.
+    reason string. This is the pre-dispatch verdict, flagged as such; a fresh
+    all-passing gate run is additionally written back into the reuse cache
+    (see the module docstring), which this evidence is not.
     """
     return {
         "passed": True,
@@ -138,6 +146,30 @@ def _group(declared: list[str], present: list[str]) -> dict[str, Any]:
             "satisfied": bool(declared) and not missing}
 
 
+def _pass_evidence(gate: EvidenceGate, worktree: Path, head: str,
+                   base_ref: str, run_commands: list[str]) -> dict[str, Any]:
+    """Shape a fresh all-passing gate run into the PASS verdict the reuse
+    cache stores — the same serialization :func:`gate_with_reuse` records,
+    so the gate path's lookup serves it verbatim. Flagged ``pre_dispatch``:
+    it attests to the brief's run commands on ``head``, not to the full
+    gate's scope/commit/clean-tree checks."""
+    try:
+        changed = gate.wt.changed_files(worktree, base_ref)
+    except Exception:  # noqa: BLE001
+        changed = []
+    return {
+        "passed": True,
+        "outcome": OUTCOME_PASSED,
+        "reason": "",
+        "evaluated_commit": head,
+        "base_ref": base_ref,
+        "changed_files_vs_base": changed,
+        "checks": [{"check": "run", "cmd": cmd, "ok": True, "exit": 0}
+                   for cmd in run_commands],
+        "pre_dispatch": True,
+    }
+
+
 def detect_already_done(
         worktree: Path | str, brief: dict[str, Any],
         base_ref: str = "HEAD", *,
@@ -175,6 +207,8 @@ def detect_already_done(
 
     # 1. reuse cache (c71e8cb): a fresh PASS verdict for this exact request
     #    already exists — report done without issuing any gate command.
+    #    The same request key is reused below to write back a fresh PASS.
+    key = ""
     if cache is not None:
         gate = gate or EvidenceGate(WorktreeManager(str(worktree)))
         key = request_key(gate, worktree, brief, base_ref,
@@ -202,6 +236,14 @@ def detect_already_done(
         result["gate"] = {"source": GATE_SOURCE_FRESH, "passed": gate_ok,
                           "commands_run": executed,
                           "commands": run_commands}
+        # write-back (#306): a fresh all-passing gate run is the same
+        # evidence the gate path caches — record it under the request key
+        # the gate path recomputes, so gate_with_reuse serves the identical
+        # request from the cache with zero commands. Non-passing verdicts
+        # are never recorded (``record`` refuses them; we do not call it).
+        if gate_ok and cache is not None and key:
+            cache.record(_pass_evidence(gate, worktree, head, base_ref,
+                                        run_commands), key=key)
 
     reasons: list[str] = []
     if gate_ok:
