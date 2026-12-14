@@ -178,8 +178,15 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
     # import: repo_workflows imports this module.
     from .repo_workflows import (
         ensure_block_reason_column,
+        ensure_landing_status_check,
         ensure_planner_suggestion_column,
     )
+    # The landing states ('landed', 'needs_landing') widen the
+    # workflows.status CHECK that 001_init.sql baked in; SQLite cannot alter
+    # a CHECK in place, so this fixup rebuilds the table. It must run outside
+    # the transaction below: toggling PRAGMA foreign_keys is a no-op inside
+    # one, and the swap needs the FK enforcement off. Idempotent.
+    ensure_landing_status_check(conn)
     # The file-contention store's table (repo_contention): created here so a
     # migrated database always has it — same Python-side channel as the
     # workflows fixups above, since the store's schema lives in its module

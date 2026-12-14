@@ -2,15 +2,24 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from typing import Any, Optional
 
-from .conn import utcnow_s
+from ..contracts import (WORKFLOW_LANDED, WORKFLOW_LANDING_STATUSES,
+                         WORKFLOW_NEEDS_LANDING)
+from .conn import immediate, utcnow_s
 from .repo_events import append_event
 
+#: The workflow status contract enforced by :func:`set_status`. The two
+#: landing states (``landed``, ``needs_landing``) are first-class: a
+#: gate-green workflow whose tasks produced changes ends in one of them
+#: instead of the unqualified ``done`` — see :mod:`clams.landing` and the
+#: completion path in :mod:`clams.planner.review`.
 WF_STATUSES = ('intake', 'planning', 'running', 'review', 'done',
-               'failed', 'blocked', 'paused', 'cancelled')
+               'failed', 'blocked', 'paused', 'cancelled',
+               *WORKFLOW_LANDING_STATUSES)
 
 
 def create_workflow(conn: sqlite3.Connection, project_id: int, source: str,
@@ -47,6 +56,67 @@ def set_status(conn: sqlite3.Connection, workflow_id: str, status: str) -> None:
         raise ValueError(f"bad workflow status {status}")
     conn.execute("UPDATE workflows SET status=?, updated_at=? WHERE workflow_id=?",
                  (status, utcnow_s(), workflow_id))
+
+
+#: The exact status tuple of the CHECK clause shipped in 001_init.sql; the
+#: rebuild below targets it verbatim and refuses to guess at anything else.
+_LEGACY_STATUS_CHECK_TAIL = "'blocked','paused','cancelled')"
+
+
+def ensure_landing_status_check(conn: sqlite3.Connection) -> bool:
+    """Widen the ``workflows.status`` CHECK to accept the landing states.
+
+    The CHECK baked into 001_init.sql predates 'landed'/'needs_landing' and
+    rejects them at the DB level even though :data:`WF_STATUSES` accepts
+    them — a green workflow could not be persisted as landed. SQLite cannot
+    alter a CHECK in place, so the table is rebuilt the documented way:
+    create the widened table beside the old one from its own stored DDL
+    (columns added by later fixups/migrations come along, the DDL text is
+    current), copy the rows, swap the names, re-validate the foreign keys
+    that point at it. Foreign keys are toggled off around the swap — the
+    pragma is a no-op inside a transaction, so this fixup owns its own
+    transaction instead of running inside migrate()'s.
+
+    Idempotent: a table whose stored DDL already names the landing states
+    is left untouched. Returns True only when a rebuild happened. Refuses
+    (raises) if the stored CHECK does not match the shipped schema rather
+    than rebuilding blind.
+    """
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' "
+                       "AND name='workflows'").fetchone()
+    if row is None or row["sql"] is None:
+        return False
+    old_sql = row["sql"]
+    if WORKFLOW_LANDED in old_sql:
+        return False
+    if _LEGACY_STATUS_CHECK_TAIL not in old_sql:
+        raise ValueError(
+            "workflows.status CHECK does not match the shipped schema; "
+            "refusing to rebuild it blind")
+    new_sql = old_sql.replace(
+        _LEGACY_STATUS_CHECK_TAIL,
+        "'blocked','paused','cancelled','" + WORKFLOW_LANDED + "','"
+        + WORKFLOW_NEEDS_LANDING + "')", 1)
+    new_sql = re.sub(r"CREATE TABLE( IF NOT EXISTS)? workflows\b",
+                     r"CREATE TABLE\1 workflows__landing_new", new_sql,
+                     count=1)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with immediate(conn):
+            conn.execute(new_sql)
+            conn.execute("INSERT INTO workflows__landing_new "
+                         "SELECT * FROM workflows")
+            conn.execute("DROP TABLE workflows")
+            conn.execute("ALTER TABLE workflows__landing_new "
+                         "RENAME TO workflows")
+            bad = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if bad:
+                raise ValueError(
+                    f"workflows landing-check rebuild broke foreign keys: "
+                    f"{[tuple(r) for r in bad[:3]]}")
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+    return True
 
 
 def ensure_block_reason_column(conn: sqlite3.Connection) -> None:

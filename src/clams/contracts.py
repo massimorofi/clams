@@ -24,6 +24,19 @@ MAX_PAYLOAD_BYTES = 16 * 1024
 
 TaskOutcome = Literal["success", "failed", "needs_input"]
 
+# ------------------------------------------------------------- landing states
+# First-class landing states of the workflow status vocabulary. A gate-green
+# workflow whose tasks produced changes is persisted in one of these instead
+# of the unqualified 'done' success: 'landed' once its work is proven on the
+# base branch (the merge commit is recorded), 'needs_landing' while it is not
+# (a conflicted merge, or a planner with no git access to prove one). The
+# merge step that produces them lives in ``clams.landing``; the states are
+# mirrored into the status contract enforced by
+# ``clams.db.repo_workflows.set_status`` (``WF_STATUSES``).
+WORKFLOW_LANDED = "landed"
+WORKFLOW_NEEDS_LANDING = "needs_landing"
+WORKFLOW_LANDING_STATUSES = (WORKFLOW_LANDED, WORKFLOW_NEEDS_LANDING)
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
