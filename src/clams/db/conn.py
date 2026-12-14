@@ -180,9 +180,16 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
         ensure_block_reason_column,
         ensure_planner_suggestion_column,
     )
+    # The file-contention store's table (repo_contention): created here so a
+    # migrated database always has it — same Python-side channel as the
+    # workflows fixups above, since the store's schema lives in its module
+    # rather than in a numbered migrations/*.sql file. ensure_schema is
+    # CREATE TABLE IF NOT EXISTS, so re-running migrate is a no-op.
+    from .repo_contention import ensure_schema as ensure_contention_schema
     with immediate(conn):
         ensure_block_reason_column(conn)
         ensure_planner_suggestion_column(conn)
+        ensure_contention_schema(conn)
     return applied
 
 

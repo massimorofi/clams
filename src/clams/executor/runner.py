@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from .. import contracts, gate_baseline, prompts
 from ..bus import Bus, Delivered
@@ -182,7 +182,7 @@ def detect_awaiting_approval(text: str) -> Optional[str]:
 class ExecutorRunner:
     def __init__(self, settings, bus: Bus, claudio: ClaudioClient,
                  wt: WorktreeManager, *, version: str = "2.0.0",
-                 context=None, usage_sink=None):
+                 context=None, usage_sink=None, contention_sink=None):
         self.s = settings
         self.bus = bus
         self.claudio = claudio
@@ -204,6 +204,15 @@ class ExecutorRunner:
         # Where one row per chat call goes: a sqlite3.Connection (upserts
         # context_usage) or any object exposing record(**row).
         self.usage_sink = usage_sink
+        # The file-contention store (clams.db.repo_contention): where the
+        # paths a task actually edited are recorded as its workflow's claim
+        # on those files, and from which the claim is dropped when the
+        # workflow ends. Same injection pattern as usage_sink: a
+        # sqlite3.Connection (the runner calls repo_contention and commits)
+        # or any object exposing record_touches(workflow_id, paths) and
+        # clear(workflow_id). None keeps the runner store-free — contention
+        # accounting is an optimisation for the planner, never a verdict.
+        self.contention_sink = contention_sink
         #: every usage row this runner wrote, in call order (tests + forensics)
         self.usage_rows: list[dict] = []
         # Passing gate evidence, keyed on the exact evaluated commit plus the
@@ -338,6 +347,9 @@ class ExecutorRunner:
         travels back to the planner as an event so it becomes an alert instead
         of a log line nobody reads.
         """
+        # The workflow reached 'done' — that request is the runner's completion
+        # signal — so its claim on files ends here whatever the merge decides.
+        self._clear_contention(msg.workflow_id)
         sha = ""
         auto_resolved: list[dict] = []
         try:
@@ -450,6 +462,92 @@ class ExecutorRunner:
         except Exception:  # noqa: BLE001 - carryover must never block the ack
             log.exception("task %s: cancellation carryover capture failed",
                           msg.task_id)
+
+    # ---------------------------------------------------------- contention store
+    def _record_contention(self, workflow_id: str,
+                           paths: Iterable[str]) -> None:
+        """Claim *paths* for *workflow_id* in the file-contention store.
+
+        Called with the paths the task actually edited (the gate's
+        ``changed_files``, derived from the git diff of the task's worktree)
+        so the planner's next plan can serialize against this workflow's
+        in-flight files (see clams.planner.contention). Recorded for failed
+        outcomes too: a failed attempt's worktree is kept for the retry, so
+        the workflow is still touching those paths.
+
+        Best-effort by construction — the contention view is an optimisation
+        for future planning, never this task's verdict: any store error is
+        logged and swallowed, never allowed to change the result or the ack.
+        """
+        sink = self.contention_sink
+        if sink is None or not workflow_id:
+            return
+        try:
+            record = getattr(sink, "record_touches", None)
+            if callable(record):
+                record(workflow_id, list(paths))
+            elif hasattr(sink, "execute"):
+                from ..db import repo_contention
+                repo_contention.record_touches(sink, workflow_id, paths)
+                sink.commit()
+        except Exception:  # noqa: BLE001 - never fatal, see above
+            log.exception("workflow %s: contention record failed",
+                          workflow_id)
+
+    def _clear_contention(self, workflow_id: str) -> None:
+        """Drop *workflow_id*'s entries from the contention store: the
+        workflow reached a terminal state, so its claim on files is over.
+
+        Best-effort, same contract as :meth:`_record_contention`.
+        """
+        sink = self.contention_sink
+        if sink is None or not workflow_id:
+            return
+        try:
+            clear = getattr(sink, "clear", None)
+            if callable(clear):
+                clear(workflow_id)
+            elif hasattr(sink, "execute"):
+                from ..db import repo_contention
+                repo_contention.clear(sink, workflow_id)
+                sink.commit()
+        except Exception:  # noqa: BLE001 - never fatal
+            log.exception("workflow %s: contention clear failed", workflow_id)
+
+    def _sweep_terminal_contention(self) -> None:
+        """Clear the store's entries for workflows whose status has ended
+        their claim on files (done/failed/blocked/cancelled).
+
+        'completed' reaches the runner as a ``workflow.integrate`` request
+        (cleared directly in :meth:`_integrate_workflow`), but a workflow
+        that *failed* produces no message on the executor stream — the
+        runner learns its terminal status from the ``workflows`` table. So
+        whenever the runner touches the store it also sweeps rows whose
+        workflow has gone terminal since the last sweep. The store's own
+        ``in_flight_file_sets`` already hides those workflows from readers;
+        this is the physical removal the store's docstring reserves
+        ``clear`` for, driven from the runner side.
+
+        Connection sinks only (a duck-typed sink owns its own lifecycle), and
+        only when the sink's database carries the ``workflows`` table;
+        anything else is a silent no-op.
+        """
+        sink = self.contention_sink
+        if sink is None or not hasattr(sink, "execute"):
+            return
+        if callable(getattr(sink, "record_touches", None)):
+            return  # duck-typed sink: it decides what terminal means
+        try:
+            from ..db import repo_contention
+            marks = ",".join("?" * len(repo_contention.NOT_IN_FLIGHT_STATUSES))
+            sink.execute(
+                f"DELETE FROM {repo_contention.TABLE} WHERE workflow_id IN "
+                f"(SELECT workflow_id FROM workflows WHERE status IN ({marks}))",
+                repo_contention.NOT_IN_FLIGHT_STATUSES)
+            sink.commit()
+        except Exception:  # noqa: BLE001 - housekeeping, never fatal
+            log.debug("contention terminal sweep skipped (no workflows "
+                      "table on the sink?)", exc_info=True)
 
     # ------------------------------------------------------- workflow context
     @property
@@ -904,6 +1002,13 @@ class ExecutorRunner:
             self.transcript.add(session_ref,
                                 budget_mod.evidence_output_chars(evidence))
             outcome = "success" if evidence["passed"] else "failed"
+            # contention store: the paths this task actually edited (the gate
+            # measured them from the worktree's diff against its seed) are the
+            # workflow's claim on those files while it is in flight. Recorded
+            # for failed outcomes too — the retry keeps the worktree and will
+            # touch the same paths.
+            self._record_contention(msg.workflow_id,
+                                    evidence.get("changed_files") or [])
             if outcome == "failed":
                 # a failing check that reproduces on the base ref was not
                 # caused by this change — annotate before the error code is
@@ -977,6 +1082,10 @@ class ExecutorRunner:
             # per_workflow workspace is shared and is never removed here
         finally:
             self._release(lock)
+            # a workflow that failed (or was cancelled/blocked) sends the
+            # runner no message; its contention rows go the next time the
+            # runner touches the store (see _sweep_terminal_contention)
+            self._sweep_terminal_contention()
 
     def _compare_against_base(self, msg: contracts.TaskDispatch,
                               brief: contracts.Brief, gate: EvidenceGate,

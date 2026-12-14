@@ -17,7 +17,7 @@ from ..contracts import Plan, PlanTask, PlanValidationError, validate_plan
 from ..config import MAX_PLAN_TASKS
 from ..db import (repo_alerts, repo_events, repo_tasks, repo_workflows)
 from ..db.conn import immediate, iso_to_epoch, utcnow_s
-from . import reconcile
+from . import contention, reconcile
 
 log = logging.getLogger("clams.plan")
 
@@ -424,6 +424,16 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
                     "brief": build_brief(pt, repo, base_ref, settings),
                     "max_attempts": settings.max_attempts}
                    for pt in plan.tasks]
+        # Contention-aware scheduling: before the plan's tasks are written,
+        # compare each task's target-file set against the in-flight file sets
+        # from the contention store. Overlapping tasks are serialized (moved
+        # after the wave-0 work, behind their holder's barrier) and each
+        # overlap lands as a warn event — the plan output names the holder
+        # and the shared paths instead of silently dispatching concurrent
+        # edits to the same file.
+        sched = contention.plan_schedule(conn, planned,
+                                         exclude_workflow=workflow_id)
+        planned = sched.tasks
         # NOTE: tasks must NOT inherit the workflow's gh_issue_number —
         # project_tasks_created skips tasks that already carry one, so
         # stamping the parent here silently disabled sub-issue creation.
@@ -434,8 +444,19 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
         # same revival the deterministic path does: a replan that re-proposes
         # failed titles must re-queue them, or the budget burns unexecuted
         _revive_reused(conn, result)
-        repo_workflows.set_plan(conn, workflow_id,
-                                plan.model_dump(), status="running")
+        # the stored plan document mirrors the scheduled order (contention
+        # serialization included) and carries the warnings, so the plan
+        # output itself records what was serialized and why
+        plan_doc = plan.model_dump()
+        by_title = {pt["title"]: pt for pt in plan_doc["tasks"]}
+        plan_doc["tasks"] = [{**by_title[td["title"]],
+                              "depends_on": list(td["depends_on"])}
+                             for td in sched.tasks]
+        if sched.warnings:
+            plan_doc["contention_warnings"] = list(sched.warnings)
+        repo_workflows.set_plan(conn, workflow_id, plan_doc, status="running")
+        for w in sched.warnings:
+            repo_events.append_event(conn, "workflow", workflow_id, "warn", w)
         # the plan itself is an event, so the next replan's capsule can say what
         # was committed last time, not only how each task ended
         repo_events.append_event(
