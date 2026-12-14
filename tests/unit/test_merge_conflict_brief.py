@@ -15,7 +15,7 @@ from pathlib import Path
 from clams import contracts
 from clams.config import Settings
 from clams.db import repo_projects, repo_workflows
-from clams.planner import merge_conflict_brief
+from clams.planner import merge_conflict_brief, review
 from clams.planner.merge_conflict_brief import (
     SCALAR_TIE_BREAK_RULE, build_resolution_brief, build_resolution_objective)
 from clams.planner.review import _resolution_plan
@@ -82,6 +82,20 @@ def test_sentinel_appears_exactly_once_in_generated_brief():
 def test_rule_text_lives_in_the_generator_source():
     source = Path(merge_conflict_brief.__file__).read_text(encoding="utf-8")
     assert SENTINEL in source
+
+
+def test_report_instruction_is_generator_owned_not_call_site():
+    # The structured MERGE_RESOLUTION report instruction is generator-owned:
+    # every resolution objective ends with it — manifest conflict or not —
+    # and no inline copy of its text survives at the review.py call site.
+    for brief in (_manifest_brief(), _plain_brief()):
+        objective = brief["objective"]
+        assert "MERGE_RESOLUTION:" in objective
+        assert objective.endswith(
+            merge_conflict_brief.RESOLUTION_REPORT_INSTRUCTIONS)
+    review_source = Path(review.__file__).read_text(encoding="utf-8")
+    assert (merge_conflict_brief.RESOLUTION_REPORT_INSTRUCTIONS
+            not in review_source)
 
 
 # (b) the production call site: review._resolution_plan must obtain its

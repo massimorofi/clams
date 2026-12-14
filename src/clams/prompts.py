@@ -142,8 +142,10 @@ For each task:
   objective instead of guessing a directory.
 - Include at least one `writable` glob covering the files the task is
   expected to change and commit. Use `forbidden: []` when there are no
-  explicit exclusions. Keep writable scope narrow; do not grant broad access
-  merely to make verification easier. A workflow flagged `needs_landing`
+  explicit exclusions. Keep writable scope narrow — the narrowest globs
+  that cover the deliverable and nothing more; a whole-tree glob like `**`
+  grants write access to every file and is never justified merely to make
+  verification easier. A workflow flagged `needs_landing`
   already yields its landing follow-up automatically, scoped to exactly the
   recorded conflicting paths plus the workflow's declared deliverable files
   — so do not plan a separate merge-resolution task for such a workflow.

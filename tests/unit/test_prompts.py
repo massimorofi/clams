@@ -28,6 +28,19 @@ def test_default_render_matches_builtin(db):
     assert "dependency DAG" in out  # ordered array, not a forced chain
 
 
+def test_plan_prompt_pins_narrow_writable_scope(db):
+    """The writable-scope sentence of the "For each task:" paragraph is
+    pinned in its hardened form: narrow means the narrowest globs covering
+    the deliverable and nothing more, and a whole-tree `**` is named as
+    unjustified by mere verification convenience."""
+    out = " ".join(prompts.render(db, "plan", max_tasks=5, repo="o/r",
+                                  base_ref="main", goal="g").split())
+    assert "narrowest globs" in out
+    assert "cover the deliverable and nothing more" in out
+    assert "never justified merely to make verification easier" in out
+    assert "one focused deliverable" in out  # the paragraph's lead requirement
+
+
 def test_override_used_and_reset(db):
     prompts.set_override(db, "plan", "custom {goal} {max_tasks} {repo} {base_ref}")
     assert prompts.render(db, "plan", max_tasks=1, repo="r",
