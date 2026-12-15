@@ -90,9 +90,32 @@ def test_unreachable_docker_host_without_cli_is_reported_down(tmp_path):
     assert DOWN in proc.stderr
 
 
+def _bare_interpreter_imports_clams(bin_dir) -> bool:
+    """Can an interpreter with an empty ``PYTHONPATH`` still import ``clams``?
+
+    The unprobeable-environment case below assumes the fallback probe cannot
+    import ``clams`` when ``PYTHONPATH`` is empty. That holds in a plain
+    checkout, but not where clams is installed into site-packages (e.g. the
+    evidence-gate container's editable install): there the probe runs and the
+    premise is void, so the test must skip rather than fail on the host.
+    """
+    probe = subprocess.run(
+        [sys.executable, "-c", "import clams"],
+        capture_output=True, text=True,
+        env={"PATH": str(bin_dir), "PYTHONPATH": ""}, timeout=60,
+    )
+    return probe.returncode == 0
+
+
 def test_unprobeable_environment_is_not_reported_down(tmp_path):
     """No CLI and an unimportable probe: no evidence, so no fake Docker-down."""
-    proc = _run(_bin_dir(tmp_path), docker_host="tcp://does-not-resolve.invalid:2375",
+    bin_dir = _bin_dir(tmp_path)
+    if _bare_interpreter_imports_clams(bin_dir):
+        pytest.skip("this interpreter imports clams even with PYTHONPATH empty "
+                    "(site-packages install); the unimportable-probe premise "
+                    "cannot hold here")
+
+    proc = _run(bin_dir, docker_host="tcp://does-not-resolve.invalid:2375",
                 pythonpath="")
 
     assert proc.returncode != 0
