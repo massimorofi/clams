@@ -13,6 +13,11 @@ const TERMINAL_WF = new Set(['done', 'failed', 'cancelled']);
 const REPLANNABLE = new Set(['failed', 'blocked', 'review', 'running']);
 /** Statuses the backend will accept an operator `retry` (recovery) for. */
 const RETRYABLE = new Set(['failed', 'blocked']);
+/**
+ * Statuses the backend will accept an `integrate` for (planner/commands.py
+ * `_integrate`): gate-green work whose merge onto main must be (re)proven.
+ */
+const INTEGRATABLE = new Set(['needs_landing', 'done']);
 /** Statuses that mean "queued, not yet handed to an agent". */
 const QUEUED = new Set(['pending', 'ready', 'dispatched']);
 /**
@@ -361,7 +366,7 @@ export function WorkflowDetailView({
   });
   const { submit, pendingCount } = useCommand();
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [confirmAction, setConfirmAction] = useState<null | 'replan' | 'cancel'>(null);
+  const [confirmAction, setConfirmAction] = useState<null | 'replan' | 'cancel' | 'integrate'>(null);
   const [retryTask, setRetryTask] = useState<TaskSummary | null>(null);
   const [recoverQueued, setRecoverQueued] = useState(false);
   const sawPending = useRef(false);
@@ -437,6 +442,16 @@ export function WorkflowDetailView({
               className={`${actionBtn} border-sky-300 text-sky-700 hover:bg-sky-50 dark:border-sky-800 dark:text-sky-300 dark:hover:bg-sky-950`}
             >
               Replan
+            </button>
+          )}
+          {INTEGRATABLE.has(data.status) && (
+            <button
+              disabled={busy}
+              onClick={() => setConfirmAction('integrate')}
+              title="Re-queue the merge of this workflow's branch onto main"
+              className={`${actionBtn} border-emerald-300 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-400 dark:hover:bg-emerald-950`}
+            >
+              Integrate
             </button>
           )}
           {recoverable && (
@@ -719,6 +734,22 @@ export function WorkflowDetailView({
               },
               label: `replan ${id.slice(0, 8)}`,
             });
+          }}
+          onClose={() => setConfirmAction(null)}
+        />
+      )}
+      {confirmAction === 'integrate' && (
+        <ActionConfirmDialog
+          title="Integrate this workflow?"
+          body={
+            'Re-queues the merge of the workflow branch onto main. The ' +
+            'executor reports the result and the workflow moves to landed; ' +
+            'if the branch is already on main this completes as already-landed.'
+          }
+          confirmLabel="Integrate"
+          onConfirm={() => {
+            setConfirmAction(null);
+            void submit('integrate', { target: id, label: `integrate ${id.slice(0, 8)}` });
           }}
           onClose={() => setConfirmAction(null)}
         />

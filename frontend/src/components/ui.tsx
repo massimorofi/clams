@@ -79,6 +79,7 @@ const STATUS_CLASSES: Record<string, string> = {
   // green
   success: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
   done: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
+  landed: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
   applied: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
   sent: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
   answered: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
@@ -97,6 +98,7 @@ const STATUS_CLASSES: Record<string, string> = {
   info: 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300',
   // amber
   waiting_input: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
+  needs_landing: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
   blocked: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
   paused: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
   warning: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',

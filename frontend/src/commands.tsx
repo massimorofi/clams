@@ -22,7 +22,8 @@ export type CommandKind =
   | 'config_patch'
   | 'settings_patch'
   | 'prompt_patch'
-  | 'recover';
+  | 'recover'
+  | 'integrate';
 
 interface SubmitOptions {
   target?: string | null;

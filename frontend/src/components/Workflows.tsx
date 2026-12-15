@@ -9,12 +9,16 @@ import { useCommand } from '../commands';
 
 /** Statuses the planner accepts a replan for (mirrors WorkflowDetail). */
 const REPLANNABLE = new Set(['failed', 'blocked', 'review', 'running']);
+/** Statuses the planner accepts an integrate for (mirrors WorkflowDetail). */
+const INTEGRATABLE = new Set(['needs_landing', 'done']);
 
 const STATUSES = [
   'intake',
   'planning',
   'running',
   'review',
+  'needs_landing',
+  'landed',
   'done',
   'failed',
   'blocked',
@@ -38,7 +42,7 @@ function activityMs(w: Workflow): number {
   return Math.max(parseServerTime(w.updated_at) ?? 0, parseServerTime(w.created_at) ?? 0);
 }
 
-function WorkflowRow({ w, onOpen, onReplan }: { w: Workflow; onOpen: (id: string) => void; onReplan: (w: Workflow) => void }) {
+function WorkflowRow({ w, onOpen, onReplan, onIntegrate }: { w: Workflow; onOpen: (id: string) => void; onReplan: (w: Workflow) => void; onIntegrate: (w: Workflow) => void }) {
   // Same URL shape the backend uses for issue links (src/clams/outbox.py).
   const issueUrl =
     w.gh_issue_number && w.repository
@@ -86,18 +90,32 @@ function WorkflowRow({ w, onOpen, onReplan }: { w: Workflow; onOpen: (id: string
       </td>
       <td className="px-4 py-2.5">
         <Badge status={w.status} />
-        {REPLANNABLE.has(w.status) && (
-          <div className="mt-1.5">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onReplan(w);
-              }}
-              title="Ask the planner to re-plan this workflow"
-              className="rounded border border-sky-300 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-50 dark:border-sky-800 dark:text-sky-300 dark:hover:bg-sky-950"
-            >
-              Replan
-            </button>
+        {(REPLANNABLE.has(w.status) || INTEGRATABLE.has(w.status)) && (
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {REPLANNABLE.has(w.status) && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onReplan(w);
+                }}
+                title="Ask the planner to re-plan this workflow"
+                className="rounded border border-sky-300 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-50 dark:border-sky-800 dark:text-sky-300 dark:hover:bg-sky-950"
+              >
+                Replan
+              </button>
+            )}
+            {INTEGRATABLE.has(w.status) && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onIntegrate(w);
+                }}
+                title="Re-queue the merge of this workflow's branch onto main"
+                className="rounded border border-emerald-300 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950"
+              >
+                Integrate
+              </button>
+            )}
           </div>
         )}
       </td>
@@ -136,6 +154,8 @@ export function WorkflowsView({ onOpen }: { onOpen: (workflowId: string) => void
   // replan is confirm-gated here too: a single mis-click on a row button
   // silently reset that workflow's replan budget and re-queued the planner
   const [replanTarget, setReplanTarget] = useState<Workflow | null>(null);
+  // integrate is confirm-gated too: it re-queues a merge onto main
+  const [integrateTarget, setIntegrateTarget] = useState<Workflow | null>(null);
   const { submit } = useCommand();
 
   const { data, error, isLoading } = useQuery({
@@ -287,7 +307,7 @@ export function WorkflowsView({ onOpen }: { onOpen: (workflowId: string) => void
                       </thead>
                       <tbody>
                         {items.map((w) => (
-                          <WorkflowRow key={w.workflow_id} w={w} onOpen={onOpen} onReplan={setReplanTarget} />
+                          <WorkflowRow key={w.workflow_id} w={w} onOpen={onOpen} onReplan={setReplanTarget} onIntegrate={setIntegrateTarget} />
                         ))}
                       </tbody>
                     </table>
@@ -312,6 +332,22 @@ export function WorkflowsView({ onOpen }: { onOpen: (workflowId: string) => void
             });
           }}
           onClose={() => setReplanTarget(null)}
+        />
+      )}
+      {integrateTarget && (
+        <ActionConfirmDialog
+          title="Integrate this workflow?"
+          body={`Re-queues the merge of ${integrateTarget.workflow_id.slice(0, 8)} (currently ${integrateTarget.status}) onto main. The executor reports the result and the workflow moves to landed; if the branch is already on main this completes as already-landed.`}
+          confirmLabel="Integrate"
+          onConfirm={() => {
+            const w = integrateTarget;
+            setIntegrateTarget(null);
+            void submit('integrate', {
+              target: w.workflow_id,
+              label: `integrate ${w.workflow_id.slice(0, 8)}`,
+            });
+          }}
+          onClose={() => setIntegrateTarget(null)}
         />
       )}
     </Card>
