@@ -379,3 +379,65 @@ def test_github_tasks_get_no_parent_issue_number(db):
     kinds = [r["kind"] for r in db.execute(
         "SELECT kind FROM outbox WHERE kind='gh_subissue'").fetchall()]
     assert kinds == ["gh_subissue", "gh_subissue"]
+
+
+# ---------------------------------------------------------------------------
+# #558 — umbrella grouping codified on the shared code path
+# ---------------------------------------------------------------------------
+
+UMBRELLA_GOAL = """Umbrella: engine transient-failure resilience
+
+## Grouped issues
+
+- [ ] #355
+- [ ] #360
+
+## Why these belong together
+
+- #355 — a single oversized stdout line aborts the request in
+  engine/process.py line handling.
+- #360 — EHOSTUNREACH surfaces as a terminal error in the
+  runs/manager.py retryability table.
+"""
+
+
+def test_umbrella_code_path_trace_groups_by_path():
+    from clams.planner.plan import umbrella_code_path_trace
+    groups = umbrella_code_path_trace(UMBRELLA_GOAL)
+    # distinct code paths stay distinct groups — never merged on symptom
+    # similarity alone
+    assert len(groups) == 2
+    paths = {g["code_path"] for g in groups}
+    assert paths == {"engine/process.py", "runs/manager.py"}
+    # same path twice -> one group with both members
+    same = UMBRELLA_GOAL.replace("runs/manager.py retryability table",
+                                 "engine/process.py retryability table")
+    groups = umbrella_code_path_trace(same)
+    assert len(groups) == 1
+    assert groups[0]["code_path"] == "engine/process.py"
+    assert len(groups[0]["members"]) == 2
+
+
+def test_umbrella_trace_empty_for_plain_goal():
+    from clams.planner.plan import umbrella_code_path_trace
+    assert umbrella_code_path_trace("build a thing") == []
+    assert umbrella_code_path_trace("") == []
+
+
+def test_plan_workflow_includes_grouping_trace(db):
+    """The deterministic trace rides into the planning prompt, so the
+    grouping heuristic is live in the runtime step, not dead code."""
+    pid = repo_projects.upsert_project(db, "o/r")
+    wf = repo_workflows.create_workflow(db, pid, "github", UMBRELLA_GOAL, 7)
+    p = ScriptedP([GOOD])
+    assert plan_workflow(db, p, Settings(_env_file=None), wf, "o/r") == \
+        "running"
+    assert "Deterministic code-path trace" in p.prompts[0]
+    assert "engine/process.py" in p.prompts[0]
+
+
+def test_plan_prompt_states_code_path_grouping():
+    """#558 asked for the heuristic to be explicit in the grouping step."""
+    from clams import prompts
+    text = prompts.PROMPTS["plan"].default
+    assert "code path" in text and "symptom" in text

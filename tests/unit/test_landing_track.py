@@ -484,3 +484,79 @@ def test_file_contention_warning_for_overlapping_workflows(db):
         "SELECT message FROM events WHERE scope='workflow' AND ref=?",
         (wf_b,))]
     assert len(after) == len(before)
+
+
+# ---------------------------------------------------------------------------
+# #638 — planner-side ancestry pre-check before emitting a land task
+# ---------------------------------------------------------------------------
+
+def _needs_landing_wf(db):
+    pid = repo_projects.upsert_project(db, "o/r")
+    wf = repo_workflows.create_workflow(db, pid, "github", "g",
+                                        gh_issue_number=43)
+    repo_workflows.set_status(db, wf, "needs_landing")
+    return wf
+
+
+def test_clone_ancestry_status_reads_shared_clone(tmp_path):
+    """The planner-side pre-check runs against the executor's clone layout
+    (work_root/<slug>/repo); a missing clone is unknown, never a block."""
+    s = _settings(tmp_path)
+    # no clone yet -> inconclusive, the caller must emit the normal contract
+    assert landing.clone_ancestry_status(
+        s, "o/r", "clams/integrate/wf1") == landing.BRANCH_UNKNOWN
+
+    d = Path(s.work_root) / "o-r" / "repo"
+    d.mkdir(parents=True)
+    _git("init", "-b", "main", str(d))
+    _git("config", "user.email", "t@t", cwd=d)
+    _git("config", "user.name", "t", cwd=d)
+    (d / "a.txt").write_text("a\n")
+    _git("add", ".", cwd=d)
+    _git("commit", "-m", "base", cwd=d)
+    _git("checkout", "-b", "clams/integrate/wf1", cwd=d)
+    (d / "b.txt").write_text("b\n")
+    _git("add", ".", cwd=d)
+    _git("commit", "-m", "work", cwd=d)
+    _git("checkout", "main", cwd=d)
+    assert landing.clone_ancestry_status(
+        s, "o/r", "clams/integrate/wf1") == landing.BRANCH_READY
+    _git("merge", "clams/integrate/wf1", cwd=d)
+    assert landing.clone_ancestry_status(
+        s, "o/r", "clams/integrate/wf1") == landing.BRANCH_ALREADY_LANDED
+
+
+def test_landing_followup_is_verification_only_when_already_landed(db,
+                                                                  monkeypatch):
+    """An integration ref already an ancestor of base gets an explicit
+    verification-only contract, not a merge that can only no-op."""
+    from clams.planner import dispatch
+    wf = _needs_landing_wf(db)
+    monkeypatch.setattr(dispatch.landing, "clone_ancestry_status",
+                        lambda *a, **k: landing.BRANCH_ALREADY_LANDED)
+    plan = dispatch.landing_followup_plan(db, wf)
+    objective = plan["tasks"][0]["objective"]
+    assert "verification-only" in objective
+    assert "merge-base --is-ancestor" in objective
+    assert "git merge --no-edit" not in objective
+    assert plan["landing"]["ancestry"] == "already_landed"
+    # the task stays a landing follow-up so the machinery still converges
+    assert plan["tasks"][0]["brief"]["task_kind"] == "landing_followup"
+
+
+def test_landing_followup_is_merge_contract_when_unlanded(db, monkeypatch):
+    from clams.planner import dispatch
+    wf = _needs_landing_wf(db)
+    monkeypatch.setattr(dispatch.landing, "clone_ancestry_status",
+                        lambda *a, **k: landing.BRANCH_READY)
+    plan = dispatch.landing_followup_plan(db, wf)
+    objective = plan["tasks"][0]["objective"]
+    assert "git merge --no-edit" in objective
+    assert "verification-only" not in objective
+    assert plan["landing"]["ancestry"] == "ready"
+
+
+def test_plan_prompt_states_ancestry_precheck_rule():
+    """#638 asked explicitly: the planner prompt text must carry the
+    merge-base --is-ancestor pre-check rule."""
+    assert "merge-base --is-ancestor" in prompts.PROMPTS["plan"].default

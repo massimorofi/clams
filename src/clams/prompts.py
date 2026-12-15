@@ -133,6 +133,12 @@ For each task:
 - Give it one focused deliverable. Split unrelated or oversized work into
   separate tasks, but keep closely related implementation and verification
   together when they form one deliverable.
+- When the goal groups several issues into one umbrella workflow, group on
+  the shared runtime code path, not on similar symptoms: issues that trace
+  to the same file, symbol, or package belong in one task carrying the
+  union of their acceptance criteria; issues on distinct code paths stay
+  separate tasks even when their symptoms rhyme, and an issue that names no
+  code path is never merged with another on symptom similarity alone.
 - Make the objective concrete and the acceptance criterion observable and
   objectively checkable. Avoid criteria such as “works” or “is high
   quality” without a measurable check. A workflow whose tasks change files
@@ -183,6 +189,11 @@ For each task:
   already yields its landing follow-up automatically, scoped to exactly the
   recorded conflicting paths plus the workflow's declared deliverable files
   — so do not plan a separate merge-resolution task for such a workflow.
+  Before planning any 'land X on main' task, state the ancestry pre-check
+  rule: run `git merge-base --is-ancestor <integration-ref> <base-ref>`
+  against the current base tip first; when the ref is already an ancestor
+  the work has landed and the task must be a verification-only contract
+  (confirm the ancestry, change nothing), never a merge.
 - Keep generated files that are part of the deliverable inside the declared
   scope. Do not require transient test output to remain in the worktree.
 

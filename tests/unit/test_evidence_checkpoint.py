@@ -153,3 +153,31 @@ def test_failing_run_command_still_fails_on_zero_diff_with_decision(repo):
                      decision_event={"kind": "decision", "detail": "n/a"})
     assert ev["passed"] is False
     assert any(c["check"] == "run" and not c["ok"] for c in ev["checks"])
+
+
+def test_harness_files_in_diff_are_flagged_not_vetoed(repo):
+    """#564: a feature diff that reaches gate/harness internals surfaces as
+    a harness_scope evidence note. The gate still passes — the harness does
+    get fixed sometimes — the point is that the edit is visible and
+    reviewable instead of riding along silently with a feature diff."""
+    ws, base_sha, checkpoint_sha = repo
+    (ws / "taxonomy.py").write_text("TAXONOMY = {}\n")
+    _git("add", ".", cwd=ws)
+    _git("commit", "-m", "feature also edits the gate", cwd=ws)
+    ev = _gate().run(ws, _brief(), base_ref=base_sha,
+                     checkpoint_sha=checkpoint_sha)
+    assert ev["passed"] is True
+    harness = [c for c in ev["checks"] if c["check"] == "harness_scope"]
+    assert len(harness) == 1
+    assert harness[0]["ok"] is True
+    assert harness[0]["flagged"] == ["taxonomy.py"]
+    assert "review deliberately" in harness[0]["detail"]
+
+
+def test_no_harness_scope_check_for_ordinary_diff(repo):
+    """Clean feature diffs produce no harness_scope noise."""
+    ws, base_sha, checkpoint_sha = repo
+    ev = _gate().run(ws, _brief(), base_ref=base_sha,
+                     checkpoint_sha=checkpoint_sha)
+    assert ev["passed"] is True
+    assert not [c for c in ev["checks"] if c["check"] == "harness_scope"]

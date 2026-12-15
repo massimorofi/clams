@@ -210,6 +210,69 @@ def group_by_code_path(issues: Optional[list[dict]]) -> list[dict]:
     return groups
 
 
+#: umbrella goals declare their members as a '## Grouped issues' checklist
+#: (the shape the improvement pipeline produces — see the landed umbrella
+#: that validated the #558 heuristic). The header and the checkbox lines are
+#: matched tolerously: the heuristic must fire on the real shape without
+#: vetoing anything when it does not.
+_GROUPED_HDR = re.compile(r"^##+\s*Grouped issues\s*$", re.M | re.I)
+_ISSUE_CHECK = re.compile(r"^\s*[-*]\s*\[[ xX]?\]\s*(#\d+)", re.M)
+
+
+def umbrella_code_path_trace(goal: Optional[str]) -> list[dict]:
+    """#558: :func:`group_by_code_path` over the issues an umbrella goal groups.
+
+    Each checklist member becomes a pseudo-issue whose text is the goal
+    lines naming it — enough for :func:`clams.planner.criteria.code_path`
+    to trace a file/symbol anchor. The deterministic grouping rides into
+    the planning prompt so the LLM clusters on the codified code-path
+    heuristic instead of symptom rhyme. Returns ``[]`` for a goal that
+    declares no grouped issues (the overwhelming majority).
+    """
+    goal = goal or ""
+    m = _GROUPED_HDR.search(goal)
+    if not m:
+        return []
+    tail = goal[m.end():]
+    nxt = re.search(r"^##\s", tail, re.M)
+    block = tail[:nxt.start()] if nxt else tail
+    numbers = _ISSUE_CHECK.findall(block)
+    if len(numbers) < 2:
+        return []
+    lines = goal.splitlines()
+
+    def _text_for(num: str) -> str:
+        """Goal lines naming `num`, plus their indented continuation lines
+        (prose wraps, and the traced path often sits on the wrap)."""
+        out: list[str] = []
+        keep = False
+        for ln in lines:
+            if num in ln:
+                out.append(ln)
+                keep = True
+            elif keep and ln[:1] in (" ", "\t") and ln.strip():
+                out.append(ln)
+            else:
+                keep = False
+        return "\n".join(out)
+
+    issues = [{"title": f"Issue {num}", "objective": _text_for(num)}
+              for num in numbers]
+    return group_by_code_path(issues)
+
+
+def grouping_trace_block(groups: list[dict]) -> str:
+    """The planning-prompt rendering of an umbrella code-path trace."""
+    lines = ["", "Deterministic code-path trace of this umbrella's grouped",
+             "issues (#558 heuristic: same code path -> one umbrella task",
+             "with unioned acceptance; distinct paths -> separate tasks;",
+             "no traced path -> never merge on symptom similarity alone):"]
+    for g in groups:
+        lines.append(f"- {', '.join(g['members'])} -> "
+                     f"{g['code_path'] or '(no code path traced)'}")
+    return "\n".join(lines) + "\n"
+
+
 def failure_summary(result_json: Optional[str],
                     error_log: Optional[str] = None) -> str:
     """Compact 'why did this attempt fail' line from the evidence gate result.
@@ -447,6 +510,13 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
                                   max_tasks=max_tasks,
                                   repo=repo, base_ref=base_ref, goal=goal)
                    + prior_ctx)
+    # #558: an umbrella goal gets the deterministic code-path trace of its
+    # grouped issues appended, so the grouping heuristic is codified in the
+    # runtime planning step (and survives repair retries, which rebuild from
+    # base_prompt) instead of living only in the criteria module.
+    _trace = umbrella_code_path_trace(goal)
+    if _trace:
+        base_prompt += grouping_trace_block(_trace)
     prompt = base_prompt
     errors: list[str] = []
     plan: Optional[Plan] = None

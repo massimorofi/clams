@@ -74,6 +74,11 @@ def workflow_status_payload(status: str,
         payload["merge_commit"] = str(info["merge_commit"])
     if info.get("base_ref"):
         payload["base_ref"] = str(info["base_ref"])
+    if info.get("ancestry"):
+        # #638: the planner's pre-dispatch ancestry verdict
+        # (ready / already_landed / stale / unknown) rides along so the
+        # follow-up's contract is auditable from the event alone
+        payload["ancestry"] = str(info["ancestry"])
     return payload
 
 

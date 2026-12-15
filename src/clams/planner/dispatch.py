@@ -288,7 +288,8 @@ def _landing_repo(conn, wf) -> str:
     return p["repo"] if p else ""
 
 
-def landing_followup_plan(conn, workflow_id: str) -> Optional[dict]:
+def landing_followup_plan(conn, workflow_id: str,
+                          settings=None) -> Optional[dict]:
     """The follow-up plan a needs_landing workflow yields, or ``None``.
 
     ``None`` unless the workflow is flagged ``needs_landing`` — green work
@@ -299,6 +300,14 @@ def landing_followup_plan(conn, workflow_id: str) -> Optional[dict]:
     deliverable files — nothing broader. The plan carries the workflow's
     distinguishing status payload
     (:func:`clams.contracts.workflow_status_payload`) under ``landing``.
+
+    #638: before emitting the merge contract the planner runs the same
+    ``git merge-base --is-ancestor`` pre-check the executor uses, against
+    the shared clone. When the integration ref is already an ancestor of
+    the base tip the work has provably landed, so the task becomes an
+    explicit verification-only contract (confirm the ancestry, change
+    nothing) instead of a merge that can only no-op — the verdict rides on
+    the landing payload as ``ancestry``.
     """
     wf = repo_workflows.get_workflow(conn, workflow_id)
     if wf is None or wf["status"] != contracts.WORKFLOW_NEEDS_LANDING:
@@ -308,28 +317,44 @@ def landing_followup_plan(conn, workflow_id: str) -> Optional[dict]:
     scope = deliverable_scope.landing_scope(conflicts, deliverables)
     base_ref = _landing_base_ref(conn, workflow_id)
     branch = contracts.integration_branch(workflow_id)
+    repo = _landing_repo(conn, wf)
+    if settings is None:
+        from ..config import get_settings
+        settings = get_settings()
+    ancestry = landing.clone_ancestry_status(settings, repo, branch, base_ref)
     files_text = (", ".join(f"`{p}`" for p in conflicts)
                   or "(no conflicting paths were recorded — run the merge "
                      "and resolve whatever conflicts)")
-    objective = (
-        f"The finished workflow {workflow_id} is green but not landed on "
-        f"`{base_ref}`: its work sits on the integration ref `{branch}` and "
-        f"the merge did not complete.\n\n"
-        f"Conflicting files: {files_text}\n\n"
-        f"In this worktree run `git merge --no-edit {branch}` — the ref "
-        f"exists in the shared clone. Resolve every conflict preserving "
-        f"BOTH sides' intent: the base branch moved and this workflow's "
-        f"gate-passed work must survive; read the conflicted hunks instead "
-        f"of picking a side blindly. After resolving, `git add` the files "
-        f"and `git commit --no-edit` to conclude the merge. Do not push, do "
-        f"not rebase, do not squash.")
+    if ancestry == landing.BRANCH_ALREADY_LANDED:
+        objective = (
+            f"The finished workflow {workflow_id} is green and its "
+            f"integration ref `{branch}` is ALREADY an ancestor of "
+            f"`{base_ref}` — verified at plan time with "
+            f"`git merge-base --is-ancestor {branch} {base_ref}` against "
+            f"the shared clone. This is a verification-only contract: do "
+            f"NOT merge, commit or push. Confirm the ancestry in this "
+            f"worktree (`git merge-base --is-ancestor {branch} HEAD`) and "
+            f"report; the work is on `{base_ref}` already.")
+    else:
+        objective = (
+            f"The finished workflow {workflow_id} is green but not landed "
+            f"on `{base_ref}`: its work sits on the integration ref "
+            f"`{branch}` and the merge did not complete.\n\n"
+            f"Conflicting files: {files_text}\n\n"
+            f"In this worktree run `git merge --no-edit {branch}` — the ref "
+            f"exists in the shared clone. Resolve every conflict preserving "
+            f"BOTH sides' intent: the base branch moved and this workflow's "
+            f"gate-passed work must survive; read the conflicted hunks "
+            f"instead of picking a side blindly. After resolving, `git add` "
+            f"the files and `git commit --no-edit` to conclude the merge. "
+            f"Do not push, do not rebase, do not squash.")
     acceptance = (
         f"HEAD has `{branch}` as an ancestor, no conflict markers remain "
         f"anywhere in the tree, and the worktree is clean.")
     brief = {
         "objective": objective,
         "acceptance": acceptance,
-        "repo": _landing_repo(conn, wf),
+        "repo": repo,
         "base_ref": base_ref,
         # an empty scope (no conflicts recorded, no deliverables declared)
         # falls back to the broad merge scope the manual path uses: a brief
@@ -354,14 +379,16 @@ def landing_followup_plan(conn, workflow_id: str) -> Optional[dict]:
         "tasks": [entry],
         "landing": contracts.workflow_status_payload(
             contracts.WORKFLOW_NEEDS_LANDING,
-            {"conflicts": conflicts, "base_ref": base_ref}),
+            {"conflicts": conflicts, "base_ref": base_ref,
+             "ancestry": ancestry}),
         "source_workflow": workflow_id,
         "repo": brief["repo"],
         "base_ref": base_ref,
     }
 
 
-def ensure_landing_followup(conn, workflow_id: str) -> Optional[str]:
+def ensure_landing_followup(conn, workflow_id: str,
+                            settings=None) -> Optional[str]:
     """Create the workflow's landing follow-up task, once. Returns the new
     task id, or ``None`` when the workflow is not needs_landing or already
     has its follow-up (open or finished — a second one would re-merge work
@@ -370,7 +397,7 @@ def ensure_landing_followup(conn, workflow_id: str) -> Optional[str]:
     for t in tasks:
         if _brief_of_task_row(t).get("task_kind") == LANDING_FOLLOWUP_KIND:
             return None
-    plan = landing_followup_plan(conn, workflow_id)
+    plan = landing_followup_plan(conn, workflow_id, settings)
     if plan is None:
         return None
     entry = plan["tasks"][0]
@@ -379,7 +406,9 @@ def ensure_landing_followup(conn, workflow_id: str) -> Optional[str]:
         conn, workflow_id, seq, entry["title"], entry["objective"],
         entry["acceptance"], entry["brief"], depends_on=[], max_attempts=3)
     repo_events.append_event(conn, "workflow", workflow_id, "info",
-                             f"landing follow-up task {task_id} created",
+                             f"landing follow-up task {task_id} created"
+                             f" (ancestry: "
+                             f"{plan['landing'].get('ancestry', 'unknown')})",
                              plan["landing"])
     return task_id
 
@@ -408,7 +437,7 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
         # landing follow-up task, so it rides this same dispatch pass.
         for nl in repo_workflows.list_by_status(
                 conn, contracts.WORKFLOW_NEEDS_LANDING):
-            ensure_landing_followup(conn, nl["workflow_id"])
+            ensure_landing_followup(conn, nl["workflow_id"], settings)
         promoted = repo_tasks.promote_ready(conn)
         for tid in promoted:
             repo_events.append_event(conn, "task", tid, "info", "ready")

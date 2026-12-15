@@ -252,6 +252,28 @@ def is_landed(repo: Path, integration_ref: str,
         BRANCH_ALREADY_LANDED
 
 
+def clone_ancestry_status(settings, repo: str, branch: str,
+                          base_ref: str = "main") -> str:
+    """#638: :func:`branch_ancestry_status` against the shared base clone.
+
+    The planner-side pre-check runs where no worktree exists: the executor's
+    clone under ``work_root`` is the one place the integration ref is
+    guaranteed to live (the landing follow-up's own objective says so).
+    Best-effort by contract — a missing clone, missing git, or unresolvable
+    ref yields ``BRANCH_UNKNOWN``, so an inconclusive check never blocks a
+    landing: the caller emits the normal merge contract and the executor's
+    pre-dispatch detector re-checks the same ancestry before dispatch.
+    """
+    from .executor.worktree import _slug
+    try:
+        d = Path(settings.work_root).expanduser() / _slug(repo) / "repo"
+        if not (d / ".git").exists():
+            return BRANCH_UNKNOWN
+        return branch_ancestry_status(d, branch, base_ref)
+    except Exception:  # noqa: BLE001 - best-effort, never block a landing
+        return BRANCH_UNKNOWN
+
+
 # ---------------------------------------------------------------------------
 # #504 — deterministic merge strategy for hotspot files
 # ---------------------------------------------------------------------------

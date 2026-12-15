@@ -87,7 +87,7 @@ from ..gate_retry_fastpath import (FAILURE_SUBSTANTIVE,
 from ..pre_gate_semantics import evaluate_pre_gate_semantics
 from .provision import AUTO_INSTALL as _AUTO_INSTALL, apt_install as _apt_install
 from .provision import preflight_toolchains
-from .scope import check_scope
+from .scope import check_harness_scope, check_scope
 from .worktree import (WorktreeManager, empty_diff_summary,
                        filter_regenerated_dirt)
 
@@ -811,6 +811,20 @@ class EvidenceGate:
             checks.append({"check": "scope", "changed": changed, "ok": ok,
                            **({"violations": violations} if violations else {})})
             passed = passed and ok
+            # #564: gate/harness files in the diff are SURFACED, not vetoed.
+            # writable globs decide what a task may change; this decides what
+            # deserves a second look — a feature task whose retry pressure
+            # ended in editing the machinery that judges it (taxonomy.py,
+            # executor/runner.py, ...) must be visible in the gate evidence
+            # instead of riding along silently. Non-blocking by design: the
+            # harness does get fixed sometimes; the point is a deliberate,
+            # reviewable edit.
+            _h_ok, _flagged = check_harness_scope(changed)
+            if _flagged:
+                checks.append({"check": "harness_scope", "ok": True,
+                               "flagged": _flagged,
+                               "detail": "diff touches gate/harness "
+                                         "internals; review deliberately"})
         except Exception as exc:  # noqa: BLE001
             changed = []
             checks.append({"check": "scope", "ok": False,
