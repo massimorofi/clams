@@ -17,7 +17,7 @@ from ..contracts import Plan, PlanTask, PlanValidationError, validate_plan
 from ..config import MAX_PLAN_TASKS
 from ..db import (repo_alerts, repo_events, repo_tasks, repo_workflows)
 from ..db.conn import immediate, iso_to_epoch, utcnow_s
-from . import contention, reconcile
+from . import contention, criteria, deliverable_scope, reconcile
 
 log = logging.getLogger("clams.plan")
 
@@ -61,18 +61,144 @@ def extract_json(text: str) -> dict[str, Any]:
     raise ValueError("unbalanced JSON in reply")
 
 
-def build_brief(pt: PlanTask, repo: str, base_ref: str, settings) -> dict:
+def build_brief(pt: PlanTask, repo: str, base_ref: str, settings,
+                repo_layout: Optional[list[str]] = None,
+                scope_failure: Optional[list[dict]] = None,
+                sibling_briefs: Optional[list[dict]] = None) -> dict:
+    """Compose one task's dispatch brief.
+
+    The writable allowlist is built from the repository's actual top-level
+    layout and the file locations the spec names (see
+    :func:`clams.planner.deliverable_scope.derive_writable_patterns`) — not
+    from a generic template the planner emits regardless of the repo. With no
+    checkout available (empty layout) the task's declared globs are kept.
+
+    ``scope_failure`` carries the gate checks of a prior attempt that failed
+    only on writable scope while its functional checks passed: the allowlist
+    is repaired (or the offending file reassigned to its owning task among
+    ``sibling_briefs``) instead of re-dispatching the same brief against the
+    same list.
+    """
+    spec = pt.model_dump()
+    writable = [str(g) for g in pt.writable]
+    if repo_layout:
+        derived = deliverable_scope.derive_writable_patterns(
+            repo_layout,
+            deliverable_scope.spec_file_locations(spec),
+            required=deliverable_scope.required_deliverables(spec))
+        if derived:
+            writable = derived
+    forbidden = [str(g) for g in pt.forbidden]
+    if scope_failure is not None and \
+            deliverable_scope.is_scope_only_failure(scope_failure):
+        writable = deliverable_scope.repair_scope_only_failure(
+            {"writable": writable}, scope_failure,
+            siblings=sibling_briefs).writable
     return {
         "schema_version": contracts.SCHEMA_VERSION,
         "objective": pt.objective,
         "acceptance": pt.acceptance,
         "run": pt.run,
-        "writable": pt.writable,
-        "forbidden": pt.forbidden,
+        "writable": writable,
+        "forbidden": forbidden,
         "repo": repo,
         "base_ref": base_ref,
         "max_turns": settings.max_turns,
     }
+
+
+def _wf_workspace(wf) -> str:
+    """The workflow's local checkout path ('' when it has none)."""
+    try:
+        if "workspace_path" in wf.keys():
+            return str(wf["workspace_path"] or "")
+    except AttributeError:  # pragma: no cover - plain dict in tests
+        return str(getattr(wf, "workspace_path", "") or "")
+    return ""
+
+
+def _sibling_briefs(prior, exclude_title: str) -> list[dict]:
+    """Declared scope of the workflow's other tasks, for file reassignment."""
+    out: list[dict] = []
+    for t in prior:
+        if t["title"] == exclude_title:
+            continue
+        try:
+            b = json.loads(t["brief_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(b, dict):
+            out.append({"task_id": t["task_id"],
+                        "writable": b.get("writable") or [],
+                        "forbidden": b.get("forbidden") or []})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Umbrella grouping: issues that trace to the same runtime code path
+# ---------------------------------------------------------------------------
+
+
+def _issue_criteria(issue: dict) -> list[str]:
+    """The acceptance criteria one issue declares (a list or a single string)."""
+    crits = issue.get("acceptance_criteria")
+    if crits is None:
+        crits = issue.get("required_outputs")
+    if crits is None:
+        crits = issue.get("acceptance")
+    if isinstance(crits, str):
+        crits = [crits]
+    if not isinstance(crits, list):
+        return []
+    return [str(c).strip() for c in crits if str(c).strip()]
+
+
+def group_by_code_path(issues: Optional[list[dict]]) -> list[dict]:
+    """The planner's grouping step, made explicit.
+
+    Issues that trace to the same runtime code path are merged into one
+    umbrella workflow carrying the union of their acceptance criteria as a
+    shared acceptance list; issues on distinct code paths are never merged on
+    symptom similarity alone, and an issue that traces to no code path stays
+    on its own. Tracing and path identity are :mod:`clams.planner.criteria`'s
+    (:func:`~clams.planner.criteria.code_path`,
+    :func:`~clams.planner.criteria.same_code_path`): the same file, a symbol
+    anchor inside it, or a package and a module inside it are one code path.
+
+    Group order and member order follow input order. Each umbrella workflow:
+
+    ``code_path``   the traced path ('' for a standalone symptom-only issue)
+    ``title``       the first member's title
+    ``objective``   the first member's objective (falling back to its body)
+    ``acceptance``  the shared criteria: every member's criteria, de-duplicated
+    ``members``     the member titles, in input order
+    """
+    groups: list[dict] = []
+    for issue in issues or []:
+        if not isinstance(issue, dict):
+            continue
+        path = criteria.code_path(issue)
+        target = None
+        if path:
+            for g in groups:
+                if criteria.same_code_path(g["code_path"], path):
+                    target = g
+                    break
+        if target is None:
+            target = {"code_path": path,
+                      "title": str(issue.get("title") or ""),
+                      "objective": str(issue.get("objective")
+                                       or issue.get("body") or ""),
+                      "acceptance": [],
+                      "members": []}
+            groups.append(target)
+        for c in _issue_criteria(issue):
+            if c not in target["acceptance"]:
+                target["acceptance"].append(c)
+        title = str(issue.get("title") or "")
+        if title and title not in target["members"]:
+            target["members"].append(title)
+    return groups
 
 
 def failure_summary(result_json: Optional[str],
@@ -293,6 +419,20 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
     # the planner receives goal + prior results so it does not redo successes)
     prior = repo_tasks.list_tasks(conn, workflow_id)
     prior_ctx = _planner_context(conn, workflow_id, prior, settings, wf)
+    # the repository's actual top-level layout, when a checkout is available:
+    # the composition path derives each task's writable allowlist from it plus
+    # the spec's file locations instead of trusting a generic template
+    repo_layout = deliverable_scope.top_level_layout(_wf_workspace(wf))
+    # a prior attempt that failed ONLY on writable scope (functional checks
+    # passed) is the planner's allowlist mistake: the replan brief for the
+    # same title gets a repaired list, not the same one re-dispatched
+    scope_failures: dict[str, list[dict]] = {}
+    for t in prior:
+        if t["status"] != "failed":
+            continue
+        checks = deliverable_scope.gate_checks(t["result_json"])
+        if deliverable_scope.is_scope_only_failure(checks):
+            scope_failures[t["title"]] = checks
     max_tasks = min(settings.max_plan_tasks, MAX_PLAN_TASKS)
     base_prompt = (prompts.render(conn, "plan",
                                   max_tasks=max_tasks,
@@ -420,10 +560,18 @@ def plan_workflow(conn, claudio_p, settings, workflow_id: str,
         # reconcile keeps task identity and assigns the sequence_index ladder
         # itself, so UNIQUE(workflow_id, sequence_index) / UNIQUE(workflow_id,
         # title) still hold and the workflow cannot stick in 'planning'.
-        planned = [{**pt.model_dump(),
-                    "brief": build_brief(pt, repo, base_ref, settings),
-                    "max_attempts": settings.max_attempts}
-                   for pt in plan.tasks]
+        planned = []
+        for pt in plan.tasks:
+            checks = scope_failures.get(pt.title)
+            planned.append({
+                **pt.model_dump(),
+                "brief": build_brief(pt, repo, base_ref, settings,
+                                     repo_layout=repo_layout,
+                                     scope_failure=checks,
+                                     sibling_briefs=(
+                                         _sibling_briefs(prior, pt.title)
+                                         if checks else None)),
+                "max_attempts": settings.max_attempts})
         # Contention-aware scheduling: before the plan's tasks are written,
         # compare each task's target-file set against the in-flight file sets
         # from the contention store. Overlapping tasks are serialized (moved

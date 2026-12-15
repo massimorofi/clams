@@ -15,6 +15,7 @@ as a dead daemon, and a probe that cannot run is no evidence, not a failure.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -31,12 +32,28 @@ DOWN = "[-] Docker daemon not running"
 CLI_REQUIRED = "[-] docker CLI required"
 
 
-def _bin_dir(tmp_path):
+def _bin_dir(tmp_path, isolated_python=False):
     """An otherwise-empty PATH: python3 (fallback probe) plus the two coreutils
-    clamsctl's preamble needs; deliberately no docker."""
+    clamsctl's preamble needs; deliberately no docker.
+
+    With ``isolated_python``, python3 is a wrapper that runs the interpreter
+    as ``-I -S``: PYTHONPATH, user site and system site are all ignored, so
+    ``clams`` is genuinely unimportable there no matter what the test
+    environment has installed. A bare ``PYTHONPATH=""`` does not achieve
+    that — an installed clams (e.g. an editable install in site-packages)
+    is importable regardless of PYTHONPATH. ``-I`` alone is not enough
+    either: it drops PYTHONPATH and user site but keeps system site; only
+    ``-S`` makes the probe unimportable against a system-wide install.
+    """
     d = tmp_path / "bin"
     d.mkdir()
-    os.symlink(sys.executable, d / "python3")
+    if isolated_python:
+        python3 = d / "python3"
+        python3.write_text("#!/bin/sh\nexec {} -I -S \"$@\"\n".format(
+            shlex.quote(sys.executable)))
+        python3.chmod(0o755)
+    else:
+        os.symlink(sys.executable, d / "python3")
     for tool in ("readlink", "dirname"):
         os.symlink(shutil.which(tool), d / tool)
     return d
@@ -90,17 +107,17 @@ def test_unreachable_docker_host_without_cli_is_reported_down(tmp_path):
     assert DOWN in proc.stderr
 
 
-def _bare_interpreter_imports_clams(bin_dir) -> bool:
-    """Can an interpreter with an empty ``PYTHONPATH`` still import ``clams``?
+def _isolated_interpreter_imports_clams(bin_dir) -> bool:
+    """Can the isolated ``-I -S`` python3 in ``bin_dir`` still import ``clams``?
 
-    The unprobeable-environment case below assumes the fallback probe cannot
-    import ``clams`` when ``PYTHONPATH`` is empty. That holds in a plain
-    checkout, but not where clams is installed into site-packages (e.g. the
-    evidence-gate container's editable install): there the probe runs and the
-    premise is void, so the test must skip rather than fail on the host.
+    The unprobeable-environment case below assumes that probe cannot import
+    ``clams``. The ``-I -S`` wrapper makes that hold even where clams is
+    installed into site-packages (e.g. the evidence-gate container's editable
+    install), but if some environment defeats the isolation the premise is
+    void, so the test must skip rather than fail on the host.
     """
     probe = subprocess.run(
-        [sys.executable, "-c", "import clams"],
+        [str(bin_dir / "python3"), "-c", "import clams"],
         capture_output=True, text=True,
         env={"PATH": str(bin_dir), "PYTHONPATH": ""}, timeout=60,
     )
@@ -108,12 +125,18 @@ def _bare_interpreter_imports_clams(bin_dir) -> bool:
 
 
 def test_unprobeable_environment_is_not_reported_down(tmp_path):
-    """No CLI and an unimportable probe: no evidence, so no fake Docker-down."""
-    bin_dir = _bin_dir(tmp_path)
-    if _bare_interpreter_imports_clams(bin_dir):
-        pytest.skip("this interpreter imports clams even with PYTHONPATH empty "
-                    "(site-packages install); the unimportable-probe premise "
-                    "cannot hold here")
+    """No CLI and an unimportable probe: no evidence, so no fake Docker-down.
+
+    The probe must be unimportable for the right reason: an installed clams
+    is importable even with PYTHONPATH empty, so this bin dir provides a
+    python3 that ignores PYTHONPATH and site-packages entirely. If even the
+    isolated interpreter imports clams, the premise cannot hold here and the
+    case skips rather than fails.
+    """
+    bin_dir = _bin_dir(tmp_path, isolated_python=True)
+    if _isolated_interpreter_imports_clams(bin_dir):
+        pytest.skip("even the isolated -I -S interpreter imports clams here; "
+                    "the unimportable-probe premise cannot hold")
 
     proc = _run(bin_dir, docker_host="tcp://does-not-resolve.invalid:2375",
                 pythonpath="")

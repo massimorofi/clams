@@ -165,6 +165,115 @@ def is_concrete(criterion: str) -> bool:
     return len(norm.split()) >= 3
 
 
+# ---------------------------------------------------------------------------
+# File locations named by the spec
+# ---------------------------------------------------------------------------
+
+#: extensions that mark a bare (top-level) filename as a file location
+_FILE_EXT = (r"py|pyi|md|rst|txt|json|ya?ml|toml|ini|cfg|sql|sh|bash|ts|tsx|"
+             r"js|jsx|mjs|cjs|go|rs|java|rb|php|c|h|cpp|hpp|cs|html|css|csv")
+
+#: a repo-relative path with at least one directory component: plain name
+#: characters only, so globs (``src/**``), URLs (``https://…``) and absolute
+#: paths do not match
+_SLASH_PATH = re.compile(r"(?<![\w./-])((?:[\w.@+-]+/)+[\w.@+-]+)(?![\w/-])")
+
+#: a bare filename carrying a known source/doc extension
+_BARE_FILE = re.compile(rf"(?<![\w./-])([\w.@+-]+\.(?:{_FILE_EXT}))(?![\w-])",
+                        re.IGNORECASE)
+
+
+def file_locations(text: Any) -> list[str]:
+    """The repo-relative file paths a piece of spec text names.
+
+    The composition path uses this to ground a task's writable allowlist in
+    the files its own objective/acceptance/run commands point at.
+    Deliberately conservative: globs, URLs, absolute paths and bare words are
+    not file locations, and anything that survives here is still checked
+    against the repository's actual top-level layout by
+    :func:`clams.planner.deliverable_scope.derive_writable_patterns`.
+    """
+    s = str(text or "")
+    out: list[str] = []
+    for m in _SLASH_PATH.finditer(s):
+        tok = m.group(1).rstrip(".,;:!?")
+        if tok and tok not in out:
+            out.append(tok)
+    for m in _BARE_FILE.finditer(s):
+        tok = m.group(1).rstrip(".,;:!?")
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Runtime code paths traced by the spec
+# ---------------------------------------------------------------------------
+
+#: keys a spec may use to declare outright the runtime code path it traces to
+_CODE_PATH_KEYS = ("code_path", "runtime_path", "root_cause_path")
+
+#: a symbol anchor trailing a file path: ``src/pkg/mod.py::parse``
+_PATH_ANCHOR = re.compile(r"::[\w.<>-]+$")
+
+#: the spec text fields a code path is traced from, in priority order. The
+#: verification surface (acceptance/run) is deliberately excluded: a shared
+#: test command names where work is checked, not the runtime path it traces,
+#: and two unrelated fixes verified by the same suite must not merge.
+_TRACE_FIELDS = ("objective", "body", "symptoms", "description", "title")
+
+
+def _normalize_code_path(raw: Any) -> str:
+    """Repo-relative, anchor-free form of a traced path ('' when there is none)."""
+    p = str(raw or "").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    p = _PATH_ANCHOR.sub("", p)
+    return p.strip("/")
+
+
+def code_path(spec: Any) -> str:
+    """The runtime code path one issue/spec traces to, '' when it traces none.
+
+    An explicit ``code_path``/``runtime_path``/``root_cause_path`` declaration
+    wins; otherwise the first file location named by the spec's own text
+    (objective, body, symptoms, title — via :func:`file_locations`) is the
+    traced path. Text that only describes symptoms traces to nothing: symptom
+    similarity alone is not a code path, and an issue that names no code is
+    never grouped with anything.
+    """
+    if isinstance(spec, str):
+        return _normalize_code_path(spec)
+    if not isinstance(spec, dict):
+        return ""
+    for key in _CODE_PATH_KEYS:
+        declared = _normalize_code_path(spec.get(key))
+        if declared:
+            return declared
+    text = "\n".join(str(spec.get(f) or "") for f in _TRACE_FIELDS)
+    locs = file_locations(text)
+    return _normalize_code_path(locs[0]) if locs else ""
+
+
+def same_code_path(a: Any, b: Any) -> bool:
+    """True when two traced code paths are the same runtime code path.
+
+    Identical paths match, and so does a path naming a package or module the
+    other sits inside (``src/pkg`` and ``src/pkg/mod.py``) or a symbol anchor
+    within the same file (``src/pkg/mod.py::parse`` and ``src/pkg/mod.py``).
+    An empty path — an issue that traces to no code — matches nothing, so two
+    issues with the same symptoms but no code path are *not* on the same code
+    path. A false merge costs more than a missed one, mirroring the rest of
+    this module.
+    """
+    x, y = _normalize_code_path(a), _normalize_code_path(b)
+    if not x or not y:
+        return False
+    if x == y:
+        return True
+    return x.startswith(y + "/") or y.startswith(x + "/")
+
+
 def detect_stacks(workspace: Optional[str]) -> set[str]:
     """The stacks the workspace's files actually evidence."""
     if not workspace:

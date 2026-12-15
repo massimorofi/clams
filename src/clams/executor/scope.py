@@ -73,3 +73,49 @@ def check_scope(changed_files: list[str], writable: list[str],
     violations = [f for f in changed_files
                   if not is_writable(f, writable, forbidden)]
     return (not violations), violations
+
+
+#: The gate/harness code — the modules that *judge* an attempt's work rather
+#: than being the work. A feature task whose diff reaches one of these is not
+#: automatically wrong (the harness does get fixed), but the change must be
+#: deliberate and visible, not something that emerged from retry pressure.
+#: Kept as bare suffixes so a copy under any directory is caught, matching the
+#: ``**/<name>`` forbidden-path spelling the briefs use.
+HARNESS_GATE_FILES: tuple[str, ...] = (
+    "taxonomy.py",
+    "gate_baseline.py",
+    "pre_gate_semantics.py",
+    "executor/runner.py",
+    "executor/evidence.py",
+    "db/repo_attempts.py",
+    "db/repo_tasks.py",
+)
+
+
+def is_harness_file(path: str) -> bool:
+    """True when ``path`` names one of the gate/harness modules.
+
+    Suffix matching on whole path components: ``src/clams/taxonomy.py`` and a
+    root-level ``taxonomy.py`` both flag, while ``test_taxonomy.py`` or
+    ``notexecutor/runner.py`` do not (component-wise compare, not substring).
+    """
+    parts = PurePosixPath(path).parts
+    for harness in HARNESS_GATE_FILES:
+        hparts = PurePosixPath(harness).parts
+        if len(parts) >= len(hparts) and parts[-len(hparts):] == hparts:
+            return True
+    return False
+
+
+def check_harness_scope(changed_files: list[str]) -> tuple[bool, list[str]]:
+    """Returns (ok, flagged) where ``flagged`` lists the changed files that
+    touch gate/harness code.
+
+    Separate from :func:`check_scope` on purpose: writable-globs decide what
+    a task *may* change; this decides what deserves a second look. Callers
+    surface the flagged list (e.g. as an evidence note) so harness edits are
+    deliberate and visible instead of silently riding along with a feature
+    diff.
+    """
+    flagged = [f for f in changed_files if is_harness_file(f)]
+    return (not flagged), flagged
