@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from .. import contracts, prompts
+from .. import contracts, landing, prompts
 from ..bus import Bus, Delivered
 from ..claudio_client import (ChatResponse, ClaudioClient, ClaudioError,
                               ClaudioUnavailable, SessionNotFound)
@@ -322,15 +322,47 @@ class ExecutorRunner:
         of a log line nobody reads.
         """
         sha = ""
+        # #496: check branch ancestry before landing. An integration ref that
+        # is already an ancestor of the base tip means the work landed
+        # already (operator merge, or a re-triggered integrate) — merging
+        # again is a no-op push at best. A ref that does not contain the
+        # current base tip is stale: the landing will be a real merge (and
+        # may conflict), which the log line below makes visible instead of
+        # letting it surface only as a conflict alert later. The check is
+        # best-effort: an unresolvable ref must not block the merge attempt.
         try:
-            sha = self.wt.merge_to_base(msg.repo, msg.integration_branch,
-                                        msg.base_ref)
-            ok, detail = True, sha[:10]
-        except Exception as exc:  # noqa: BLE001
-            log.warning("workflow %s: merge into %s failed: %s",
-                        msg.workflow_id, msg.base_ref, exc)
-            ok, detail = False, str(exc)[:600]
-        if ok and getattr(self.s, "cleanup_merged_branches", False):
+            status = landing.branch_ancestry_status(
+                self.wt.repo_dir(msg.repo), msg.integration_branch,
+                msg.base_ref)
+        except Exception:  # noqa: BLE001
+            status = landing.BRANCH_UNKNOWN
+        if status == landing.BRANCH_ALREADY_LANDED:
+            log.info("workflow %s: %s already landed on %s; nothing to merge",
+                     msg.workflow_id, msg.integration_branch, msg.base_ref)
+            ok, detail = True, f"already landed on {msg.base_ref}"
+            # The base tip is the cleanup anchor the real merge would have
+            # returned: task branches merged into it are still litter to
+            # delete, so the no-op path must not skip branch cleanup.
+            try:
+                sha = landing.base_tip(self.wt.repo_dir(msg.repo),
+                                       msg.base_ref) or ""
+            except Exception:  # noqa: BLE001
+                sha = ""
+        else:
+            if status == landing.BRANCH_STALE:
+                log.warning("workflow %s: %s is stale against %s (base moved "
+                            "ahead); landing will be a merge, not a ff",
+                            msg.workflow_id, msg.integration_branch,
+                            msg.base_ref)
+            try:
+                sha = self.wt.merge_to_base(msg.repo, msg.integration_branch,
+                                            msg.base_ref)
+                ok, detail = True, sha[:10]
+            except Exception as exc:  # noqa: BLE001
+                log.warning("workflow %s: merge into %s failed: %s",
+                            msg.workflow_id, msg.base_ref, exc)
+                ok, detail = False, str(exc)[:600]
+        if ok and sha and getattr(self.s, "cleanup_merged_branches", False):
             # The workflow landed on the base branch; its pushed task
             # branches are now merged litter (their commits and shas live
             # on the base branch and in the attempt history). Best-effort:

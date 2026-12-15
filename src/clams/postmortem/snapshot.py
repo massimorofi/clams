@@ -20,6 +20,8 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence
 
+from ..landing import RESOLUTION_KIND
+
 #: written into every truncation record and into the snapshot's marker field
 TRUNCATION_MARKER = "[TRUNCATED]"
 
@@ -187,6 +189,45 @@ def _record_truncation(snap: Snapshot, *, scope: str, collection: str,
     })
 
 
+def _merge_landing_context(conn: sqlite3.Connection, workflow_id: str,
+                           plan_raw: Any, budget: SnapshotBudget
+                           ) -> Optional[dict]:
+    """#511: conflicted files + resolution summary for a merge-landing
+    workflow (one whose plan carries the deterministic resolution marker).
+
+    The conflicted files live on the *source* workflow's conflict event (the
+    merge that failed); the resolution summary is the resolution workflow's
+    own recorded task result. Returns None for every other workflow so the
+    snapshot shape does not change for them.
+    """
+    plan = _loads(plan_raw, None)
+    if not isinstance(plan, dict) or plan.get("deterministic") != RESOLUTION_KIND:
+        return None
+    source = str(plan.get("source_workflow") or "")
+    conflicted: list = []
+    if source:
+        for e in _select(
+                conn,
+                "SELECT data FROM events WHERE scope='workflow' AND ref=? "
+                "AND data IS NOT NULL ORDER BY event_id ASC", [source]):
+            d = _loads(e["data"], None)
+            if isinstance(d, dict) and d.get("conflicted"):
+                conflicted = list(d["conflicted"])
+    summary = ""
+    task_rows = _select(
+        conn,
+        "SELECT result_json FROM tasks WHERE workflow_id=? "
+        "ORDER BY sequence_index DESC, task_id DESC", [workflow_id])
+    if task_rows:
+        summary = _clip(
+            json.dumps(_loads(task_rows[0]["result_json"], {}),
+                       default=str, sort_keys=True),
+            budget.max_field_chars)
+    return {"source_workflow": source,
+            "conflicted_files": conflicted[:50],
+            "resolution_summary": summary}
+
+
 def _select(conn: sqlite3.Connection, sql: str,
             params: Sequence[Any] = ()) -> list[dict]:
     """The one and only SQL entry point: SELECT-only by construction here."""
@@ -227,13 +268,13 @@ def build_snapshot(
     rows = _select(
         conn,
         "SELECT workflow_id, project_id, source, gh_issue_number, goal, status, "
-        "replans, created_at, updated_at FROM workflows "
+        "replans, plan_json, created_at, updated_at FROM workflows "
         f"WHERE workflow_id IN ({marks}) "
         "ORDER BY updated_at DESC, created_at DESC, workflow_id ASC",
         ids)
     for r in rows:
         wf = str(r["workflow_id"])
-        _add(snap, ref_workflow(wf), {
+        record = {
             "kind": "workflow",
             "workflow_id": wf,
             "project_id": r["project_id"],
@@ -244,7 +285,15 @@ def build_snapshot(
             "replans": r["replans"],
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
-        })
+        }
+        # #511: a merge-landing workflow carries what the merge fought
+        # (conflicted files, recovered from the source workflow's conflict
+        # event) and how it ended (the resolution task's recorded result) —
+        # neither is recoverable from the resolution's own task rows.
+        ml = _merge_landing_context(conn, wf, r["plan_json"], budget)
+        if ml is not None:
+            record["merge_landing"] = ml
+        _add(snap, ref_workflow(wf), record)
 
     # --- tasks -----------------------------------------------------------
     task_rows = _select(

@@ -5,7 +5,7 @@ import json
 import logging
 from typing import Optional
 
-from .. import contracts, fixgate
+from .. import contracts, fixgate, landing, prompts
 from ..db import (repo_alerts, repo_events, repo_executors, repo_outbox,
                   repo_questions, repo_tasks, repo_workflows)
 from ..db.conn import immediate
@@ -774,8 +774,28 @@ def _recover_conflict(conn, workflow_id: str) -> tuple[Optional[list[str]], str]
 
 
 #: plan_json marker for pre-planned workflows whose replan must bypass the
-#: LLM (see _resolution_plan and plan._deterministic_replan).
-RESOLUTION_KIND = "merge_conflict_resolution"
+#: LLM (see _resolution_plan and plan._deterministic_replan). The constant
+#: lives in clams.landing so the postmortem snapshot recognises merge-landing
+#: workflows without importing the planner (#511).
+RESOLUTION_KIND = landing.RESOLUTION_KIND
+
+
+def _source_gate_commands(conn, workflow_id: str) -> list[str]:
+    """#510: the gate commands the source workflow's tasks were verified
+    with. The resolution merge must keep passing them — a conflict
+    resolution that lands code the source workflow's own gates would
+    reject is a regression the merge smuggled in. Order preserved,
+    duplicates dropped."""
+    cmds: list[str] = []
+    for t in repo_tasks.list_tasks(conn, workflow_id):
+        try:
+            brief = json.loads(t["brief_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        for c in brief.get("run") or []:
+            if c and c not in cmds:
+                cmds.append(c)
+    return cmds
 
 
 def _resolution_plan(conn, workflow_id: str, wf, settings,
@@ -813,12 +833,33 @@ def _resolution_plan(conn, workflow_id: str, wf, settings,
         f"exists in the shared clone. Resolve every conflict preserving "
         f"BOTH sides' intent: the base branch moved and this workflow's "
         f"gate-passed work must survive; read the conflicted hunks instead "
-        f"of picking a side blindly. After resolving, `git add` the files "
-        f"and `git commit --no-edit` to conclude the merge. Do not push, do "
-        f"not rebase, do not squash.")
+        f"of picking a side blindly. Scalar-field tie-break policy: "
+        f"{prompts.SCALAR_TIEBREAK_POLICY}. Test-runnability requirement: "
+        f"{prompts.CONFLICT_TESTS_RUNNABLE_REQUIREMENT}. After resolving, "
+        f"`git add` the files and `git commit --no-edit` to conclude the "
+        f"merge. Do not push, do not rebase, do not squash.")
     acceptance = (
         f"HEAD has {integ} as an ancestor, no conflict markers remain "
-        f"anywhere in the tree, and the worktree is clean.")
+        f"anywhere in the tree, and the worktree is clean. Every test file "
+        f"the resolution touched stays runnable and collected, and the "
+        f"workflow is complete only once this work has landed on "
+        f"`{base_ref}` — an ancestor check of the merged branch against the "
+        f"base tip, not merely a gate pass on this side branch.")
+    run = [
+        f"git merge-base --is-ancestor {integ} HEAD",
+        "! grep -rIl '^<<<<<<< ' . --exclude-dir=.git",
+    ]
+    # #510: the resolution must keep the source workflow's own gates green,
+    # otherwise the merge lands code that never passed verification.
+    for cmd in _source_gate_commands(conn, workflow_id):
+        if cmd not in run:
+            run.append(cmd)
+    # #509: a conflict that touches package.json must end with a runnable
+    # manifest: the lockfile has to cover every declared dependency (the
+    # deterministic hotspot merge can otherwise union two sides into a
+    # manifest no lockfile can install).
+    if any(str(f).endswith("package.json") for f in (conflicted or [])):
+        run.append(landing.LOCKFILE_SCRIPT_CHECK_COMMAND)
     brief = {
         "objective": objective,
         "acceptance": acceptance,
@@ -826,10 +867,7 @@ def _resolution_plan(conn, workflow_id: str, wf, settings,
         "base_ref": base_ref,
         "writable": ["**"],
         "forbidden": [".env", "**/*.db"],
-        "run": [
-            f"git merge-base --is-ancestor {integ} HEAD",
-            "! grep -rIl '^<<<<<<< ' . --exclude-dir=.git",
-        ],
+        "run": run,
     }
     entry = {
         "title": goal,

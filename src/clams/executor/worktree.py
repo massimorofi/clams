@@ -278,16 +278,20 @@ class WorktreeManager:
             _run(["git", "remote", "set-url", "origin", clean], cwd=d)
 
     def fetch(self, repo: str) -> None:
-        """Fetch refs and fast-forward the clone's checked-out base branch.
+        """Fetch the base branch into its remote-tracking ref (#500).
 
-        ``fetch`` never updates a checked-out branch, and the clone's checkout
-        is exactly the base branch (``main``) — so the local tip froze at clone
-        time and every worktree cut from ``main`` inherited a stale base. Live
-        finding: the env-parity fix on main could never reach a retried task
-        (#209/#191/#206 all blocked with the fix already merged). Fast-forward
-        the checked-out branch onto its remote tip when the remote is a strict
-        descendant; a dirty or diverged checkout is left alone (best-effort:
-        seeding then proceeds from whatever local ref exists).
+        The refresh lands on ``refs/remotes/origin/<branch>`` — the ref
+        ``fetch`` is *allowed* to move — and the clone's checked-out branch
+        is deliberately left alone. The earlier design fast-forwarded the
+        checkout onto its remote tip, but that mutated a working tree the
+        clone does not own: a dirty or diverged checkout (a rogue agent
+        editing the clone directly) made ``merge --ff-only`` refuse and
+        silently re-froze the base tip, and the merge itself could clobber
+        agent scratch state. Consumers never read the local branch tip
+        directly: ``resolve_seed`` prefers the fetched remote tip, and
+        ``merge_to_base``/``pre_land_conflicts`` start from
+        ``origin/<base_ref>`` — so the remote-tracking ref carries the same
+        freshness guarantee without touching any checkout.
         """
         clone = self.repo_dir(repo)
         try:
@@ -296,12 +300,10 @@ class WorktreeManager:
             log.warning("fetch failed for %s: %s", repo, exc)
             return
         # An agent that ran `git merge` inside the clone itself and abandoned
-        # it leaves MERGE_HEAD + a conflicted index, which makes the ff-only
-        # below refuse — silently re-freezing the local base tip at the
-        # stale-seed bug fix 1 was meant to kill (live finding: #191
-        # resolution agents poisoned the clone twice). The clone checkout is
-        # scratch state (the real refs live on origin), so abort the
-        # abandoned merge and let the fast-forward proceed.
+        # it leaves MERGE_HEAD + a conflicted index. Nothing fast-forwards the
+        # checkout anymore (#500), but a poisoned clone still must not leak
+        # into worktree operations, so the abandoned merge is aborted (live
+        # finding: #191 resolution agents poisoned the clone twice).
         try:
             mp = _run(["git", "rev-parse", "--git-path", "MERGE_HEAD"],
                       cwd=clone).strip()
@@ -312,41 +314,24 @@ class WorktreeManager:
                 _run(["git", "merge", "--abort"], cwd=clone)
         except GitError:
             pass
-        head = ""
-        try:
-            head = _run(["git", "symbolic-ref", "--short", "HEAD"],
-                        cwd=clone).strip()
-            local = self._ref_sha(clone, f"refs/heads/{head}")
-            remote = self._ref_sha(clone, f"refs/remotes/origin/{head}")
-            if remote and remote != local and (
-                    local is None
-                    or self._is_ancestor(clone, local, remote)):
-                _run(["git", "merge", "--ff-only", f"origin/{head}"], cwd=clone)
-                log.info("clone %s: fast-forwarded %s to the remote tip",
-                         repo, head)
-        except GitError as exc:
-            # detached HEAD (symbolic-ref fails) or a dirty/diverged checkout
-            # (merge --ff-only refuses): leave the local ref as it is
-            log.warning("fast-forward of %s (%s) failed: %s",
-                        head or "HEAD", repo, exc)
 
     def resolve_seed(self, repo: str, base_ref: str) -> str:
         """The commit a new worktree must branch from: the *current* HEAD of
         ``base_ref``, not whatever the clone's local ref happens to hold.
 
-        ``fetch`` fast-forwards only the clone's checked-out branch, and only
-        while its working tree lets it — a dirty checkout whose incoming
-        commits touch the same files, or a base branch the clone does not
-        have checked out, leaves the local ref behind the remote tip. A
-        worktree cut from that stale ref silently starts from an old commit:
-        files already merged to the branch are missing for the agent and its
-        gate, and every successor inherits the gap. When the fetched remote
-        tip is a strict descendant of the local ref, seed from the remote
-        tip; a diverged or local-only ref is left alone (retry seeds,
-        integration refs, and the diverged-clone contract all rely on the
-        local tip winning). Anything that is not a plain branch name (a SHA,
-        a tag, a task branch) falls back to its own resolution, and an
-        unresolvable ref is returned verbatim so ``worktree add`` reports it.
+        ``fetch`` refreshes only the remote-tracking refs (#500), so the
+        clone's local branch tip can lag the remote — a base branch the clone
+        does not have checked out always lags, and a dirty checkout used to
+        freeze it further under the old fast-forward scheme. A worktree cut
+        from a stale local ref silently starts from an old commit: files
+        already merged to the branch are missing for the agent and its gate,
+        and every successor inherits the gap. When the fetched remote tip is
+        a strict descendant of the local ref, seed from the remote tip; a
+        diverged or local-only ref is left alone (retry seeds, integration
+        refs, and the diverged-clone contract all rely on the local tip
+        winning). Anything that is not a plain branch name (a SHA, a tag, a
+        task branch) falls back to its own resolution, and an unresolvable
+        ref is returned verbatim so ``worktree add`` reports it.
         """
         clone = self.repo_dir(repo)
         local = self._ref_sha(clone, f"refs/heads/{base_ref}")

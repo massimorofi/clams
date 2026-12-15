@@ -17,7 +17,7 @@ import json
 import logging
 import sqlite3
 
-from .. import contracts
+from .. import contracts, landing
 from ..db import (repo_attempts, repo_events, repo_outbox, repo_skills,
                   repo_tasks, repo_workflows)
 from ..db.conn import immediate, utcnow_s
@@ -333,6 +333,21 @@ def dispatch_ready(conn, bus, settings) -> list[str]:
                     f"writable-glob gate rejected task before dispatch: "
                     f"{scope.reason}")
             continue
+        # File contention warning (#512): if another in-flight workflow's
+        # live tasks declare writable globs that could touch the same files,
+        # warn the planner *before* this task starts editing — overlapping
+        # concurrent edits are the raw material for the merge conflicts the
+        # landing track then has to resolve. Warning only, never a block:
+        # the merge-time conflict path stays the arbiter.
+        try:
+            cand_globs = json.loads(row["brief_json"] or "{}").get(
+                "writable", [])
+        except (TypeError, ValueError):
+            cand_globs = []
+        if cand_globs:
+            with immediate(conn):
+                landing.warn_planner_contention(conn, row["workflow_id"],
+                                                cand_globs)
         with immediate(conn):
             claimed = repo_tasks.claim_for_dispatch(conn, task_id,
                                                     settings.lease_dispatch_s)

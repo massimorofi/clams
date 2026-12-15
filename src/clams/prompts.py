@@ -58,6 +58,28 @@ TEST_REQUIREMENT = ("add tests covering the change and run them before "
 TASK_REQUIREMENTS = (f"Two requirements apply to every implementation task: "
                      f"(1) {COMMIT_REQUIREMENT}; (2) {TEST_REQUIREMENT}.")
 
+#: #505: the merge-conflict-resolution brief must demand that resolving a
+#: conflict never silently breaks the suite: a touched test file that stops
+#: being collected passes every gate while testing nothing. Single source of
+#: the wording — the planner's resolution brief (#505) and the planning
+#: prompt's task-spec bullet render this text, nothing restates it elsewhere.
+CONFLICT_TESTS_RUNNABLE_REQUIREMENT = (
+    "every test file you touch must stay runnable and collected: after "
+    "resolving, `python -m pytest --collect-only <file>` must list that "
+    "file's tests — a test file that silently stops being collected is a "
+    "regression no gate can see")
+
+#: #508: deterministic tie-break for a scalar field both merge sides
+#: changed, so resolution is a rule, not a coin flip. Same single-source
+#: pattern as the requirement above.
+SCALAR_TIEBREAK_POLICY = (
+    "when both sides changed the same scalar field (a version string, a "
+    "single value), keep the base branch's value — the base is the "
+    "integration point and its value already passed review; apply the "
+    "incoming side only where the base did not change the field. "
+    "Dependency maps merge key-by-key under the same rule, so additions "
+    "from both sides survive")
+
 PLAN_DEFAULT = """You are Clams' planning agent. Turn the goal into the smallest \
 complete, testable plan that can be executed in the repository below.
 
@@ -87,7 +109,13 @@ For each task:
   together when they form one deliverable.
 - Make the objective concrete and the acceptance criterion observable and
   objectively checkable. Avoid criteria such as “works” or “is high
-  quality” without a measurable check.
+  quality” without a measurable check. A workflow whose tasks change files
+  is complete only once the work has landed on the base branch: the final
+  task's acceptance must state that the branch is an ancestor of the base
+  tip (landed on main), not merely that the gate passed on a side branch.
+  When a task resolves merge conflicts, its acceptance must additionally
+  require that every touched test file stays runnable and collected and
+  that scalar-field conflicts follow the base-branch tie-break policy.
 - Include at least one non-empty verification command in `run`. Clams runs
   each command after the agent finishes; a zero exit status is the pass
   condition, and empty output is allowed. Do not hide failures with
