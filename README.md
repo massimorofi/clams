@@ -25,6 +25,7 @@ documents): [doc/index.md](doc/index.md).
 | [clamsctl reference](doc/clamsctl.md) | Every operator command and its parameters, the in-container `clams` CLI, control commands via the API |
 | [System architecture](doc/system_architecture.md) | Current Compose topology, container roles, executor layers, communication paths, and persistent volumes |
 | [Deployment & state machines](doc/deployment.md) | Docker topology, services, volumes, healthchecks, scaling, **workflow & task state machines**, leases, watchdog, worktree + merged task branch cleanup, operations |
+| [Workflow status lifecycle](doc/workflow-statuses.md) | The workflow status vocabulary and state machine: `needs_landing`/`landed`/`done`, operator commands, and what "terminal" really means |
 | [GitHub setup](doc/github.md) | Token/credential scopes, Projects V2 kanban board setup, intake gestures, projection rules, pushed task branches and merged task branch deletion |
 | [Workflow recovery runbook](doc/workflow-recovery.md) | Recovering a blocked/failed workflow with one `recover` command: orphan + stale-success sweeps, replan from the last successful step, idempotency & audit trail |
 | [Workflow memory](doc/workflow-memory.md) | Two-tier workflow context, `per_task`/`per_workflow` sessions and workspaces, budget accounting and project memory |
@@ -131,7 +132,7 @@ src/clams/
   executor/  runner · worktree · evidence · scope
   api/       app · sse · auth · context_api
 frontend/    Vite + React + TS + Tailwind + TanStack Query · e2e/ Playwright
-scripts/     gen_env_example.py (.env.example parity)
+scripts/     gen_env_example.py (.env.example parity) · docs_check.sh (doc link & index checker)
 docker/      claudio-exec/Dockerfile (executor agent image with pytest)
 tests/       unit · contract · integration · chaos
 doc/        index · quickstart · clamsctl · deployment · github ·
