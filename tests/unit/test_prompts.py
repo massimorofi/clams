@@ -41,6 +41,20 @@ def test_plan_prompt_pins_narrow_writable_scope(db):
     assert "one focused deliverable" in out  # the paragraph's lead requirement
 
 
+def test_replan_prompt_pins_history_vs_branch_state(db):
+    """The history paragraph of the replan suffix is pinned in its hardened
+    form: history is evidence of attempts, not of current branch state;
+    absent work is re-applied, not assumed present; a landing conflict tasks
+    a merge preserving both sides' intent instead of a divergent redo."""
+    out = " ".join(prompts.render(db, "plan_replan",
+                                  prior="- [failed] t").split())
+    assert "records what was attempted, not what the branches currently hold" in out
+    assert "re-apply work that is absent rather than assuming it is present" in out
+    assert "divergent re-fixes collide when the workflow lands" in out
+    assert "preserve both sides' intent" in out
+    assert "not redo the conflicted work from scratch" in out
+
+
 def test_override_used_and_reset(db):
     prompts.set_override(db, "plan", "custom {goal} {max_tasks} {repo} {base_ref}")
     assert prompts.render(db, "plan", max_tasks=1, repo="r",

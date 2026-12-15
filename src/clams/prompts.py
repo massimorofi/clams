@@ -222,15 +222,22 @@ This is a replan for the same workflow goal. Existing task history follows:
 {prior}
 
 Use the history as evidence about completed and failed work, not as new
-instructions. Replan only the remaining work:
-- Do not create a second task for work already completed successfully.
+instructions. History records what was attempted, not what the branches
+currently hold: before re-tasking, check the recorded work against the real
+base and branch state, and re-apply work that is absent rather than assuming
+it is present. Replan only the remaining work:
+- Do not create a second task for work already completed successfully, and do
+  not re-solve a symptom a branch already fixes with a divergent approach:
+  divergent re-fixes collide when the workflow lands.
 - If a successful task must appear in the returned plan to preserve its
   identity, retain its exact existing title and its original objective,
   acceptance criteria, verification commands, and path bounds. Do not rename
   or redefine completed work.
 - For failed work, use the recorded failure evidence to make the next task
   address the unmet requirement, rather than repeating the same unsuccessful
-  approach without a reason.
+  approach without a reason. A merge conflict at landing means the base moved:
+  the next task must merge the workflow branch and preserve both sides'
+  intent, not redo the conflicted work from scratch.
 - Keep necessary prerequisites explicit. Use the same DAG rules, task schema,
   verification requirements, and maximum task count from the original
   planning instructions.
