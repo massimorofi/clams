@@ -8,7 +8,9 @@ import { TaskDrawer } from './TaskDrawer';
 import { useCommand } from '../commands';
 import type { RecoveryPreview, TaskSummary, WorkflowDetail } from '../types';
 
-const TERMINAL_WF = new Set(['done', 'failed', 'cancelled']);
+/** 'landed' is terminal (work proven on the base branch); 'needs_landing' is
+ * not — a landing follow-up is still pending for it. */
+const TERMINAL_WF = new Set(['done', 'landed', 'failed', 'cancelled']);
 /** Statuses the backend will accept a `replan` for (planner/commands.py). */
 const REPLANNABLE = new Set(['failed', 'blocked', 'review', 'running']);
 /** Statuses the backend will accept an operator `retry` (recovery) for. */

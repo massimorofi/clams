@@ -8,9 +8,13 @@ import { DeploymentServiceHealthPanel } from './DeploymentServiceHealth';
 
 /**
  * Workflow statuses that still occupy the pipeline. Anything else (done,
- * failed, cancelled) is terminal and no longer counts as "active".
+ * landed, failed, cancelled) is terminal and no longer counts as "active".
+ * 'landed' is the strongest terminal state — the work is proven on the base
+ * branch and its issue is closed. 'needs_landing' deliberately stays active:
+ * the work is green but not yet on main, and the planner keeps a landing
+ * follow-up task pending for it.
  */
-const TERMINAL_WF = new Set(['done', 'failed', 'cancelled']);
+const TERMINAL_WF = new Set(['done', 'landed', 'failed', 'cancelled']);
 /** Task statuses that mean an agent is actually burning cycles right now. */
 const RUNNING_TASK = new Set(['running']);
 
@@ -131,7 +135,7 @@ export function OverviewView({
 
   const recent = useMemo(() => {
     // Overview panel shows only currently active/running workflows: terminal
-    // ones (done, failed, cancelled) are excluded here. The dedicated
+    // ones (done, landed, failed, cancelled) are excluded here. The dedicated
     // Workflows tab keeps the full list and its own status filter.
     const all = [...(workflows ?? [])]
       .filter((w) => !TERMINAL_WF.has(w.status))
@@ -196,9 +200,9 @@ export function OverviewView({
           label="Active workflows"
           value={activeWorkflows}
           tone="text-sky-600 dark:text-sky-400"
-          hint={`of ${all.length} total · excludes done / failed / cancelled`}
+          hint={`of ${all.length} total · excludes done / landed / failed / cancelled`}
           infoTitle="Active runs"
-          info="Workflows still occupying the pipeline — intake, planning, running, review, blocked or paused. Terminal runs (done, failed, cancelled) are excluded."
+          info="Workflows still occupying the pipeline — intake, planning, running, review, needs_landing, blocked or paused. Terminal runs (done, landed, failed, cancelled) are excluded."
         />
         <Kpi
           label="Running tasks"

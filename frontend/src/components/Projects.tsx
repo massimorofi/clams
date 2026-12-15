@@ -13,8 +13,10 @@ const inputCls =
   'text-slate-800 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-800 ' +
   'dark:text-slate-100';
 
-/** Workflow statuses that no longer occupy the pipeline. */
-const TERMINAL_WF = new Set(['done', 'failed', 'cancelled']);
+/** Workflow statuses that no longer occupy the pipeline. 'landed' is terminal
+ * (work proven on the base branch); 'needs_landing' stays active — a landing
+ * follow-up task is still pending for it. */
+const TERMINAL_WF = new Set(['done', 'landed', 'failed', 'cancelled']);
 
 /** `enabled` arrives as 0/1 from SQLite, true/false from a config payload. */
 export function isEnabled(p: Project): boolean {
