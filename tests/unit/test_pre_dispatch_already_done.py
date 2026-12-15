@@ -1,4 +1,4 @@
-"""Pre-dispatch already-done detector (clams.executor.pre_dispatch — #332, #431).
+"""Pre-dispatch already-done detector (clams.executor.pre_dispatch — #332, #431, #528).
 
 Ported from test/pre-dispatch-already-done.test.ts (the TS file is never
 collected by pytest; this is the real suite for this module).
