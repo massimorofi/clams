@@ -15,6 +15,7 @@ as a dead daemon, and a probe that cannot run is no evidence, not a failure.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -31,12 +32,28 @@ DOWN = "[-] Docker daemon not running"
 CLI_REQUIRED = "[-] docker CLI required"
 
 
-def _bin_dir(tmp_path):
+def _bin_dir(tmp_path, isolated_python=False):
     """An otherwise-empty PATH: python3 (fallback probe) plus the two coreutils
-    clamsctl's preamble needs; deliberately no docker."""
+    clamsctl's preamble needs; deliberately no docker.
+
+    With ``isolated_python``, python3 is a wrapper that runs the interpreter
+    as ``-I -S``: PYTHONPATH, user site and system site are all ignored, so
+    ``clams`` is genuinely unimportable there no matter what the test
+    environment has installed. A bare ``PYTHONPATH=""`` does not achieve
+    that — an installed clams (e.g. an editable install in site-packages)
+    is importable regardless of PYTHONPATH. ``-I`` alone is not enough
+    either: it drops PYTHONPATH and user site but keeps system site; only
+    ``-S`` makes the probe unimportable against a system-wide install.
+    """
     d = tmp_path / "bin"
     d.mkdir()
-    os.symlink(sys.executable, d / "python3")
+    if isolated_python:
+        python3 = d / "python3"
+        python3.write_text("#!/bin/sh\nexec {} -I -S \"$@\"\n".format(
+            shlex.quote(sys.executable)))
+        python3.chmod(0o755)
+    else:
+        os.symlink(sys.executable, d / "python3")
     for tool in ("readlink", "dirname"):
         os.symlink(shutil.which(tool), d / tool)
     return d
@@ -91,8 +108,14 @@ def test_unreachable_docker_host_without_cli_is_reported_down(tmp_path):
 
 
 def test_unprobeable_environment_is_not_reported_down(tmp_path):
-    """No CLI and an unimportable probe: no evidence, so no fake Docker-down."""
-    proc = _run(_bin_dir(tmp_path), docker_host="tcp://does-not-resolve.invalid:2375",
+    """No CLI and an unimportable probe: no evidence, so no fake Docker-down.
+
+    The probe must be unimportable for the right reason: an installed clams
+    is importable even with PYTHONPATH empty, so this bin dir provides a
+    python3 that ignores PYTHONPATH and site-packages entirely.
+    """
+    proc = _run(_bin_dir(tmp_path, isolated_python=True),
+                docker_host="tcp://does-not-resolve.invalid:2375",
                 pythonpath="")
 
     assert proc.returncode != 0
