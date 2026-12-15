@@ -10,6 +10,7 @@ Every top-level page here is linked from this index (checked by
 | [overview.md](overview.md) | The functional purpose of Clams and its core functionalities: intake, planning, execution, evidence gates, landing, supervision, memory, channels, and the five enforced invariants. |
 | [workflow-state-machine.md](workflow-state-machine.md) | Every workflow state, every transition and its trigger, the operator commands, and the implementation strategy — with a Mermaid state diagram. |
 | [design-rationale.md](design-rationale.md) | How Clams fosters autonomous end-to-end agentic development, and the design choices that make it autonomous, reliable, and easy to recover from failures. |
+| [product-lifecycle.md](product-lifecycle.md) | Practical end-to-end guide: create the GitHub repo and Projects V2 board, register the Clams project, feed the backlog, move items to Ready, and exactly what happens to the issues while work is in flight — with a lifecycle diagram. |
 
 ## Relationship to `doc/`
 
