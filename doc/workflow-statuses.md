@@ -17,9 +17,9 @@ stateDiagram-v2
     review --> done: green · nothing produced
     review --> needs_landing: green · changes, not on main
     review --> landed: green · clean merge at completion
-    needs_landing --> landed: integrate ok (merged / already on main)
-    done --> landed: integrate ok (legacy done re-triggered)
-    done --> needs_landing: integrate merge conflicted
+    needs_landing --> landed: landing follow-up ok (merged / already on main)
+    done --> landed: ⚠ operator integrate · legacy repair only
+    done --> needs_landing: ⚠ operator integrate · conflict
     review --> failed: fix gate rejects · all-offenders-cancelled (#316)
     review --> blocked: stranded work · replans exhausted
     review --> cancelled: every required task cancelled
@@ -32,7 +32,29 @@ stateDiagram-v2
 ```
 
 The same graph is rendered in the UI: **Overview → "Active workflows" info
-(ⓘ) → Status graph**.
+(ⓘ) → Status graph**. Solid arrows are automatic (planner/executor); dashed
+arrows are operator commands.
+
+### Is `done` really terminal?
+
+Yes — **for the automatic pipeline**. Nothing the planner or executor does on
+its own ever moves a workflow out of `done`. The two outgoing edges from
+`done` in the diagram are dashed because they fire only when an operator
+sends an `integrate` command to a workflow that is already `done`.
+
+That path exists for one historical reason: workflows that finished **before
+the landing states existed** were marked `done` even when their work was
+actually merged. Re-running `integrate` on them proves the branch is on the
+base branch and repairs the record to `landed` (this is exactly how 143
+legacy workflows were backfilled on 2026-12-15). A workflow that reaches
+`done` today genuinely produced no changes — there is nothing to land — so
+`integrate` on it is a no-op repair at worst. Going forward, any green
+workflow **with** changes ends in `needs_landing` or `landed`, never `done`.
+
+The same logic applies to the other dashed edges: `failed`/`blocked` are
+terminal for the automatic pipeline, but operator `replan`/`recover`/`retry`
+can deliberately re-open them. Terminal means "the machine is done with it",
+not "nothing can ever touch it again".
 
 ## Statuses
 
@@ -43,12 +65,17 @@ The same graph is rendered in the UI: **Overview → "Active workflows" info
 | `running` | active | tasks dispatched to executors |
 | `review` | active | all tasks terminal; outcome classification + gate running |
 | `needs_landing` | **active** | green, changes produced, **not proven on the base branch** — a landing follow-up task is pending |
-| `done` | terminal | green, but nothing was produced (nothing to land) |
+| `done` | terminal | green, but nothing was produced (nothing to land); only an operator `integrate` can re-open it, and only to repair legacy records |
 | `landed` | terminal | green **and proven on the base branch**; merge commit recorded, issue closed |
-| `failed` | terminal | fix-verification gate rejected the evidence, or required tasks failed with no recovery |
-| `blocked` | terminal-ish | stranded work (question expiry, replans exhausted); operator can retry/recover |
+| `failed` | terminal | fix-verification gate rejected the evidence, or required tasks failed with no recovery; operator can replan/recover |
+| `blocked` | terminal | stranded work (question expiry, replans exhausted); operator can retry/recover |
 | `cancelled` | terminal | operator cancel, or every required task ended cancelled |
-| `paused` | legacy | orchestrator-level pause is a **runtime flag** (`repo_runtime.KEY_PAUSED`), not a per-workflow status; kept in the vocabulary for schema compatibility |
+
+"Terminal" here means **no automatic exit** — the planner/executor never
+moves a workflow out of it on its own. Operator commands (`replan`,
+`recover`, `retry`, `integrate`) can deliberately re-open terminal states;
+those are the dashed edges in the diagram.
+| `paused` | vestigial | **no code path ever assigns it**; orchestrator pause is a runtime flag (`repo_runtime.KEY_PAUSED`). Kept in `WF_STATUSES` and the DB CHECK for schema compatibility; read only as a skip-guard in `review_workflow` (`review.py:377`) |
 
 The three green outcomes (`done`, `landed`, `needs_landing`) are all
 successes — only their landing state differs
@@ -102,6 +129,7 @@ path used by the 2026-12-15 backfill of 143 legacy workflows.
 | `retry` (task) | parent `blocked` | task re-queued, parent → `running` (`commands.py:110-124`) |
 | `integrate` | `done`, `needs_landing` | enqueue `WorkflowIntegrate`; status changes only via the `workflow.integrated` event (`commands.py` `_integrate` ~:347) |
 | `cancel` | any (no precondition) | non-terminal tasks reconciled/cancelled, workflow → `cancelled` |
+| `apply_plan` | `failed`, `blocked`, `review`, `running` | installs an operator-approved plan and moves the workflow straight to `running` via `set_plan` (`commands.py:478-479,517`) |
 | `pause` / `resume` | — | runtime-level flag only; **no workflow status change** |
 
 ### Automatic reopen
@@ -113,11 +141,21 @@ path used by the 2026-12-15 backfill of 143 legacy workflows.
 ## Task-level statuses (context)
 
 Workflow status is derived from task outcomes (`TaskOutcome = success |
-failed | needs_input`, `contracts.py:25`). Task rows walk
-`pending → ready → dispatched → running → {success | failed | blocked |
-cancelled | waiting_input}`; lease expiry, watchdog requeues, the
-needs_input/approval ladder and the #417 cancel-rescue all act on **task**
-rows, and only their terminal aggregate moves the workflow (via `review`).
+failed | needs_input`, `contracts.py:25`). Task rows are created `pending`
+and walk `pending → ready → dispatched → running → {success | failed |
+blocked | cancelled | waiting_input}`:
+
+- `pending → ready` — `promote_ready` once every dependency is `success`
+- `ready → dispatched` — `claim_for_dispatch` (mints the lease token)
+- `dispatched → running` — `on_started` (fenced on attempt + lease token)
+- `blocked → pending` — `unblock_stranded` revives cascade-blocked tasks
+- replan supersede flips terminal task rows (`failed`/`blocked` →
+  `cancelled`) by direct UPDATE, outside the normal transition table
+
+Lease expiry, watchdog requeues, the needs_input/approval ladder and the
+#417 cancel-rescue all act on **task** rows, and only their terminal
+aggregate moves the workflow (via `review`). A task-level `failed` alone
+does **not** fail the workflow — it triggers replan or `blocked`.
 
 ## UI semantics
 

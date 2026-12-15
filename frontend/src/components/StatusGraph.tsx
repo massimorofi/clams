@@ -59,9 +59,9 @@ const EDGES: GraphEdge[] = [
   { from: 'review', to: 'done', label: 'nothing produced' },
   { from: 'review', to: 'needs_landing', label: 'changes, unmerged' },
   { from: 'review', to: 'landed', label: 'clean merge at completion', curve: 70 },
-  { from: 'needs_landing', to: 'landed', label: 'integrate ok' },
-  { from: 'done', to: 'landed', label: 'integrate ok (legacy)', curve: -36 },
-  { from: 'done', to: 'needs_landing', label: 'integrate conflicted', curve: 18 },
+  { from: 'needs_landing', to: 'landed', label: 'landing follow-up ok' },
+  { from: 'done', to: 'landed', label: 'operator integrate · legacy repair', dashed: true, curve: -36 },
+  { from: 'done', to: 'needs_landing', label: 'operator integrate · conflict', dashed: true, curve: 18 },
   { from: 'review', to: 'failed', label: 'fix gate rejects' },
   { from: 'review', to: 'blocked', label: 'stranded / replans spent' },
   { from: 'review', to: 'cancelled', label: 'all tasks cancelled' },
@@ -191,10 +191,10 @@ export function StatusGraph() {
         green outcomes — all three are successes
       </text>
       <text x={60} y={510} fontSize={10} className="fill-slate-400 dark:fill-slate-500">
-        dashed = operator command · solid = planner/executor · cancel is offered from every non-terminal state
+        solid = automatic (planner/executor) · dashed = operator command. Terminal states (done, landed, failed, cancelled) have no automatic exit.
       </text>
       <text x={60} y={526} fontSize={10} className="fill-slate-400 dark:fill-slate-500">
-        paused is an orchestrator-level runtime flag, not a per-workflow transition (kept in the status vocabulary for schema compatibility)
+        done's dashed edges exist only to repair legacy done workflows whose work was actually on main; new green workflows with changes end in needs_landing/landed, never done.
       </text>
     </svg>
   );
