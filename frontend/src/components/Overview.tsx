@@ -1,9 +1,10 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api, fmtServerUtc, parseServerTime, serverAge, withinSeconds } from '../api';
 import type { Alert, Workflow } from '../types';
 import { Badge, Card, Empty, ErrorNote, Loading, SectionTitle } from './ui';
 import { InfoPanel } from './InfoPanel';
+import { StatusGraphModal } from './StatusGraph';
 import { DeploymentServiceHealthPanel } from './DeploymentServiceHealth';
 
 /**
@@ -45,6 +46,8 @@ function Kpi({
   hint,
   infoTitle,
   info,
+  graphLabel,
+  onShowGraph,
 }: {
   label: string;
   value: string | number;
@@ -52,10 +55,12 @@ function Kpi({
   hint: string;
   infoTitle: string;
   info: string;
+  graphLabel?: string;
+  onShowGraph?: () => void;
 }) {
   return (
     <Card className="p-4">
-      <InfoPanel title={infoTitle} description={info} />
+      <InfoPanel title={infoTitle} description={info} graphLabel={graphLabel} onShowGraph={onShowGraph} />
       <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
         {label}
       </div>
@@ -122,6 +127,7 @@ export function OverviewView({
   /** Optional in-app navigation to the Outbox view; falls back to a hash link. */
   onNavigate?: (view: string) => void;
 } = {}) {
+  const [graphOpen, setGraphOpen] = useState(false);
   const { data, error, isLoading } = useQuery({
     queryKey: ['overview'],
     queryFn: api.overview,
@@ -186,6 +192,7 @@ export function OverviewView({
 
   return (
     <div className="space-y-4">
+      {graphOpen && <StatusGraphModal onClose={() => setGraphOpen(false)} />}
       {data.paused && (
         <div className="flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
           <span className="font-semibold">Orchestrator is paused.</span>
@@ -203,6 +210,8 @@ export function OverviewView({
           hint={`of ${all.length} total · excludes done / landed / failed / cancelled`}
           infoTitle="Active runs"
           info="Workflows still occupying the pipeline — intake, planning, running, review, needs_landing, blocked or paused. Terminal runs (done, landed, failed, cancelled) are excluded."
+          graphLabel="Status graph"
+          onShowGraph={() => setGraphOpen(true)}
         />
         <Kpi
           label="Running tasks"

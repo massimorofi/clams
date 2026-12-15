@@ -19,10 +19,16 @@ export function InfoPanel({
   title,
   description,
   className = '',
+  graphLabel,
+  onShowGraph,
 }: {
   title: string;
   description: ReactNode;
   className?: string;
+  /** When set with onShowGraph, the popover gains a button (this label) that
+   * opens a larger view owned by the parent — e.g. the status graph modal. */
+  graphLabel?: string;
+  onShowGraph?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -99,6 +105,21 @@ export function InfoPanel({
             </button>
           </div>
           <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">{description}</p>
+          {onShowGraph && graphLabel && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onShowGraph();
+              }}
+              className="mt-3 inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              {graphLabel}
+              <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} aria-hidden="true">
+                <path d="M9 6l6 6-6 6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+          )}
         </div>
       )}
     </div>
