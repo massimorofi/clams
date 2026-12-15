@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from .. import contracts, gate_baseline, prompts
+from .. import contracts, gate_baseline, landing, prompts
 from ..bus import Bus, Delivered
 from ..claudio_client import (ChatResponse, ClaudioClient, ClaudioError,
                               ClaudioUnavailable, SessionNotFound)
@@ -379,23 +379,57 @@ class ExecutorRunner:
         # signal — so its claim on files ends here whatever the merge decides.
         self._clear_contention(msg.workflow_id)
         sha = ""
-        auto_resolved: list[dict] = []
+        # #496: check branch ancestry before landing. An integration ref that
+        # is already an ancestor of the base tip means the work landed
+        # already (operator merge, or a re-triggered integrate) — merging
+        # again is a no-op push at best. A ref that does not contain the
+        # current base tip is stale: the landing will be a real merge (and
+        # may conflict), which the log line below makes visible instead of
+        # letting it surface only as a conflict alert later. The check is
+        # best-effort: an unresolvable ref must not block the merge attempt.
         try:
-            sha = self.wt.merge_to_base(msg.repo, msg.integration_branch,
-                                        msg.base_ref,
-                                        auto_resolved=auto_resolved)
-            ok, detail = True, sha[:10]
-            if auto_resolved:
-                # the hotspot driver resolved conflicts on the landing merge;
-                # name what it took (file + strategy) in the landing result so
-                # the workflow event log shows what was auto-resolved
-                detail += "; auto-resolved: " + ", ".join(
-                    f"{r['file']} ({r['strategy']})" for r in auto_resolved)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("workflow %s: merge into %s failed: %s",
-                        msg.workflow_id, msg.base_ref, exc)
-            ok, detail = False, str(exc)[:600]
-        if ok and getattr(self.s, "cleanup_merged_branches", False):
+            status = landing.branch_ancestry_status(
+                self.wt.repo_dir(msg.repo), msg.integration_branch,
+                msg.base_ref)
+        except Exception:  # noqa: BLE001
+            status = landing.BRANCH_UNKNOWN
+        if status == landing.BRANCH_ALREADY_LANDED:
+            log.info("workflow %s: %s already landed on %s; nothing to merge",
+                     msg.workflow_id, msg.integration_branch, msg.base_ref)
+            ok, detail = True, f"already landed on {msg.base_ref}"
+            # The base tip is the cleanup anchor the real merge would have
+            # returned: task branches merged into it are still litter to
+            # delete, so the no-op path must not skip branch cleanup.
+            try:
+                sha = landing.base_tip(self.wt.repo_dir(msg.repo),
+                                       msg.base_ref) or ""
+            except Exception:  # noqa: BLE001
+                sha = ""
+        else:
+            if status == landing.BRANCH_STALE:
+                log.warning("workflow %s: %s is stale against %s (base moved "
+                            "ahead); landing will be a merge, not a ff",
+                            msg.workflow_id, msg.integration_branch,
+                            msg.base_ref)
+            auto_resolved: list[dict] = []
+            try:
+                sha = self.wt.merge_to_base(msg.repo, msg.integration_branch,
+                                            msg.base_ref,
+                                            auto_resolved=auto_resolved)
+                ok, detail = True, sha[:10]
+                if auto_resolved:
+                    # the hotspot driver resolved conflicts on the landing
+                    # merge; name what it took (file + strategy) in the
+                    # landing result so the workflow event log shows what was
+                    # auto-resolved
+                    detail += "; auto-resolved: " + ", ".join(
+                        f"{r['file']} ({r['strategy']})"
+                        for r in auto_resolved)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("workflow %s: merge into %s failed: %s",
+                            msg.workflow_id, msg.base_ref, exc)
+                ok, detail = False, str(exc)[:600]
+        if ok and sha and getattr(self.s, "cleanup_merged_branches", False):
             # The workflow landed on the base branch; its pushed task
             # branches are now merged litter (their commits and shas live
             # on the base branch and in the attempt history). Best-effort:
@@ -761,8 +795,14 @@ class ExecutorRunner:
 
     def _pre_dispatch_detection(self, msg: contracts.TaskDispatch,
                                 brief: contracts.Brief,
-                                worktree: Any) -> Optional[dict[str, Any]]:
+                                worktree: Any,
+                                base_ref: str) -> Optional[dict[str, Any]]:
         """Consult the pre-dispatch already-done detector for a first attempt.
+
+        ``base_ref`` is the same base the gate will record under (``gate_base``
+        in :meth:`run_task`): the reuse-cache key is computed from the base
+        ref, so the detector and the gate must derive it from one value for
+        pre-dispatch and gate evidence to be shared (#527).
 
         Returns the verdict dict when the work is already true of the current
         HEAD (gate commands already pass on the tree the attempt would start
@@ -772,7 +812,7 @@ class ExecutorRunner:
         """
         try:
             detection = detect_already_done(
-                worktree, brief.model_dump(), brief.base_ref,
+                worktree, brief.model_dump(), base_ref,
                 cache=self.evidence_cache,
                 request_id=f"{msg.task_id}:{msg.attempt}")
         except Exception:  # noqa: BLE001 - a failed check is not-done
@@ -853,8 +893,17 @@ class ExecutorRunner:
             # dispatching an attempt at all — no session, no gate re-run.
             # A not-done verdict (or a detector error) falls straight through:
             # dispatch proceeds exactly as before.
+            # #527: the reuse-cache key is computed from the base ref, so the
+            # pre-dispatch detector must consult the cache with the SAME base
+            # the gate records under — one shared key derivation, one shared
+            # evidence. gate_base only reads values already resolved above,
+            # so it is computed here and reused by the gate below.
+            gate_base = brief.base_ref
+            if seed_sha and not checkpoint_before and base == brief.base_ref:
+                gate_base = seed_sha
             if msg.attempt == 1:
-                detection = self._pre_dispatch_detection(msg, brief, worktree)
+                detection = self._pre_dispatch_detection(
+                    msg, brief, worktree, gate_base)
                 if detection is not None:
                     evidence = auto_complete_evidence(detection)
                     log.info("task %s: %s", msg.task_id, evidence["reason"])
@@ -993,10 +1042,9 @@ class ExecutorRunner:
             # workflow base ref) the commit gate's baseline is that same seed
             # HEAD: the base ref name can resolve to a clone-local ref that
             # lags the branch tip, and measuring from it would charge the task
-            # with upstream commits and files it never touched.
-            gate_base = brief.base_ref
-            if seed_sha and not checkpoint_before and base == brief.base_ref:
-                gate_base = seed_sha
+            # with upstream commits and files it never touched. (gate_base was
+            # computed before the pre-dispatch check so the detector and the
+            # gate share one reuse-cache key derivation — #527.)
             evidence = gate_with_reuse(
                 gate, worktree, brief.model_dump(), gate_base,
                 self.evidence_cache,
@@ -1007,12 +1055,12 @@ class ExecutorRunner:
                 # can stand on the same HEAD with the same diff, and one's pass
                 # is not the other's proof
                 request_id=f"{msg.task_id}:{msg.attempt}",
-                # #405 retry re-verify: on attempt N>1 the seed head IS the
-                # prior attempt's head (per-task mode seeds from attempt N-1's
-                # branch, per-workflow mode reopens the same tree), so a gate
-                # that finds the head unmoved re-runs the required commands
-                # against that state and accepts the already-committed fix
-                # instead of mandating a new commit
+                # #405/#503 retry re-verify: on attempt N>1 the seed head IS
+                # the prior attempt's head (per-task mode seeds from attempt
+                # N-1's branch, per-workflow mode reopens the same tree), so
+                # a gate that finds the head unmoved re-runs the required
+                # commands against that state and accepts the
+                # already-committed fix instead of mandating a new commit
                 prior_attempt_head=(seed_sha if msg.attempt > 1 else None),
                 # #607 retry fast path: the classification the prior attempt's
                 # gate recorded rides the brief (dispatch ships it from

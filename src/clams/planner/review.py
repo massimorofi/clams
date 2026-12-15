@@ -898,8 +898,28 @@ def _recover_conflict(conn, workflow_id: str) -> tuple[Optional[list[str]], str]
 
 
 #: plan_json marker for pre-planned workflows whose replan must bypass the
-#: LLM (see _resolution_plan and plan._deterministic_replan).
-RESOLUTION_KIND = "merge_conflict_resolution"
+#: LLM (see _resolution_plan and plan._deterministic_replan). The constant
+#: lives in clams.landing so the postmortem snapshot recognises merge-landing
+#: workflows without importing the planner (#511).
+RESOLUTION_KIND = landing.RESOLUTION_KIND
+
+
+def _source_gate_commands(conn, workflow_id: str) -> list[str]:
+    """#510: the gate commands the source workflow's tasks were verified
+    with. The resolution merge must keep passing them — a conflict
+    resolution that lands code the source workflow's own gates would
+    reject is a regression the merge smuggled in. Order preserved,
+    duplicates dropped."""
+    cmds: list[str] = []
+    for t in repo_tasks.list_tasks(conn, workflow_id):
+        try:
+            brief = json.loads(t["brief_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        for c in brief.get("run") or []:
+            if c and c not in cmds:
+                cmds.append(c)
+    return cmds
 
 
 def _resolution_plan(conn, workflow_id: str, wf, settings,
@@ -928,13 +948,19 @@ def _resolution_plan(conn, workflow_id: str, wf, settings,
         conflicted, detail = _recover_conflict(conn, workflow_id)
     goal = f"Land workflow {workflow_id} on {base_ref} (resolve merge conflicts)"
     # The brief text is owned by the generator module: the "preserving BOTH
-    # sides" guidance, the scalar tie-break rule and the structured
-    # MERGE_RESOLUTION report instruction come from build_resolution_brief,
-    # so production emits exactly the generator's output — no inline copy of
-    # the rule survives here.
+    # sides" guidance, the scalar tie-break rule, the test-runnability and
+    # landed-on-main requirements and the structured MERGE_RESOLUTION report
+    # instruction come from build_resolution_brief, so production emits
+    # exactly the generator's output — no inline copy of a rule survives
+    # here.
     brief = build_resolution_brief(
         workflow_id=workflow_id, repo=repo, base_ref=base_ref,
         integration_ref=integ, conflicted=conflicted, detail=detail)
+    # #510: the resolution must keep the source workflow's own gates green,
+    # otherwise the merge lands code that never passed verification.
+    for cmd in _source_gate_commands(conn, workflow_id):
+        if cmd not in brief["run"]:
+            brief["run"].append(cmd)
     entry = {
         "title": goal,
         "objective": brief["objective"],

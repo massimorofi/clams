@@ -289,8 +289,9 @@ def gate_with_reuse(gate: EvidenceGate, worktree: Path, brief: dict[str, Any],
     key matches (see the module docstring).
 
     ``prior_attempt_head`` (the head the previous attempt left on this branch,
-    supplied on a retry) is forwarded to the gate so the #405 re-verify-then-
-    accept path can accept an already-committed fix with no new commit.
+    supplied on a retry) is forwarded to the gate so the #405/#503
+    re-verify-then-accept path can accept an already-committed fix with no
+    new commit.
 
     On a hit the cached evidence is returned flagged ``reused`` with zero
     gate commands executed — the verdict is a pass, so the caller marks the

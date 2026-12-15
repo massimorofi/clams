@@ -1,5 +1,8 @@
 """Near-budget transcript warning: fires on crossing, silent below, once per crossing.
 
+The #531 regression suite: the executor receives the approaching-budget
+warning at the configured threshold and not before.
+
 Focused unit tests for the warning emitted to the executor when cumulative
 command output approaches the transcript budget (``budget × warn_fraction``)
 before hard pruning occurs. The warning names both the threshold and the

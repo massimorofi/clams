@@ -224,6 +224,11 @@ CRITERION_EXPECTED: dict[str, str] = {
     "scope": ("changed files stay inside the writable globs and outside "
               "forbidden paths"),
     "clean_tree": "git status --porcelain is empty (everything committed)",
+    "retry_reverify": ("on a retry whose branch head equals the prior "
+                       "attempt's head, the required commands re-run against "
+                       "the current branch state and all pass; the "
+                       "already-committed fix is then accepted with no new "
+                       "commit (#503)"),
     "untracked_or_ignored": ("every file the executor touched is tracked and "
                              "visible to git (untracked/ignored changes are "
                              "invisible to the committed diff)"),
@@ -772,14 +777,18 @@ class EvidenceGate:
                     run_checks=[c for c in checks
                                 if c.get("check") == "run"],
                     evaluated_commit=head_now)
-                if retry_rv["applies"] and retry_rv["accepted"]:
-                    ok = True
-                    entry["ok"] = True
-                    entry["retry_reverified"] = True
-                    entry["prior_attempt_head"] = str(prior_attempt_head)
-                elif retry_rv["applies"]:
-                    entry["retry_reverified"] = False
-                    entry["detail"] = retry_rv["reason"]
+                if retry_rv["applies"]:
+                    # #503: the re-verification outcome rides on the entry
+                    # so the retry's already-committed fix is auditable
+                    entry["retry_reverify"] = retry_rv["reason"][:500]
+                    if retry_rv["accepted"]:
+                        ok = True
+                        entry["ok"] = True
+                        entry["retry_reverified"] = True
+                        entry["prior_attempt_head"] = str(prior_attempt_head)
+                    else:
+                        entry["retry_reverified"] = False
+                        entry["detail"] = retry_rv["reason"]
             if not ok and decision_event:
                 entry["zero_diff"] = True
                 entry["decision"] = str(

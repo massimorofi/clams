@@ -26,6 +26,7 @@ package or migration it documents.
 | [issue-201-root-cause.md](issue-201-root-cause.md) | Why a workflow could close an issue without proof the defect stopped reproducing, and the fix-verification gate that now stands in the way: evidence kinds, failure codes, and how the reason reaches the API and UI. | `src/clams/fixgate.py` · `src/clams/planner/review.py` · `migrations/028_workflow_failure_reason.sql` |
 | [claudio-telegram.md](claudio-telegram.md) | The Claudio Telegram channel: how Clams integrates with the claudio-gateway service, its `CLAMS_CLAUDIO_TELEGRAM_*` configuration (credentials, targets, monitoring, question-answering), access policy, and the executor question/answer flow through the command intake. | `src/clams/channels/` · `src/clams/cli/_cli.py` · `scripts/test_claudio_telegram.sh` |
 | [telegram.md](telegram.md) | User-facing Telegram guide: enabling the claudio-gateway service with the `TELEGRAM_*` variables, the fast in-chat slash commands and what each one runs, and answering a pending executor question from the chat. | `docker-compose.yml` · `.env.example` · `src/clams/channels/` |
+| [child-issue-coverage-map.md](child-issue-coverage-map.md) | The goal epic's child-issue coverage map: one row per child issue naming the test node id that exercises it (or an explicit not-planned note), pinned by `tests/unit/test_child_issue_coverage.py`. | `tests/unit/test_child_issue_coverage.py` · `doc/child-issue-coverage-map.md` |
 
 ## Archive
 

@@ -33,6 +33,10 @@ from __future__ import annotations
 
 from typing import Optional
 
+from ..landing import LOCKFILE_SCRIPT_CHECK_COMMAND
+from ..prompts import (CONFLICT_TESTS_RUNNABLE_REQUIREMENT,
+                       SCALAR_TIEBREAK_POLICY)
+
 #: Node manifest files whose conflict makes the merged result machine-
 #: checkable: npm can prove manifest/lockfile sync and script integrity with
 #: a runnable command, so the resolution brief must demand that instead of
@@ -134,7 +138,10 @@ def build_resolution_objective(*, workflow_id: str, base_ref: str,
         f"preserving BOTH sides' intent for list and other mergeable "
         f"fields: the base branch moved and this workflow's gate-passed "
         f"work must survive; read the conflicted hunks instead of "
-        f"picking a side blindly. {SCALAR_TIE_BREAK_RULE}")
+        f"picking a side blindly. {SCALAR_TIE_BREAK_RULE} "
+        f"Scalar-field tie-break policy: {SCALAR_TIEBREAK_POLICY} "
+        f"Test-runnability requirement: "
+        f"{CONFLICT_TESTS_RUNNABLE_REQUIREMENT}")
     if manifest_conflict(conflicted):
         objective += SCALAR_TIE_BREAK_MANIFEST_EXAMPLE
     objective += (
@@ -159,9 +166,23 @@ def build_resolution_brief(*, workflow_id: str, repo: str, base_ref: str,
         detail=detail)
     acceptance = (
         f"HEAD has {integration_ref} as an ancestor, no conflict markers "
-        f"remain anywhere in the tree, and the worktree is clean.")
+        f"remain anywhere in the tree, and the worktree is clean. Every "
+        f"test file the resolution touched stays runnable and collected, "
+        f"and the workflow is complete only once this work has landed on "
+        f"`{base_ref}` — an ancestor check of the merged branch against "
+        f"the base tip, not merely a gate pass on this side branch.")
     if manifest_conflict(conflicted):
         acceptance += MANIFEST_VERIFICATION_ACCEPTANCE
+    run = [
+        f"git merge-base --is-ancestor {integration_ref} HEAD",
+        "! grep -rIl '^<<<<<<< ' . --exclude-dir=.git",
+    ]
+    # #509: a conflict that touches a Node manifest must end with a
+    # runnable manifest: the lockfile has to cover every declared
+    # dependency (the deterministic hotspot merge can otherwise union two
+    # sides into a manifest no lockfile can install).
+    if manifest_conflict(conflicted):
+        run.append(LOCKFILE_SCRIPT_CHECK_COMMAND)
     return {
         "objective": objective,
         "acceptance": acceptance,
@@ -169,8 +190,5 @@ def build_resolution_brief(*, workflow_id: str, repo: str, base_ref: str,
         "base_ref": base_ref,
         "writable": ["**"],
         "forbidden": [".env", "**/*.db"],
-        "run": [
-            f"git merge-base --is-ancestor {integration_ref} HEAD",
-            "! grep -rIl '^<<<<<<< ' . --exclude-dir=.git",
-        ],
+        "run": run,
     }
