@@ -19,7 +19,7 @@ const RETRYABLE = new Set(['failed', 'blocked']);
  * Statuses the backend will accept an `integrate` for (planner/commands.py
  * `_integrate`): gate-green work whose merge onto main must be (re)proven.
  */
-const INTEGRATABLE = new Set(['needs_landing', 'done']);
+const INTEGRATABLE = new Set(['needs_landing']);
 /** Statuses that mean "queued, not yet handed to an agent". */
 const QUEUED = new Set(['pending', 'ready', 'dispatched']);
 /**

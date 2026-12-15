@@ -602,14 +602,15 @@ def _mark_landed(conn, msg, settings, *, gh_enabled: bool) -> None:
     """Executor confirmed the merge: complete the landing on the record.
 
     Only a workflow still waiting on its merge changes state: 'needs_landing'
-    (the completion path's deferral) and the legacy 'done' (a workflow that
-    finished before the landing states existed, or one re-integrated by the
-    operator command) become 'landed', with the pushed sha recorded from the
-    report. Anything else (a stray report for a running workflow) is ignored
-    — the report describes the merge, it does not resurrect a workflow.
+    (the completion path's deferral) becomes 'landed', with the pushed sha
+    recorded from the report. 'done' is strictly terminal — the legacy repair
+    path that let a re-integrated 'done' workflow become 'landed' was retired
+    on 2026-12-15 once the backfill of pre-landing-states records completed.
+    Anything else (a stray report for a running workflow) is ignored — the
+    report describes the merge, it does not resurrect a workflow.
     """
     wf = repo_workflows.get_workflow(conn, msg.workflow_id)
-    if wf is None or wf["status"] not in ("needs_landing", "done"):
+    if wf is None or wf["status"] != "needs_landing":
         return
     repo_workflows.set_status(conn, msg.workflow_id, "landed")
     repo_events.append_event(
@@ -823,13 +824,12 @@ def _handle_merge_conflict(conn, msg, settings, *, gh_enabled: bool) -> None:
     workflow whose agent does the merge and the conflict resolution as normal
     gate-checked task work.
     """
+    # 'done' is strictly terminal: a conflicted integrate can only ever be
+    # in flight for a 'needs_landing' workflow (the command guard rejects
+    # 'done' since the 2026-12-15 backfill), so there is no status to flip
+    # here — the conflicting paths are recorded with the event below and
+    # the branch is intact.
     wf = repo_workflows.get_workflow(conn, msg.workflow_id)
-    if wf is not None and wf["status"] == "done":
-        # a workflow whose merge conflicted cannot claim unqualified
-        # success: its work is stranded on the integration ref. 'needs_landing'
-        # is the first-class state for exactly that — the conflicting paths
-        # are recorded with the event below and the branch is intact.
-        repo_workflows.set_status(conn, msg.workflow_id, "needs_landing")
     files = _conflict_files(msg.detail)
     file_list = ", ".join(f"`{f}`" for f in files) if files else "(see merge output)"
     policy = getattr(settings, "merge_conflict_policy", "question")

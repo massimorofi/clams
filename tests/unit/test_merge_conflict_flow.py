@@ -34,7 +34,7 @@ REAL_DETAIL = (
     "Auto-merging frontend/src/api.ts")
 
 
-def _done_workflow(db, s):
+def _needs_landing_workflow(db, s):
     pid = repo_projects.upsert_project(db, "o/r")
     wf = repo_workflows.create_workflow(db, pid, "github", "g",
                                         gh_issue_number=42)
@@ -42,7 +42,7 @@ def _done_workflow(db, s):
     brief = {"objective": "o", "acceptance": "a", "run": ["echo x"],
              "writable": ["*.py"], "repo": "o/r", "base_ref": "main"}
     repo_tasks.create_task(db, wf, 1, "t1", "o", "a", brief)
-    repo_workflows.set_status(db, wf, "done")
+    repo_workflows.set_status(db, wf, "needs_landing")
     return wf
 
 
@@ -62,7 +62,7 @@ def test_conflict_files_parsed_from_real_git_output():
 
 def test_conflict_alerts_and_events_files(db):
     s = Settings(_env_file=None)
-    wf = _done_workflow(db, s)
+    wf = _needs_landing_workflow(db, s)
     assert _integrated_fail(db, s, wf) == "applied"
     msgs = [e["message"] for e in db.execute(
         "SELECT message FROM events WHERE scope='workflow' AND ref=?",
@@ -75,7 +75,7 @@ def test_conflict_alerts_and_events_files(db):
 
 def test_question_policy_posts_gh_comment_only_when_gh_enabled(db):
     s = Settings(_env_file=None)  # policy default: question
-    wf = _done_workflow(db, s)
+    wf = _needs_landing_workflow(db, s)
     _integrated_fail(db, s, wf, gh_enabled=False)
     assert repo_outbox.claim_due(db) == []  # no GitHub -> no comment
     _integrated_fail(db, s, wf, msg_id="mi2", gh_enabled=True)
@@ -91,7 +91,7 @@ def test_question_policy_posts_gh_comment_only_when_gh_enabled(db):
 
 def test_auto_policy_creates_resolution_workflow(db):
     s = Settings(_env_file=None, merge_conflict_policy="auto")
-    wf = _done_workflow(db, s)
+    wf = _needs_landing_workflow(db, s)
     _integrated_fail(db, s, wf)
     rows = db.execute(
         "SELECT workflow_id FROM workflows WHERE workflow_id != ?",
@@ -113,7 +113,7 @@ def test_auto_policy_creates_resolution_workflow(db):
 
 def test_alert_policy_is_legacy_silence(db):
     s = Settings(_env_file=None, merge_conflict_policy="alert")
-    wf = _done_workflow(db, s)
+    wf = _needs_landing_workflow(db, s)
     _integrated_fail(db, s, wf, gh_enabled=True)
     assert db.execute("SELECT COUNT(*) n FROM workflows").fetchone()["n"] == 1
     assert [d["kind"] for d in repo_outbox.claim_due(db)] == []
@@ -123,7 +123,7 @@ def test_integrate_agent_command_creates_resolution(db):
     from clams.db import repo_commands
     from clams.planner.commands import drain_commands
     s = Settings(_env_file=None)
-    wf = _done_workflow(db, s)
+    wf = _needs_landing_workflow(db, s)
     cid = repo_commands.insert_command(db, "integrate", {"agent": True},
                                        "operator", target=wf)
     assert drain_commands(db) == 1
@@ -139,12 +139,12 @@ def test_plain_integrate_command_unchanged(db):
     from clams.db import repo_commands
     from clams.planner.commands import drain_commands
     s = Settings(_env_file=None)
-    wf = _done_workflow(db, s)
+    wf = _needs_landing_workflow(db, s)
     cid = repo_commands.insert_command(db, "integrate", {}, "operator",
                                        target=wf)
     assert drain_commands(db) == 1
     assert repo_commands.get(db, cid)["status"] == "applied"
-    assert repo_workflows.get_workflow(db, wf)["status"] == "done"
+    assert repo_workflows.get_workflow(db, wf)["status"] == "needs_landing"
     assert db.execute("SELECT COUNT(*) n FROM workflows").fetchone()["n"] == 1
     kinds = [d["kind"] for d in repo_outbox.claim_due(db)]
     assert "bus_publish" in kinds  # the WorkflowIntegrate request
@@ -155,7 +155,7 @@ def test_command_path_recovers_conflict_context(db):
     still get the conflicted files from the recorded failure — live finding:
     the #191 agent burned turns rediscovering conflicts it was never told."""
     s = Settings(_env_file=None)
-    wf = _done_workflow(db, s)
+    wf = _needs_landing_workflow(db, s)
     _integrated_fail(db, s, wf)  # records the event (with data) + the alert
     wf2 = enqueue_conflict_resolution(
         db, wf, repo_workflows.get_workflow(db, wf), s)
@@ -169,7 +169,7 @@ def test_recover_conflict_falls_back_to_alert_text(db):
     """Conflicts recorded before the event carried data are still recoverable
     by parsing the alert message (which embeds the raw git output)."""
     s = Settings(_env_file=None)
-    wf = _done_workflow(db, s)
+    wf = _needs_landing_workflow(db, s)
     from clams.db import repo_alerts
     repo_alerts.raise_alert(db, "workflow", "error",
                             f"workflow {wf}: could not merge into main: "
@@ -183,7 +183,7 @@ def test_enqueue_stamps_deterministic_marker(db):
     """The resolution workflow's plan_json carries the marker + source so a
     replan can rebuild the brief without the LLM."""
     s = Settings(_env_file=None)
-    wf = _done_workflow(db, s)
+    wf = _needs_landing_workflow(db, s)
     _integrated_fail(db, s, wf)
     wf2 = enqueue_conflict_resolution(
         db, wf, repo_workflows.get_workflow(db, wf), s)
@@ -206,7 +206,7 @@ def test_replan_of_resolution_workflow_skips_llm(db):
     from clams.planner.plan import plan_workflow
     from clams.planner.review import review_workflow
     s = Settings(_env_file=None, merge_conflict_policy="auto")
-    wf = _done_workflow(db, s)
+    wf = _needs_landing_workflow(db, s)
     _integrated_fail(db, s, wf)
     wf2 = repo_workflows.list_by_status(db, "running")[0]["workflow_id"]
     # the resolution agent fails its task -> review replans
@@ -232,6 +232,6 @@ def test_enqueue_conflict_resolution_needs_repo(db):
     s = Settings(_env_file=None)
     pid = repo_projects.upsert_project(db, "")  # project without a repo
     wf = repo_workflows.create_workflow(db, pid, "adhoc", "g")
-    repo_workflows.set_status(db, wf, "done")
+    repo_workflows.set_status(db, wf, "needs_landing")
     assert enqueue_conflict_resolution(db, wf, repo_workflows.get_workflow(
         db, wf), s) is None

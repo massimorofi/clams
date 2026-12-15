@@ -10,7 +10,7 @@ import { useCommand } from '../commands';
 /** Statuses the planner accepts a replan for (mirrors WorkflowDetail). */
 const REPLANNABLE = new Set(['failed', 'blocked', 'review', 'running']);
 /** Statuses the planner accepts an integrate for (mirrors WorkflowDetail). */
-const INTEGRATABLE = new Set(['needs_landing', 'done']);
+const INTEGRATABLE = new Set(['needs_landing']);
 
 const STATUSES = [
   'intake',

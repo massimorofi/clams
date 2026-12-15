@@ -18,8 +18,6 @@ stateDiagram-v2
     review --> needs_landing: green · changes, not on main
     review --> landed: green · clean merge at completion
     needs_landing --> landed: landing follow-up ok (merged / already on main)
-    done --> landed: ⚠ operator integrate · legacy repair only
-    done --> needs_landing: ⚠ operator integrate · conflict
     review --> failed: fix gate rejects · all-offenders-cancelled (#316)
     review --> blocked: stranded work · replans exhausted
     review --> cancelled: every required task cancelled
@@ -37,24 +35,20 @@ arrows are operator commands.
 
 ### Is `done` really terminal?
 
-Yes — **for the automatic pipeline**. Nothing the planner or executor does on
-its own ever moves a workflow out of `done`. The two outgoing edges from
-`done` in the diagram are dashed because they fire only when an operator
-sends an `integrate` command to a workflow that is already `done`.
-
-That path exists for one historical reason: workflows that finished **before
-the landing states existed** were marked `done` even when their work was
-actually merged. Re-running `integrate` on them proves the branch is on the
-base branch and repairs the record to `landed` (this is exactly how 143
-legacy workflows were backfilled on 2026-12-15). A workflow that reaches
-`done` today genuinely produced no changes — there is nothing to land — so
-`integrate` on it is a no-op repair at worst. Going forward, any green
+Yes — **strictly**. Nothing moves a workflow out of `done`, not even an
+operator command: `integrate` accepts only `needs_landing`. `done` means
+green with **nothing produced**, so there is nothing to land; any green
 workflow **with** changes ends in `needs_landing` or `landed`, never `done`.
 
-The same logic applies to the other dashed edges: `failed`/`blocked` are
-terminal for the automatic pipeline, but operator `replan`/`recover`/`retry`
-can deliberately re-open them. Terminal means "the machine is done with it",
-not "nothing can ever touch it again".
+(Historically `integrate` also accepted `done`, to repair workflows that
+finished before the landing states existed but whose work was actually
+merged — the path used to backfill 143 legacy records on 2026-12-15. That
+repair path was retired the same day; `done` has had no exit since.)
+
+The other terminal states are terminal for the **automatic** pipeline:
+operator `replan`/`recover`/`retry` can deliberately re-open
+`failed`/`blocked` (the dashed edges). `done` and `landed` have no such
+re-opening command — they are final.
 
 ## Statuses
 
@@ -65,7 +59,7 @@ not "nothing can ever touch it again".
 | `running` | active | tasks dispatched to executors |
 | `review` | active | all tasks terminal; outcome classification + gate running |
 | `needs_landing` | **active** | green, changes produced, **not proven on the base branch** — a landing follow-up task is pending |
-| `done` | terminal | green, but nothing was produced (nothing to land); only an operator `integrate` can re-open it, and only to repair legacy records |
+| `done` | terminal (strict) | green, but nothing was produced (nothing to land); no command can re-open it |
 | `landed` | terminal | green **and proven on the base branch**; merge commit recorded, issue closed |
 | `failed` | terminal | fix-verification gate rejected the evidence, or required tasks failed with no recovery; operator can replan/recover |
 | `blocked` | terminal | stranded work (question expiry, replans exhausted); operator can retry/recover |
@@ -127,7 +121,7 @@ path used by the 2026-12-15 backfill of 143 legacy workflows.
 | `replan` | `failed`, `blocked`, `review`, `running` | `reset_replan_budget` + → `planning` (`commands.py:71-96`) |
 | `recover` | `failed`, `blocked` | reconcile plan tail → `planning` |
 | `retry` (task) | parent `blocked` | task re-queued, parent → `running` (`commands.py:110-124`) |
-| `integrate` | `done`, `needs_landing` | enqueue `WorkflowIntegrate`; status changes only via the `workflow.integrated` event (`commands.py` `_integrate` ~:347) |
+| `integrate` | `needs_landing` only | enqueue `WorkflowIntegrate`; status changes only via the `workflow.integrated` event (`commands.py` `_integrate` ~:347). `done` is rejected — it is strictly terminal |
 | `cancel` | any (no precondition) | non-terminal tasks reconciled/cancelled, workflow → `cancelled` |
 | `apply_plan` | `failed`, `blocked`, `review`, `running` | installs an operator-approved plan and moves the workflow straight to `running` via `set_plan` (`commands.py:478-479,517`) |
 | `pause` / `resume` | — | runtime-level flag only; **no workflow status change** |
@@ -162,7 +156,7 @@ does **not** fail the workflow — it triggers replan or `blocked`.
 - **Active** (Overview KPI, Projects list, WorkflowDetail live indicator):
   everything except `TERMINAL_WF = {done, landed, failed, cancelled}`.
   `needs_landing` is deliberately active — its landing follow-up is pending.
-- **Integrate button**: shown for `INTEGRATABLE = {done, needs_landing}`.
+- **Integrate button**: shown for `INTEGRATABLE = {needs_landing}`.
 - **Replan button**: `REPLANNABLE = {failed, blocked, review, running}`.
 - **Retry workflow (recover)**: shown for `failed` / `blocked`.
 - **Cancel**: offered whenever the workflow is not terminal.

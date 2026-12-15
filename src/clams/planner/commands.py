@@ -362,11 +362,13 @@ def _integrate(conn, target: Optional[str], issuer: str,
     conflicted, it creates a resolution workflow whose agent performs the
     merge and resolves the conflicts as gate-checked task work.
 
-    Only finished workflows qualify — 'done' (nothing to land) and
-    'needs_landing' (gate-green work waiting on its merge, the state this
-    command exists to recover): the integration ref holds the workflow's
-    gate-passed work, and merging a non-finished workflow onto the base
-    branch is a human call that belongs in git, not in a control command.
+    Only 'needs_landing' workflows qualify: gate-green work waiting on its
+    merge, the state this command exists to recover. 'done' is strictly
+    terminal — it means green with nothing produced, so there is nothing to
+    land; the legacy repair path that once re-integrated pre-landing-states
+    'done' workflows was retired on 2026-12-15 once the backfill of those
+    records completed. Merging anything else onto the base branch is a human
+    call that belongs in git, not in a control command.
     """
     from ..config import get_settings
     from .review import enqueue_conflict_resolution, enqueue_integration
@@ -374,8 +376,8 @@ def _integrate(conn, target: Optional[str], issuer: str,
     wf = repo_workflows.get_workflow(conn, target or "")
     if wf is None:
         raise ValueError(f"unknown workflow {target}")
-    if wf["status"] not in ("done", "needs_landing"):
-        raise ValueError(f"workflow {target} is {wf['status']}, not done or "
+    if wf["status"] != "needs_landing":
+        raise ValueError(f"workflow {target} is {wf['status']}, not "
                          "needs_landing")
     if (payload or {}).get("agent"):
         wf2 = enqueue_conflict_resolution(conn, wf["workflow_id"], wf,

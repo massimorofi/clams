@@ -378,12 +378,13 @@ def test_cancel_task_purge_is_idempotent_on_redelivery(db):
 
 
 # ------------------------------------------------------------------ integrate
-# The auto-merge on 'done' is best-effort (acked, alerted, never retried), so
-# the integrate command is the operator's recovery path after a conflict.
+# The integrate command is the operator's recovery path for a conflicted or
+# deferred merge. 'done' is strictly terminal (no exit, not even a command):
+# it means green with nothing produced, so there is nothing to land.
 
 def test_integrate_command_requeues_the_merge(db):
     import json as _json
-    wf, _ = _wf_with_task(db, status="done")
+    wf, _ = _wf_with_task(db, status="needs_landing")
     cid = repo_commands.insert_command(db, "integrate", {}, "op", target=wf)
     assert _drain(db) == 1
     assert repo_commands.get(db, cid)["status"] == "applied"
@@ -399,7 +400,7 @@ def test_integrate_command_requeues_the_merge(db):
 
 
 def test_integrate_command_twice_gets_fresh_keys(db):
-    wf, _ = _wf_with_task(db, status="done")
+    wf, _ = _wf_with_task(db, status="needs_landing")
     c1 = repo_commands.insert_command(db, "integrate", {}, "op", target=wf)
     c2 = repo_commands.insert_command(db, "integrate", {}, "op", target=wf)
     assert _drain(db) == 2
@@ -409,13 +410,18 @@ def test_integrate_command_twice_gets_fresh_keys(db):
             f"integrate:{wf}:manual:{c2}"} <= keys
 
 
-def test_integrate_command_rejects_non_done_and_unknown(db):
+def test_integrate_command_rejects_done_running_and_unknown(db):
     wf, _ = _wf_with_task(db, status="running")
     cid = repo_commands.insert_command(db, "integrate", {}, "op", target=wf)
     cid2 = repo_commands.insert_command(db, "integrate", {}, "op",
                                         target="nope")
+    done_wf, _ = _wf_with_task(db, status="done")
+    cid3 = repo_commands.insert_command(db, "integrate", {}, "op",
+                                        target=done_wf)
     _drain(db)
     assert repo_commands.get(db, cid)["status"] == "rejected"
     assert repo_commands.get(db, cid2)["status"] == "rejected"
+    # 'done' is strictly terminal: the legacy repair path is retired
+    assert repo_commands.get(db, cid3)["status"] == "rejected"
     # nothing was enqueued for the rejected commands
     assert db.execute("SELECT COUNT(*) n FROM outbox").fetchone()["n"] == 0
