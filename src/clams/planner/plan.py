@@ -58,6 +58,15 @@ def extract_json(text: str) -> dict[str, Any]:
                 depth -= 1
                 if depth == 0:
                     return json.loads(text[start:i + 1])
+    # A reply that is complete except for a dropped closing brace (the model
+    # forgetting it, or an output-token cap clipping the last character) is
+    # recoverable: close the open objects and retry. A reply truncated
+    # mid-value still fails — the repair only ever appends braces.
+    if depth > 0:
+        try:
+            return json.loads(text[start:] + "}" * depth)
+        except ValueError:
+            pass
     raise ValueError("unbalanced JSON in reply")
 
 

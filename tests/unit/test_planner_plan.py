@@ -42,6 +42,22 @@ def test_extract_json_with_prose():
     assert extract_json('Here you go:\n{"tasks": []}\nEnjoy!') == {"tasks": []}
 
 
+def test_extract_json_repairs_missing_closing_brace():
+    # A reply complete except for the final brace (model dropped it, or an
+    # output-token cap clipped it) parses once the open objects are closed.
+    assert extract_json('prose {"understanding": [], "conflicts": []') == \
+        {"understanding": [], "conflicts": []}
+
+
+def test_extract_json_rejects_truncated_values():
+    try:
+        extract_json('{"tasks": [')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("truncated array must not parse")
+
+
 def test_plan_creates_tasks(db):
     wf = _wf(db)
     s = Settings(_env_file=None)
